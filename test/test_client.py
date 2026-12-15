@@ -116,5 +116,74 @@ class 客户端协议测试(unittest.TestCase):
         self.assertIn("看一下", 正文)
 
 
+class 采证中与人工恢复测试(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.队列 = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def 写状态(self, 编号, 数据):
+        (self.队列 / (编号 + "-状态.json")).write_text(
+            json.dumps(数据, ensure_ascii=False), encoding="utf-8")
+
+    def test_采证中不得当成已可签收(self):
+        # 状态=已完成 但 阶段=采集证据（还没放锁）→ 取结果不能当成签收
+        self.写状态("X1", {"编号": "X1", "状态": "已完成", "阶段": "采集证据",
+                          "工作区可接单": False, "收敛状态": "turn/end completed"})
+        r = it_master.取结果(self.队列, "X1", 超时秒=0)
+        self.assertEqual(r["状态"], "等待超时")
+        self.assertEqual(r["任务状态"], "已完成")
+        self.assertEqual(r["阶段"], "采集证据")
+        self.assertIn("采证中", r["锁"])
+
+    def test_已结束才算签收_旧协议没有阶段也认(self):
+        self.写状态("X2", {"编号": "X2", "状态": "已完成", "阶段": "已结束",
+                          "工作区可接单": True})
+        r = it_master.取结果(self.队列, "X2", 超时秒=1, 轮询秒=0.01)
+        self.assertEqual(r["状态"], "已完成")
+        self.写状态("X3", {"编号": "X3", "状态": "已完成"})   # v0.6 旧状态文件
+        r3 = it_master.取结果(self.队列, "X3", 超时秒=1, 轮询秒=0.01)
+        self.assertEqual(r3["状态"], "已完成")
+
+    def test_催问带指令ID_请求ID对不上不算(self):
+        self.写状态("C1", {"编号": "C1", "状态": "执行中", "阶段": "已领取"})
+        # 先放一条旧结果的 请求ID，看会不会被错认
+        (self.队列 / "C1-催结果.json").write_text(
+            json.dumps({"请求ID": "不是这次的", "状态": "已插话"}, ensure_ascii=False),
+            encoding="utf-8")
+        r = it_master.催(self.队列, "C1", "说下进展", 等结果秒=0)
+        self.assertEqual(r["状态"], "已投递")     # 没有等到本次的结果
+        文件 = self.队列 / "C1-催.json"
+        self.assertTrue(文件.exists())
+        指令ID = json.loads(文件.read_text(encoding="utf-8"))["指令ID"]
+        # 用匹配的 请求ID 再跑一次（模拟插件已经处理）
+        (self.队列 / "C1-催结果.json").write_text(
+            json.dumps({"请求ID": 指令ID, "状态": "已插话"}, ensure_ascii=False),
+            encoding="utf-8")
+        r2 = it_master.催(self.队列, "C1", "再说一句", 等结果秒=1)
+        # 这次又生成了新的 指令ID，旧结果仍对不上 → 依旧 已投递；但新 催 文件里有新 指令ID
+        新指令 = json.loads(文件.read_text(encoding="utf-8"))["指令ID"]
+        self.assertNotEqual(新指令, 指令ID)
+        self.assertEqual(r2["状态"], "已投递")
+
+    def test_解除阻塞写在管理目录(self):
+        from pathlib import Path as P
+        管理 = self.队列 / "admin"
+        f = it_master.解除阻塞(管理, "B1", 操作人="运维甲", 依据="已核实会话停止",
+                             锁令牌="tok-1", 工作区="D:/proj", 分支="main")
+        self.assertTrue(f.exists())
+        self.assertEqual(f.parent, 管理)
+        数据 = json.loads(f.read_text(encoding="utf-8"))
+        self.assertEqual(数据["编号"], "B1")
+        self.assertEqual(数据["原锁令牌"], "tok-1")
+        self.assertTrue(数据["已核实"]["会话已停止"])
+        self.assertTrue(数据["已核实"]["无待执行消息"])
+        self.assertTrue(数据["已核实"]["无可能继续写入的工具"])
+        # 普通队列目录里不应该生成
+        self.assertFalse((self.队列 / "B1-解除阻塞.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

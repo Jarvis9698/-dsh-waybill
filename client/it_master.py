@@ -147,6 +147,14 @@ def _透传(s: dict) -> dict:
     return {k: s.get(k) for k in _新字段 if k in s}
 
 
+def _已定案(s: dict) -> bool:
+    """只有 状态∈终态 且 阶段 已结束（或旧协议没有阶段）才算可以签收。"""
+    if s.get("状态") not in 终态:
+        return False
+    阶段 = s.get("阶段")
+    return 阶段 is None or 阶段 == "已结束"
+
+
 def 取结果(队列: Path, 编号: str, *, 超时秒: int = 900, 轮询秒: float = 2.0) -> dict:
     """等到任务进入终态并返回结果。
 
@@ -163,6 +171,9 @@ def 取结果(队列: Path, 编号: str, *, 超时秒: int = 900, 轮询秒: flo
     while time.time() < 截止:
         s = 查状态(队列, 编号)
         名 = s.get("状态")
+        if not _已定案(s):
+            time.sleep(轮询秒)
+            continue            # 还没定案（采证中 / 等待核查…）→ 不能签收
         if 名 == 状态_已完成:
             return {"编号": 编号, "状态": 名,
                     "回复": _读(_路径(队列, 编号, "回复")),
@@ -170,19 +181,20 @@ def 取结果(队列: Path, 编号: str, *, 超时秒: int = 900, 轮询秒: flo
                     "交付记录": str(_交付路径(队列, 编号)),
                     "证据": _读(_路径(队列, 编号, "证据")),
                     **_透传(s)}
-        if 名 in 终态:
-            return {"编号": 编号, "状态": 名, "回复": None,
-                    "说明": str(s.get("说明") or ""),
-                    "交付记录": str(_交付路径(队列, 编号)),
-                    "证据": _读(_路径(队列, 编号, "证据")),
-                    **_透传(s)}
-        time.sleep(轮询秒)
+        return {"编号": 编号, "状态": 名, "回复": None,
+                "说明": str(s.get("说明") or ""),
+                "交付记录": str(_交付路径(队列, 编号)),
+                "证据": _读(_路径(队列, 编号, "证据")),
+                **_透传(s)}
     s = 查状态(队列, 编号)
     当前 = s.get("状态")
     if s.get("阶段") == "等待核查":
         锁 = "被阻塞（等待核查）"
         尾巴 = ("任务未确认停止：" + str(s.get("阻塞原因") or "未知") +
                 "。下一单不会开始，先核实会话再决定。")
+    elif s.get("阶段") == "采集证据":
+        锁 = "采证中（不可接单）"
+        尾巴 = "正在采集交付证据，还不能签收，稍后再查。"
     elif 当前 == 状态_执行中:
         锁 = "仍被持有"
         尾巴 = "任务仍在执行，写锁未释放。继续等用 查状态，不想要了就 中断。"
@@ -225,23 +237,55 @@ def 中断(队列: Path, 编号: str, *, 原因: str = "", 超时秒: int = 60) 
 
 
 def 催(队列: Path, 编号: str, 内容: str, *, 等结果秒: int = 10) -> dict:
-    """给正在执行的任务插一句话，不中断。和 中断() 互补。"""
+    """给正在执行的任务插一句话，不中断。和 中断() 互补。
+
+    v0.7.0：每条催问带一个 指令ID；只有请求ID 对得上的催结果才算数
+    （旧插件不写 请求ID → 仍接受，保持兼容）。
+    """
     当前 = 查状态(队列, 编号).get("状态")
     if 当前 != 状态_执行中:
         return {"编号": 编号, "状态": "跳过",
                 "说明": "当前是「" + str(当前) + "」，只有执行中才能催"}
+    指令ID = (编号 + "-催-" + str(int(time.time() * 1000)) + "-" +
+            "".join(random.choices(string.ascii_lowercase + string.digits, k=4)))
     _路径(队列, 编号, "催").write_text(
-        json.dumps({"编号": 编号, "内容": 内容,
+        json.dumps({"编号": 编号, "内容": 内容, "指令ID": 指令ID,
                     "时间": datetime.now().isoformat()}, ensure_ascii=False, indent=2),
         encoding="utf-8")
     截止 = time.time() + 等结果秒
     while time.time() < 截止:
         r = _读(_路径(队列, 编号, "催结果"))
-        if r:
+        if r and r.get("请求ID") in (None, 指令ID):
             return {"编号": 编号, "状态": r.get("状态"),
                     "说明": r.get("说明", ""), "结果": r}
         time.sleep(0.5)
     return {"编号": 编号, "状态": "已投递", "说明": "等不到催结果文件，插件可能还没扫到"}
+
+
+def 解除阻塞(管理目录: Path, 编号: str, *, 操作人: str, 依据: str, 锁令牌: str,
+             工作区: str = "", 分支: str = "") -> Path:
+    """写「可信人工恢复」指令。
+
+    指令放在 adminDir（默认 ~/.dsh-waybill-admin），不在普通队列目录 ——
+    队列目录是任何能派单的人都能写的。插件会校验：编号、原锁令牌、已核实三项、依据。
+    """
+    管理目录.mkdir(parents=True, exist_ok=True)
+    文件 = 管理目录 / (编号 + "-解除阻塞.json")
+    数据 = {
+        "编号": 编号,
+        "操作人": 操作人,
+        "依据": 依据,
+        "时间": datetime.now().isoformat(),
+        "原锁令牌": 锁令牌,
+        "已核实": {"会话已停止": True, "无待执行消息": True,
+                 "无可能继续写入的工具": True},
+    }
+    if 工作区:
+        数据["工作区"] = 工作区
+    if 分支:
+        数据["分支"] = 分支
+    文件.write_text(json.dumps(数据, ensure_ascii=False, indent=2), encoding="utf-8")
+    return 文件
 
 
 def 概况(队列: Path) -> dict:
@@ -302,7 +346,7 @@ def 清理(队列: Path, 保留个数: int = 20) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="dsh-it-master 通用客户端")
-    ap.add_argument("命令", choices=["派", "状态", "取", "中断", "催", "概况", "清理"])
+    ap.add_argument("命令", choices=["派", "状态", "取", "中断", "催", "概况", "清理", "解除阻塞"])
     ap.add_argument("--目标", default="proj-b", help="队列名：" + " / ".join(队列表))
     ap.add_argument("--队列", default=None, help="直接给队列目录，优先于 --目标")
     ap.add_argument("--编号", default=None)
@@ -314,9 +358,28 @@ def main() -> int:
     ap.add_argument("--不等", action="store_true", help="派单后立刻返回，不阻塞")
     ap.add_argument("--不要直接执行前缀", action="store_true")
     ap.add_argument("--不要diff", action="store_true")
+    # 可信人工恢复
+    ap.add_argument("--操作人", default=None)
+    ap.add_argument("--依据", default=None)
+    ap.add_argument("--锁令牌", default=None)
+    ap.add_argument("--工作区", default=None)
+    ap.add_argument("--分支", default=None)
+    ap.add_argument("--管理目录", default=None,
+                    help="人工恢复指令目录（默认 ~/.dsh-waybill-admin）")
     a = ap.parse_args()
 
     队列 = _队列(a.目标, a.队列)
+
+    if a.命令 == "解除阻塞":
+        if not (a.编号 and a.操作人 and a.依据 and a.锁令牌):
+            print(json.dumps({"错误": "需要 --编号 --操作人 --依据 --锁令牌"},
+                             ensure_ascii=False)); return 2
+        管理目录 = Path(a.管理目录) if a.管理目录 else (Path.home() / ".dsh-waybill-admin")
+        p = 解除阻塞(管理目录, a.编号, 操作人=a.操作人, 依据=a.依据,
+                    锁令牌=a.锁令牌, 工作区=a.工作区 or "", 分支=a.分支 or "")
+        print(json.dumps({"解除指令": str(p),
+                          "说明": "插件下一次扫描会核实编号/锁令牌/已核实项后解除"}, ensure_ascii=False))
+        return 0
 
     if a.命令 == "概况":
         print(json.dumps(概况(队列), ensure_ascii=False)); return 0
