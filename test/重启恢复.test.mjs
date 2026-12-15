@@ -115,12 +115,13 @@ test("R4 终态写入失败后重启 → 人工解除 → 收尾成功", async (
   甲.发射("assistant/message", { turn: 1, step: 1, message: { content: [{ type: "text", text: "完" }] } });
   甲.发射("turn/end", { turn: 1, reason: { kind: "completed" } });
   await 睡(120);
-  assert.equal(读状态(甲.队列, "R4").阶段, "采集证据");
+  assert.equal(读状态(甲.队列, "R4").阶段, "结单中");
 
   甲.控制.模拟死亡();
   const 乙 = 重启(甲, 库);
   await 扫(乙);
-  assert.equal(读状态(甲.队列, "R4").阶段, "等待核查");
+  assert.equal(读状态(甲.队列, "R4").阶段, "结单中");   // 阶段单调：不倒退成等待核查
+  assert.equal(读状态(甲.队列, "R4").工作区可接单, false);
   assert.ok(乙.控制.取当前());
 
   人工解除(乙, "R4");

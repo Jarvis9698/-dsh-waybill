@@ -51,10 +51,10 @@ test("G1 终态写盘失败 + 另一进程（不同队列/会话，共享工作�
   const qa = join(根, "qa"); mkdirSync(qa);
 
   const 甲 = 建环境({ 队列: qa, 协调目录: 协调, sessionId: "s-a", worktree: 库.目录,
-    故障注入: (e) => e.操作 === "写状态" && e.阶段 === "已结束" && e.可接单 !== true });
+    故障注入: (e) => e.操作 === "写状态" && e.阶段 === "已结束" });
   await 派单并完成一轮(甲, "A1");
 
-  assert.equal(读状态(qa, "A1").阶段, "采集证据");
+  assert.equal(读状态(qa, "A1").阶段, "结单中");
   assert.equal(任务锁数(甲), 2);                 // 锁还在
 
   const 乙 = 起工人({ 队列: join(根, "qb"), 协调目录: 协调, sessionId: "s-b",
@@ -74,7 +74,7 @@ test("G2 终态写盘失败 + 另一进程（同会话，不同工作树）不�
   const qa = join(根, "qa"); mkdirSync(qa);
 
   const 甲 = 建环境({ 队列: qa, 协调目录: 协调, sessionId: "s-a", worktree: 库.目录,
-    故障注入: (e) => e.操作 === "写状态" && e.阶段 === "已结束" && e.可接单 !== true });
+    故障注入: (e) => e.操作 === "写状态" && e.阶段 === "已结束" });
   await 派单并完成一轮(甲, "A2");
   assert.equal(任务锁数(甲), 2);
 
