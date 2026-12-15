@@ -86,7 +86,8 @@ test("R3 证据写入失败阻塞后重启 → 修复后人工解除收尾", asy
   甲.发射("turn/end", { turn: 1, reason: { kind: "completed" } });
   await 睡(120);
   assert.equal(读状态(甲.队列, "R3").阶段, "等待核查");
-  assert.equal(读状态(甲.队列, "R3").状态, "已完成");
+  assert.equal(读状态(甲.队列, "R3").状态, "执行中");
+  assert.equal(读状态(甲.队列, "R3").拟定终态, "已完成");
 
   甲.控制.模拟死亡();
   const 乙 = 重启(甲, 库);

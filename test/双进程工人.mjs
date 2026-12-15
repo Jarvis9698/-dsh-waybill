@@ -27,7 +27,7 @@ if (参数.编号) 写请求(环境.队列, 参数.编号, 参数.内容 ?? "做
 await 环境.控制.扫一轮();
 await 睡(50);
 
-process.stdout.write(JSON.stringify({ ready: true, pid: process.pid, 是消费者: 环境.控制.是消费者 }) + "\n");
+process.stdout.write(JSON.stringify({ ready: true, pid: process.pid, 是消费者: 环境.控制.是消费者, followup: 环境.计数.followup }) + "\n");
 
 // 保持存活，等父进程 kill
 setTimeout(() => process.exit(0), 参数.保持毫秒 ?? 60000);

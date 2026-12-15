@@ -228,6 +228,15 @@ class 状态校验测试(unittest.TestCase):
         self.assertEqual(r["状态"], "状态未知")
         self.assertFalse((self.队列 / "A-中断.json").exists())
 
+    def test_拟定终态未结单不算签收(self):
+        self.写("N1", {"编号": "N1", "状态": "执行中", "阶段": "采集证据",
+                      "拟定终态": "已完成", "工作区可接单": False})
+        self.assertEqual(it_master.查状态(self.队列, "N1")["状态"], "执行中")
+        self.assertEqual(it_master.取结果(self.队列, "N1", 超时秒=0)["状态"], "等待超时")
+        self.写("N2", {"编号": "N2", "状态": "执行中", "阶段": "等待核查",
+                      "拟定终态": "超时", "工作区可接单": False})
+        self.assertEqual(it_master.查状态(self.队列, "N2")["状态"], "执行中")
+
     def test_旧协议没有阶段字段仍然可用(self):
         self.写("A", {"编号": "A", "状态": "执行中"})
         self.assertEqual(it_master.查状态(self.队列, "A")["状态"], "执行中")

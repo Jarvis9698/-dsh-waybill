@@ -38,7 +38,8 @@ test("17 执行超时但会话仍在运行 → 等待核查，下一单保持等
   await 拨快时钟(6000, async () => { await 扫(环境, 1, 120); });
 
   let 状态 = 读状态(环境.队列, "T17");
-  assert.equal(状态.状态, "超时");
+  assert.equal(状态.状态, "执行中");            // 未结单前对外仍是执行中（旧客户端不会误判完成）
+  assert.equal(状态.拟定终态, "超时");
   assert.equal(状态.阶段, "等待核查");
   assert.equal(状态.工作区可接单, false);
   assert.equal(状态.收敛状态, "未确认");
@@ -101,7 +102,8 @@ test("20 whenIdle 超过等待上限 → 保持阻塞", async () => {
   await 扫(环境, 1, 80);
 
   const 状态 = 读状态(环境.队列, "T20");
-  assert.equal(状态.状态, "已中断");
+  assert.equal(状态.状态, "执行中");
+  assert.equal(状态.拟定终态, "已中断");
   assert.equal(状态.阶段, "等待核查");
   assert.equal(状态.工作区可接单, false);
   assert.equal(任务锁数(环境), 2);
@@ -170,7 +172,7 @@ test("23 中断过程中 turn/end 提前到达但会话未停止 → 不得绕�
   const 状态 = 读状态(环境.队列, "T23");
   assert.equal(状态.阶段, "等待核查");
   assert.equal(状态.工作区可接单, false);
-  assert.equal(状态.状态, "已中断");    // 第一个结论（已中断）为准
+  assert.equal(状态.拟定终态, "已中断");   // 第一个结论（已中断）为准（状态字段还没到终态）
 });
 
 test("24 inbox 移除失败 → 持续阻塞，不会因 whenIdle 自动放行", async () => {
@@ -202,7 +204,8 @@ test("25 flush 永久不返回时，超时仍可被识别（扫描不被 flush �
   await 拨快时钟(6000, async () => { await 扫(环境, 1, 100); });   // 扫描还能继续跑
 
   const 状态 = 读状态(环境.队列, "T25");
-  assert.equal(状态.状态, "超时");
+  assert.equal(状态.状态, "执行中");
+  assert.equal(状态.拟定终态, "超时");
   assert.equal(状态.阶段, "等待核查");
   assert.equal(状态.工作区可接单, false);
 });
