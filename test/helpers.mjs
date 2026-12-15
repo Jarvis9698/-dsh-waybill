@@ -1,41 +1,34 @@
-// 测试辅助：@deepseek-ai/dsh-llm 桩、临时 Git 仓库、假 ctx / agent / 事件系统。
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, renameSync } from "node:fs";
-
-/** 并发安全地写桩文件：多测试文件并行时不能把 package.json 写坏。 */
-function 写桩文件(路径, 内容) {
-  try { if (readFileSync(路径, "utf8") === 内容) return; } catch { /* 还没有 */ }
-  const 临时 = 路径 + "." + process.pid + ".tmp";
-  writeFileSync(临时, 内容, "utf8");
-  try { renameSync(临时, 路径); }
-  catch { try { writeFileSync(路径, 内容, "utf8"); } catch { /* ignore */ } }
-}
+// 测试辅助：隔离的 @deepseek-ai/dsh-llm 桩（module.register resolve hook，不碰 node_modules）、
+// 临时 Git 仓库、假 ctx / agent / 事件系统。所有临时目录在进程退出时清理。
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
+import { register } from "node:module";
 
 const 此处 = dirname(fileURLToPath(import.meta.url));
 export const 仓库根 = join(此处, "..");
 
-// ── @deepseek-ai/dsh-llm 桩（仓库本身没有 node_modules） ─────────────
-const 桩目录 = join(仓库根, "node_modules", "@deepseek-ai", "dsh-llm");
-mkdirSync(桩目录, { recursive: true });
-写桩文件(join(桩目录, "package.json"), JSON.stringify({
-  name: "@deepseek-ai/dsh-llm", version: "0.0.0-test", type: "module",
-  main: "index.js", exports: "./index.js",
-}));
-写桩文件(join(桩目录, "index.js"), [
-  "let 序 = 0;",
-  "export function createUserMessage(o) { 序 += 1; return { id: 'msg-' + 序, ...o }; }",
-  "",
-].join("\n"));
+// 只重定向 @deepseek-ai/dsh-llm 到 test/stubs/dsh-llm.mjs —— 仓库的 node_modules 一个字节都不写
+register(new URL("./loader.mjs", import.meta.url));
 
 export const { apply } = await import("../lib/index.js");
 export const { 清空协调器缓存 } = await import("../lib/coordinator.js");
 
+// ── 临时目录登记与清理 ─────────────────────────────────────────
+const 临时目录们 = [];
+function 记临时(目录) { 临时目录们.push(目录); return 目录; }
+export function 清理全部临时() {
+  for (const 目录 of 临时目录们.splice(0)) {
+    try { rmSync(目录, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}
+process.once("exit", 清理全部临时);
+
 // ── Git 临时仓库 ────────────────────────────────────────────────
 export function 建仓库() {
-  const 目录 = mkdtempSync(join(tmpdir(), "dsh-waybill-repo-"));
+  const 目录 = 记临时(mkdtempSync(join(tmpdir(), "dsh-waybill-repo-")));
   const git = (...args) => execFileSync("git", ["-C", 目录, ...args], { encoding: "utf8" });
   execFileSync("git", ["init", "-q", "-b", "main", 目录]);
   git("config", "user.email", "t@example.com");
@@ -49,10 +42,11 @@ export function 建仓库() {
 
 // ── 测试环境 ───────────────────────────────────────────────────
 export function 建环境(opt = {}) {
-  const 根 = mkdtempSync(join(tmpdir(), "dsh-waybill-env-"));
+  const 根 = 记临时(mkdtempSync(join(tmpdir(), "dsh-waybill-env-")));
   const 队列 = opt.队列 ?? join(根, "queue");
   mkdirSync(队列, { recursive: true });
   const 协调目录 = opt.协调目录 ?? join(根, "coord");
+  const 管理目录 = opt.管理目录 ?? join(根, "admin");
   const sessionId = opt.sessionId ?? "session-test";
   const cwd = opt.cwd ?? opt.worktree ?? "";
 
@@ -67,6 +61,7 @@ export function 建环境(opt = {}) {
     flush时: opt.flush时,
     cancel抛错: opt.cancel抛错 === true,
     whenIdle不存在: opt.whenIdle不存在 === true,
+    flush永不回: opt.flush永不回 === true,
   };
 
   const 会话 = { id: sessionId, header: { id: sessionId, cwd } };
@@ -116,6 +111,7 @@ export function 建环境(opt = {}) {
     sessions: {
       async flush() {
         计数.flush += 1;
+        if (行为.flush永不回) return new Promise(() => {});
         if (行为.flush时) await 行为.flush时(发射);
       },
     },
@@ -127,10 +123,11 @@ export function 建环境(opt = {}) {
     worktree: opt.worktree,
     expectedBranch: opt.expectedBranch,
     failOnDirtyBaseline: opt.failOnDirtyBaseline,
-    pollMs: 3600000,
+    pollMs: 3600000,                       // 测试自己调 扫一轮，不靠定时器
     taskTimeoutMs: opt.taskTimeoutMs ?? 600000,
-    convergeWaitMs: opt.convergeWaitMs ?? 30,
+    convergeWaitMs: opt.convergeWaitMs ?? 20,
     coordDir: 协调目录,
+    adminDir: 管理目录,
     instanceId: opt.instanceId ?? ("实例-" + sessionId),
     gitMode: opt.gitMode,
     autoCaptureReply: opt.autoCaptureReply,
@@ -138,7 +135,7 @@ export function 建环境(opt = {}) {
 
   const 控制 = apply(ctx, 配置);
 
-  return { 根, 队列, 协调目录, sessionId, agent, ctx, 计数, 记录, 发射, 控制, 配置 };
+  return { 根, 队列, 协调目录, 管理目录, sessionId, agent, ctx, 计数, 记录, 发射, 控制, 配置 };
 }
 
 // ── 小工具 ─────────────────────────────────────────────────────
@@ -154,7 +151,24 @@ export function 读JSON(路径) {
 export function 读状态(队列, 编号) { return 读JSON(join(队列, 编号 + "-状态.json")); }
 export function 文件存在(队列, 名) { return existsSync(join(队列, 名)); }
 export function 列文件(队列) { return readdirSync(队列).sort(); }
+/** 除 consumer/recover 之外的任务锁数量。 */
+export function 任务锁数(环境) {
+  return (环境.控制?.协调?.列锁?.() ?? []).filter((r) => r && !String(r.键).startsWith("consumer:") && !String(r.键).startsWith("recover:")).length;
+}
 export function 睡(毫秒) { return new Promise((r) => setTimeout(r, 毫秒)); }
+
+/** 扫一轮 + 等异步（投递/结单）跑完。 */
+export async function 扫(环境, 次数 = 1, 等毫秒 = 40) {
+  for (let i = 0; i < 次数; i++) {
+    await 环境.控制.扫一轮();
+    await 睡(等毫秒);
+  }
+}
+/** 发事件 + 等异步收尾。 */
+export async function 事件(环境, 类型, 数据, 等毫秒 = 25) {
+  环境.发射(类型, 数据);
+  await 睡(等毫秒);
+}
 
 /** 临时把 Date.now 拨快，用来触发超时分支。 */
 export async function 拨快时钟(毫秒, 动作) {
