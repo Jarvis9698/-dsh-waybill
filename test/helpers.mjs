@@ -19,6 +19,7 @@ export const { 清空协调器缓存 } = await import("../lib/coordinator.js");
 // ── 临时目录登记与清理 ─────────────────────────────────────────
 const 临时目录们 = [];
 function 记临时(目录) { 临时目录们.push(目录); return 目录; }
+export function 记临时目录(目录) { return 记临时(目录); }
 export function 清理全部临时() {
   for (const 目录 of 临时目录们.splice(0)) {
     try { rmSync(目录, { recursive: true, force: true }); } catch { /* ignore */ }
@@ -62,6 +63,7 @@ export function 建环境(opt = {}) {
     cancel抛错: opt.cancel抛错 === true,
     whenIdle不存在: opt.whenIdle不存在 === true,
     flush永不回: opt.flush永不回 === true,
+    followup抛错: opt.followup抛错 === true,
   };
 
   const 会话 = { id: sessionId, header: { id: sessionId, cwd } };
@@ -76,6 +78,7 @@ export function 建环境(opt = {}) {
       计数.followup += 1;
       记录.followup消息.push(消息);
       if (行为.followup后) 行为.followup后(消息, 发射);
+      if (行为.followup抛错) throw new Error("followup boom（但可能已经入队）");
     },
     steer(消息) { 计数.steer += 1; },
     cancel(cause, options) {
@@ -103,7 +106,8 @@ export function 建环境(opt = {}) {
       return () => {};
     },
     sessionController: {
-      async resolveAgent() {
+      async resolveAgent(...参数们) {
+        if (opt.resolveAgent) return opt.resolveAgent(...参数们);   // 自定义（可延迟）
         if (opt.解析失败) return { error: "session/not-found" };
         return { agent };
       },
@@ -131,6 +135,7 @@ export function 建环境(opt = {}) {
     instanceId: opt.instanceId ?? ("实例-" + sessionId),
     gitMode: opt.gitMode,
     autoCaptureReply: opt.autoCaptureReply,
+    故障注入: opt.故障注入,
   };
 
   const 控制 = apply(ctx, 配置);

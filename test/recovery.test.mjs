@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, chmodSync } from "node:fs";
 import { join } from "node:path";
-import { 建环境, 建仓库, 写请求, 写文件, 读状态, 读JSON, 文件存在, 扫, 事件, 睡, 拨快时钟, 任务锁数 } from "./helpers.mjs";
+import { 建环境, 建仓库, 写请求, 写文件, 读状态, 读JSON, 文件存在, 扫, 事件, 睡, 拨快时钟, 任务锁数, 记临时目录 } from "./helpers.mjs";
 
 // ---- 26 原实例仍活着 → 新实例被动，不能接管 ----
 test("26 原实例还活着：新实例不得接管（不得误判为重启遗留）", async () => {
@@ -84,8 +84,10 @@ test("29 空 JSON 状态、损坏状态、有恢复痕迹 → 都不派单", asy
   写文件(环境.队列, "T29c-恢复.json", { 编号: "T29c", 消息ID: "m" }); // 有恢复痕迹、没状态文件
 
   await 扫(环境, 2, 30);
-  assert.equal(环境.计数.followup, 0);
-  assert.deepEqual(读状态(环境.队列, "T29a"), {});   // 没被当成排队中重写
+  assert.equal(环境.计数.followup, 0);                 // 都没派单
+  const 状态 = 读状态(环境.队列, "T29a");
+  assert.equal(状态.阶段, "等待核查");                 // 读不懂 → 保守阻塞（不再当排队中）
+  assert.notEqual(状态.状态, "排队中");
 });
 
 // ---- 30 基线写入失败 → 不投递 ----
@@ -185,12 +187,11 @@ test("33 终态状态.json 写入失败 → 不误报已完成、不放锁", asy
 // ---- 34 恢复.json 写入失败 → 不投递 ----
 test("34 恢复.json 写入失败 → 拒绝投递", async () => {
   const 库 = 建仓库();
-  const 环境 = 建环境({ worktree: 库.目录 });
+  const 环境 = 建环境({ worktree: 库.目录, 故障注入: (e) => e.操作 === "写恢复" });
   写请求(环境.队列, "T34", "做点事");
   写文件(环境.队列, "T34-状态.json", { 编号: "T34", 状态: "排队中", 阶段: "排队中" });
-  mkdirSync(join(环境.队列, "T34-恢复.json"));
 
-  await 扫(环境, 1, 400);
+  await 扫(环境, 1, 100);
   assert.equal(环境.计数.followup, 0);
   const 状态 = 读状态(环境.队列, "T34");
   assert.equal(状态.状态, "失败");
@@ -262,7 +263,7 @@ test("37 原子写 rename 失败时保留原文件，不先删目标", async () 
   const os = await import("node:os");
   const { 原子写文件 } = await import("../lib/atomic.js");
   const { mkdtempSync, writeFileSync, chmodSync, readFileSync } = fs;
-  const 目录 = mkdtempSync(join(os.tmpdir(), "dsh-waybill-atomic-"));
+  const 目录 = 记临时目录(mkdtempSync(join(os.tmpdir(), "dsh-waybill-atomic-")));
   const 文件 = join(目录, "a.json");
   writeFileSync(文件, "旧内容", "utf8");
   chmodSync(文件, 0o444);

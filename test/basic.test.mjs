@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { 建环境, 建仓库, 写请求, 写文件, 读状态, 读JSON, 文件存在, 扫, 事件, 任务锁数 } from "./helpers.mjs";
+import { 建环境, 建仓库, 写请求, 写文件, 读状态, 读JSON, 文件存在, 扫, 事件, 任务锁数, 记临时目录 } from "./helpers.mjs";
 
 async function 领取并完成(环境, 编号, 轮次 = 1) {
   const 消息ID = 读状态(环境.队列, 编号).消息ID;
@@ -61,7 +61,7 @@ test("02 空白任务失败", async () => {
 });
 
 test("03 Git 基线采集失败 → 拒绝派单", async () => {
-  const 非git = mkdtempSync(join(tmpdir(), "dsh-waybill-nogit-"));
+  const 非git = 记临时目录(mkdtempSync(join(tmpdir(), "dsh-waybill-nogit-")));
   const 环境 = 建环境({ worktree: 非git });
   写请求(环境.队列, "T3", "做点事");
   await 扫(环境);
@@ -115,7 +115,7 @@ test("05b 起始脏但 failOnDirtyBaseline=false → 照常投递并记录脏基
 
 test("06 两个实例指向同一工作区 → 不能并发", async () => {
   const 库 = 建仓库();
-  const 共享协调 = mkdtempSync(join(tmpdir(), "dsh-waybill-coord-"));
+  const 共享协调 = 记临时目录(mkdtempSync(join(tmpdir(), "dsh-waybill-coord-")));
   const 甲 = 建环境({ worktree: 库.目录, sessionId: "s-甲", 协调目录: 共享协调 });
   const 乙 = 建环境({ worktree: 库.目录, sessionId: "s-乙", 协调目录: 共享协调 });
   写请求(甲.队列, "A1", "甲的任务");
@@ -133,7 +133,7 @@ test("06 两个实例指向同一工作区 → 不能并发", async () => {
 test("07 两个实例指向同一会话 → 不能并发", async () => {
   const 库甲 = 建仓库();
   const 库乙 = 建仓库();
-  const 共享协调 = mkdtempSync(join(tmpdir(), "dsh-waybill-coord-"));
+  const 共享协调 = 记临时目录(mkdtempSync(join(tmpdir(), "dsh-waybill-coord-")));
   const 甲 = 建环境({ worktree: 库甲.目录, sessionId: "同一会话", 协调目录: 共享协调 });
   const 乙 = 建环境({ worktree: 库乙.目录, sessionId: "同一会话", 协调目录: 共享协调 });
   写请求(甲.队列, "A2", "甲的任务");
@@ -150,7 +150,7 @@ test("07 两个实例指向同一会话 → 不能并发", async () => {
 test("08 两个独立工作树 + 两个会话 → 允许并行", async () => {
   const 库甲 = 建仓库();
   const 库乙 = 建仓库();
-  const 共享协调 = mkdtempSync(join(tmpdir(), "dsh-waybill-coord-"));
+  const 共享协调 = 记临时目录(mkdtempSync(join(tmpdir(), "dsh-waybill-coord-")));
   const 甲 = 建环境({ worktree: 库甲.目录, sessionId: "s-甲2", 协调目录: 共享协调 });
   const 乙 = 建环境({ worktree: 库乙.目录, sessionId: "s-乙2", 协调目录: 共享协调 });
   写请求(甲.队列, "A3", "甲的任务");

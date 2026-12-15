@@ -4,6 +4,13 @@ import { 建环境, 写请求, 睡 } from "./helpers.mjs";
 
 const 参数 = JSON.parse(process.argv[2] ?? "{}");
 
+// 工人被 kill 时不会跑 exit 钩子 → 让它的临时目录落在父进程登记的根下面，由父进程统一清理
+if (参数.临时根) {
+  process.env.TEMP = 参数.临时根;
+  process.env.TMP = 参数.临时根;
+  process.env.TMPDIR = 参数.临时根;
+}
+
 const 环境 = 建环境({
   队列: 参数.队列,
   协调目录: 参数.协调目录,
