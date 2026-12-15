@@ -119,10 +119,13 @@ launchToken，外部程序拿不到。插件跑在 Host 进程内，直接调 se
 
 ### 1. 安装
 
-    # npm（若已发布）
+    # 从 GitHub 源码安装
+    dsh plugin --profile web add github:Jarvis9698/-dsh-waybill
+
+    # npm（发布后）
     dsh plugin --profile web add dsh-waybill
 
-    # 或从本仓库
+    # 本地开发（link 到本仓库）
     dsh plugin --profile web add link:<本仓库绝对路径>
 
 ### 2. 配置实例
