@@ -185,5 +185,56 @@ class 采证中与人工恢复测试(unittest.TestCase):
         self.assertFalse((self.队列 / "B1-解除阻塞.json").exists())
 
 
+class 状态校验测试(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.队列 = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def 写(self, 编号, 内容):
+        (self.队列 / (编号 + "-状态.json")).write_text(
+            内容 if isinstance(内容, str) else json.dumps(内容, ensure_ascii=False),
+            encoding="utf-8")
+
+    def test_编号对不上_状态未知(self):
+        self.写("A", {"编号": "B", "状态": "已完成", "阶段": "已结束"})
+        s = it_master.查状态(self.队列, "A")
+        self.assertEqual(s["状态"], "状态未知")
+        self.assertTrue(s.get("状态文件损坏"))
+
+    def test_枚举非法_状态未知(self):
+        self.写("A", {"编号": "A", "状态": "随便写", "阶段": "已结束"})
+        self.assertEqual(it_master.查状态(self.队列, "A")["状态"], "状态未知")
+
+    def test_状态阶段组合非法_状态未知(self):
+        self.写("A", {"编号": "A", "状态": "已完成", "阶段": "已领取"})
+        self.assertEqual(it_master.查状态(self.队列, "A")["状态"], "状态未知")
+        self.写("A2", {"编号": "A2", "状态": "执行中", "阶段": "已结束"})
+        self.assertEqual(it_master.查状态(self.队列, "A2")["状态"], "状态未知")
+
+    def test_明确不可接单不能按成功签收(self):
+        self.写("A", {"编号": "A", "状态": "已完成", "阶段": "已结束",
+                     "工作区可接单": False, "阻塞原因": "释放锁失败"})
+        r = it_master.取结果(self.队列, "A", 超时秒=0)
+        self.assertEqual(r["状态"], "等待超时")
+        self.assertEqual(r["任务状态"], "已完成")
+
+    def test_损坏JSON_状态未知_中断不动作(self):
+        self.写("A", "{ 这不是 json")
+        self.assertEqual(it_master.查状态(self.队列, "A")["状态"], "状态未知")
+        r = it_master.中断(self.队列, "A", 超时秒=0)
+        self.assertEqual(r["状态"], "状态未知")
+        self.assertFalse((self.队列 / "A-中断.json").exists())
+
+    def test_旧协议没有阶段字段仍然可用(self):
+        self.写("A", {"编号": "A", "状态": "执行中"})
+        self.assertEqual(it_master.查状态(self.队列, "A")["状态"], "执行中")
+        self.写("B", {"编号": "B", "状态": "已完成"})
+        r = it_master.取结果(self.队列, "B", 超时秒=1, 轮询秒=0.01)
+        self.assertEqual(r["状态"], "已完成")
+
+
 if __name__ == "__main__":
     unittest.main()
