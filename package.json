@@ -1,6 +1,6 @@
 {
   "name": "dsh-waybill",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "给 DSH 会话开运单：外部强模型派活，会话实现，带回可签收的 Git 交付记录。",
   "type": "module",
   "main": "./lib/index.js",
