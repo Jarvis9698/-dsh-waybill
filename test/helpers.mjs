@@ -135,6 +135,7 @@ export function 建环境(opt = {}) {
     instanceId: opt.instanceId ?? ("实例-" + sessionId),
     gitMode: opt.gitMode,
     autoCaptureReply: opt.autoCaptureReply,
+    maxPatchBytes: opt.maxPatchBytes,
     故障注入: opt.故障注入,
   };
 

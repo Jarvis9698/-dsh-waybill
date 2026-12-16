@@ -85,7 +85,7 @@ test("J3 人工恢复记录写盘失败 → 解除指令保留，下次扫描重
   await 派单并完成一轮(甲, "J3");
   assert.equal(读状态(甲.队列, "J3").阶段, "结单中");
 
-  mkdirSync(join(甲.队列, "J3-人工恢复记录.json"));   // 让记录写盘失败
+  mkdirSync(join(甲.管理目录, "J3-人工解除决定.json"), { recursive: true });   // 让决定写盘失败
   写解除(甲, "J3");
   await 扫(甲, 1, 400);
 
@@ -93,7 +93,7 @@ test("J3 人工恢复记录写盘失败 → 解除指令保留，下次扫描重
   assert.equal(读状态(甲.队列, "J3").阶段, "结单中");
   assert.equal(读状态(甲.队列, "J3").工作区可接单, false);
 
-  rmSync(join(甲.队列, "J3-人工恢复记录.json"), { recursive: true, force: true });
+  rmSync(join(甲.管理目录, "J3-人工解除决定.json"), { recursive: true, force: true });
   开关.开 = false;
   await 扫(甲, 2, 80);
   assert.equal(读状态(甲.队列, "J3").阶段, "已结束");
