@@ -245,5 +245,48 @@ class 状态校验测试(unittest.TestCase):
         self.assertEqual(r["状态"], "已完成")
 
 
+class 第五轮客户端行为测试(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.队列 = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def 写(self, 编号, 数据):
+        (self.队列 / (编号 + "-状态.json")).write_text(
+            json.dumps(数据, ensure_ascii=False), encoding="utf-8")
+
+    def test_清理连证据凭证与人工恢复记录一起清掉(self):
+        for i in range(21):
+            编号 = "C%02d" % i
+            self.写(编号, {"编号": 编号, "状态": "已完成", "阶段": "已结束", "工作区可接单": True})
+            (self.队列 / (编号 + "-请求.json")).write_text("{}", encoding="utf-8")
+        (self.队列 / "C00-证据凭证.json").write_text("{}", encoding="utf-8")
+        (self.队列 / "C00-人工恢复记录.json").write_text("{}", encoding="utf-8")
+        (self.队列 / "C00-diff.txt").write_text("x", encoding="utf-8")
+
+        n = it_master.清理(self.队列, 20)
+        self.assertGreater(n, 0)
+        self.assertFalse((self.队列 / "C00-证据凭证.json").exists())
+        self.assertFalse((self.队列 / "C00-人工恢复记录.json").exists())
+        self.assertFalse((self.队列 / "C00-diff.txt").exists())
+
+    def test_等待超时提示区分结单重试与阻塞原因(self):
+        self.写("S1", {"编号": "S1", "状态": "执行中", "阶段": "结单中",
+                      "工作区可接单": False, "阻塞原因": ""})
+        self.assertIn("结单中", it_master.取结果(self.队列, "S1", 超时秒=0)["锁"])
+
+        self.写("S2", {"编号": "S2", "状态": "执行中", "阶段": "结单中", "工作区可接单": False,
+                      "阻塞原因": "历史交付证据受损（需人工确认是否补采）"})
+        r2 = it_master.取结果(self.队列, "S2", 超时秒=0)
+        self.assertIn("历史交付证据受损", r2["锁"])
+        self.assertIn("人工", r2["说明"])
+
+    def test_普通执行中不带阻塞原因(self):
+        self.写("S3", {"编号": "S3", "状态": "执行中", "阶段": "已领取"})
+        self.assertIn("仍被持有", it_master.取结果(self.队列, "S3", 超时秒=0)["锁"])
+
+
 if __name__ == "__main__":
     unittest.main()
