@@ -57,6 +57,23 @@ class 状态样本兼容测试(unittest.TestCase):
                 self.assertEqual(self.取(self.旧, 名)["状态"], "已完成")
                 self.assertEqual(self.取(self.新, 名)["状态"], "已完成")
 
+    def test_等待超时提示与插件状态一致(self):
+        # 普通执行中 → 告知继续等待
+        r = self.取(self.新, "执行中")
+        self.assertIn("仍被持有", r["锁"])
+        # 正常采证中 → 告知正在采集交付证据
+        r = self.取(self.新, "采证阶段")
+        self.assertIn("采证中", r["锁"])
+        self.assertNotIn("人工", r["锁"])
+        # 结单自动重试 → 告知正在重试发布
+        r = self.取(self.新, "最终发布失败")
+        self.assertIn("结单中", r["锁"])
+        self.assertNotIn("人工核查", r["锁"])
+        # 真正需要人工核查 → 给出阻塞原因与核查要求
+        r = self.取(self.新, "重启等待核查")
+        self.assertIn("被阻塞", r["锁"])
+        self.assertIn("人工", r["说明"])
+
     def test_真实状态文件没有提前发布的终态(self):
         for 名 in ["采证阶段", "转保护失败", "最终发布失败", "重启等待核查"]:
             s = json.loads((Path(self.样本[名]["队列"]) /
