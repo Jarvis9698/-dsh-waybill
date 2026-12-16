@@ -318,7 +318,7 @@ def 催(队列: Path, 编号: str, 内容: str, *, 等结果秒: int = 10) -> di
 
 
 def 解除阻塞(管理目录: Path, 编号: str, *, 操作人: str, 依据: str, 锁令牌: str,
-             工作区: str = "", 分支: str = "") -> Path:
+             工作区: str = "", 分支: str = "", 阻塞事件ID: str = "") -> Path:
     """写「可信人工恢复」指令。
 
     指令放在 adminDir（默认 ~/.dsh-waybill-admin），不在普通队列目录 ——
@@ -332,6 +332,7 @@ def 解除阻塞(管理目录: Path, 编号: str, *, 操作人: str, 依据: str
         "依据": 依据,
         "时间": datetime.now().isoformat(),
         "原锁令牌": 锁令牌,
+        "阻塞事件ID": 阻塞事件ID,
         "已核实": {"会话已停止": True, "无待执行消息": True,
                  "无可能继续写入的工具": True},
     }
@@ -421,6 +422,8 @@ def main() -> int:
     ap.add_argument("--分支", default=None)
     ap.add_argument("--管理目录", default=None,
                     help="人工恢复指令目录（默认 ~/.dsh-waybill-admin）")
+    ap.add_argument("--阻塞事件ID", default=None,
+                    help="状态文件里的 阻塞事件ID（不给就自动从状态文件读）")
     a = ap.parse_args()
 
     队列 = _队列(a.目标, a.队列)
@@ -429,11 +432,16 @@ def main() -> int:
         if not (a.编号 and a.操作人 and a.依据 and a.锁令牌):
             print(json.dumps({"错误": "需要 --编号 --操作人 --依据 --锁令牌"},
                              ensure_ascii=False)); return 2
+        阻塞事件ID = a.阻塞事件ID or str(查状态(队列, a.编号).get("阻塞事件ID") or "")
+        if not 阻塞事件ID:
+            print(json.dumps({"错误": "缺少 阻塞事件ID：请确认任务已进入阻塞 / 等待核查（状态文件里有 阻塞事件ID）"},
+                             ensure_ascii=False)); return 2
         管理目录 = Path(a.管理目录) if a.管理目录 else (Path.home() / ".dsh-waybill-admin")
         p = 解除阻塞(管理目录, a.编号, 操作人=a.操作人, 依据=a.依据,
-                    锁令牌=a.锁令牌, 工作区=a.工作区 or "", 分支=a.分支 or "")
+                    锁令牌=a.锁令牌, 工作区=a.工作区 or "", 分支=a.分支 or "",
+                    阻塞事件ID=阻塞事件ID)
         print(json.dumps({"解除指令": str(p),
-                          "说明": "插件下一次扫描会核实编号/锁令牌/已核实项后解除"}, ensure_ascii=False))
+                          "说明": "插件下一次扫描会核实编号/锁令牌/已核实项/阻塞事件ID后解除"}, ensure_ascii=False))
         return 0
 
     if a.命令 == "概况":

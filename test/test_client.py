@@ -172,12 +172,14 @@ class 采证中与人工恢复测试(unittest.TestCase):
         from pathlib import Path as P
         管理 = self.队列 / "admin"
         f = it_master.解除阻塞(管理, "B1", 操作人="运维甲", 依据="已核实会话停止",
-                             锁令牌="tok-1", 工作区="D:/proj", 分支="main")
+                             锁令牌="tok-1", 工作区="D:/proj", 分支="main",
+                             阻塞事件ID="evt-1")
         self.assertTrue(f.exists())
         self.assertEqual(f.parent, 管理)
         数据 = json.loads(f.read_text(encoding="utf-8"))
         self.assertEqual(数据["编号"], "B1")
         self.assertEqual(数据["原锁令牌"], "tok-1")
+        self.assertEqual(数据["阻塞事件ID"], "evt-1")
         self.assertTrue(数据["已核实"]["会话已停止"])
         self.assertTrue(数据["已核实"]["无待执行消息"])
         self.assertTrue(数据["已核实"]["无可能继续写入的工具"])
