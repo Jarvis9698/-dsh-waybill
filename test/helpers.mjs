@@ -20,6 +20,26 @@ export const { 清空协调器缓存 } = await import("../lib/coordinator.js");
 const 临时目录们 = [];
 function 记临时(目录) { 临时目录们.push(目录); return 目录; }
 export function 记临时目录(目录) { return 记临时(目录); }
+
+/** 模拟 DSH 的 ctx.tools：guard 注册 + 检查调用（可多个实例共享同一个服务）。 */
+export function 造工具服务() {
+  const 守卫们 = [];
+  return {
+    守卫们,
+    guard(函数) {
+      守卫们.push(函数);
+      return () => { const i = 守卫们.indexOf(函数); if (i >= 0) 守卫们.splice(i, 1); };
+    },
+    /** 返回 undefined=放行；字符串=拒绝原因 */
+    检查调用(调用) {
+      for (const g of 守卫们.slice()) {
+        const 结果 = g(调用);
+        if (结果 !== undefined) return typeof 结果 === "string" ? 结果 : (结果?.reason ?? "denied");
+      }
+      return undefined;
+    },
+  };
+}
 export function 清理全部临时() {
   for (const 目录 of 临时目录们.splice(0)) {
     try { rmSync(目录, { recursive: true, force: true }); } catch { /* ignore */ }
@@ -98,9 +118,16 @@ export function 建环境(opt = {}) {
     agent.whenIdle = () => (行为.whenIdle ? 行为.whenIdle() : Promise.resolve());
   }
 
+  const 清理们 = [];
+  const 日志 = [];
+  const 工具服务 = opt.工具服务 ?? 造工具服务();
   const ctx = {
-    logger: { info() {}, warn() {}, error() {} },
-    effect(fn) { fn(); return () => {}; },
+    logger: {
+      info(...a) { 日志.push(["info", a.join(" ")]); },
+      warn(...a) { 日志.push(["warn", a.join(" ")]); },
+      error(...a) { 日志.push(["error", a.join(" ")]); },
+    },
+    effect(fn) { const off = fn(); if (typeof off === "function") 清理们.push(off); return off ?? (() => {}); },
     on(名, cb) {
       if (名 === "session/event") 事件处理器.push(cb);
       return () => {};
@@ -121,8 +148,11 @@ export function 建环境(opt = {}) {
     },
   };
 
+  if (!opt.无工具服务) ctx.tools = 工具服务;
+
   const 配置 = {
     queueDir: 队列,
+    disableDynamicQuestions: opt.disableDynamicQuestions,
     sessionId,
     worktree: opt.worktree,
     expectedBranch: opt.expectedBranch,
@@ -141,7 +171,11 @@ export function 建环境(opt = {}) {
 
   const 控制 = apply(ctx, 配置);
 
-  return { 根, 队列, 协调目录, 管理目录, sessionId, agent, ctx, 计数, 记录, 发射, 控制, 配置 };
+  /** 模拟插件卸载：跑 ctx.effect 登记的清理（工具拦截器随之注销）。 */
+  function 卸载() { for (const f of 清理们.splice(0)) { try { f(); } catch { /* ignore */ } } }
+
+  return { 根, 队列, 协调目录, 管理目录, sessionId, agent, ctx, 计数, 记录, 发射, 控制, 配置,
+    工具服务, 日志, 卸载 };
 }
 
 // ── 小工具 ─────────────────────────────────────────────────────
