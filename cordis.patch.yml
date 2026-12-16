@@ -25,6 +25,7 @@
 #         failOnDirtyBaseline: false
 #         maxPatchBytes: 200000
 #         # v0.7.0 可选：
+#         # disableDynamicQuestions: true   # 绑定会话禁止 ask_user_question（默认 true）
 #         # gitMode: required         # off = 显式关闭 Git 证据（非 Git 项目）
 #         # convergeWaitMs: 30000     # 等收敛的核查点，不放锁
 #         # coordDir: <跨实例共享的锁目录，默认 os.tmpdir()/dsh-waybill-coordinator>
