@@ -288,6 +288,7 @@ test("N4 证据已更新但状态进度还没写（状态过期）→ 刷新状�
   await 派单完成一轮(环境, "N4");
   const 旧摘要 = 读状态(环境.队列, "N4").证据摘要;
   const 旧采集时间 = 读状态(环境.队列, "N4").采集时间;
+  const 旧代次 = 读状态(环境.队列, "N4").采集代次;
 
   appendFileSync(join(环境.队列, "N4-diff.txt"), "\n乱改\n");
   await 扫(环境, 1, 80);
@@ -301,6 +302,7 @@ test("N4 证据已更新但状态进度还没写（状态过期）→ 刷新状�
   const s = JSON.parse(readFileSync(状态文件, "utf8"));
   s.证据摘要 = 旧摘要;
   s.采集时间 = 旧采集时间;
+  s.采集代次 = 旧代次;            // 状态进度整份没跟上（代次也还是旧的）
   写文件(环境.队列, "N4-状态.json", s);
 
   开关.开 = false;
@@ -309,6 +311,7 @@ test("N4 证据已更新但状态进度还没写（状态过期）→ 刷新状�
   assert.equal(状态.阶段, "已结束");
   assert.equal(状态.工作区可接单, true);
   assert.equal(状态.证据摘要, 新摘要);          // 状态被刷新成新证据的摘要
+  assert.equal(状态.采集代次, 2);                // 代次也跟着证据补齐（不是 1）
 });
 
 test("N5 补采授权一次性：补采成功并再次受损后，重启不得自动再补采", async () => {
@@ -349,4 +352,78 @@ test("N5 补采授权一次性：补采成功并再次受损后，重启不得�
   await 扫(乙, 1, 170);
   assert.equal(读状态(环境.队列, "N5").阶段, "已结束");
   assert.equal(读状态(环境.队列, "N5").工作区可接单, true);
+});
+
+function 补采进度故障(发布开关, 进度开关) {
+  return (e) => {
+    if (e.操作 !== "写状态") return false;
+    if (e.阶段 === "已结束") return 发布开关.开;
+    if (e.采集进度 === "已采集") return 进度开关.开;    // 只打「采集进度」那次写（阶段可能因单调还是等待核查）
+    return false;
+  };
+}
+
+test("N6 补采进度写盘失败后自动恢复补齐代次；再次受损必须等新的人工确认（同实例）", async () => {
+  const 库 = 建仓库();
+  const 发布开关 = { 开: true };
+  const 进度开关 = { 开: false };
+  const 环境 = 建环境({ worktree: 库.目录, 故障注入: 补采进度故障(发布开关, 进度开关) });
+  await 派单完成一轮(环境, "N6");
+  assert.equal(读状态(环境.队列, "N6").采集代次, 1);
+
+  appendFileSync(join(环境.队列, "N6-diff.txt"), "\n乱改\n");
+  await 扫(环境, 1, 80);
+  assert.match(String(读状态(环境.队列, "N6").阻塞原因), /受损/);
+
+  进度开关.开 = true;
+  写人工解除(环境, "N6", true);
+  await 扫(环境, 1, 150);
+  assert.equal(读状态(环境.队列, "N6").采集代次, 1);
+  assert.equal(读JSON(join(环境.队列, "N6-证据.json")).采集代次, 2);
+
+  进度开关.开 = false;
+  await 扫(环境, 1, 150);
+  assert.equal(读状态(环境.队列, "N6").采集代次, 2);
+  assert.equal(读状态(环境.队列, "N6").阶段, "结单中");
+
+  appendFileSync(join(环境.队列, "N6-diff.txt"), "\n又乱改\n");
+  await 扫(环境, 1, 100);
+  assert.equal(读状态(环境.队列, "N6").需要人工核查, true);
+
+  await 扫(环境, 3, 60);
+  const 状态 = 读状态(环境.队列, "N6");
+  assert.equal(状态.工作区可接单, false);
+  assert.equal(状态.采集代次, 2);
+  assert.match(String(状态.阻塞原因), /受损/);
+
+  发布开关.开 = false;
+  写人工解除(环境, "N6", true);
+  await 扫(环境, 1, 170);
+  assert.equal(读状态(环境.队列, "N6").阶段, "已结束");
+  assert.equal(读状态(环境.队列, "N6").采集代次, 3);
+});
+
+test("N6b 同样的窗口在插件重启后也认代次：自动恢复补齐，不乱补采", async () => {
+  const 库 = 建仓库();
+  const 发布开关 = { 开: true };
+  const 进度开关 = { 开: false };
+  const 环境 = 建环境({ worktree: 库.目录, 故障注入: 补采进度故障(发布开关, 进度开关) });
+  await 派单完成一轮(环境, "N6b");
+
+  appendFileSync(join(环境.队列, "N6b-diff.txt"), "\n乱改\n");
+  await 扫(环境, 1, 80);
+  进度开关.开 = true;
+  写人工解除(环境, "N6b", true);
+  await 扫(环境, 1, 150);
+  assert.equal(读状态(环境.队列, "N6b").采集代次, 1);
+
+  进度开关.开 = false;
+  发布开关.开 = false;
+  环境.控制.模拟死亡();
+  const 乙 = 建环境({ 队列: 环境.队列, 协调目录: 环境.协调目录, 管理目录: 环境.管理目录,
+    sessionId: 环境.sessionId, worktree: 库.目录 });
+  await 扫(乙, 2, 80);
+  assert.equal(读状态(环境.队列, "N6b").采集代次, 2);
+  assert.equal(读状态(环境.队列, "N6b").阶段, "已结束");
+  assert.equal(读JSON(join(环境.队列, "N6b-证据.json")).采集代次, 2);
 });

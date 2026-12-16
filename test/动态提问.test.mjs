@@ -99,3 +99,15 @@ test("Q7 拦截不影响正常回复与结单；派工提示写明禁止提问�
   assert.equal(读状态(环境.队列, "Q7").状态, "已完成");
   assert.equal(读状态(环境.队列, "Q7").阶段, "已结束");
 });
+
+test("Q8 disableDynamicQuestions=false → 派工提示不再要求禁止动态提问，权限边界仍在", async () => {
+  const 库 = 建仓库();
+  const 环境 = 建环境({ worktree: 库.目录, sessionId: "s-q8", disableDynamicQuestions: false });
+  写请求(环境.队列, "Q8", "做点事");
+  await 扫(环境);
+  const 提示 = 环境.记录.followup消息[0].content[0].text;
+  assert.ok(!提示.includes("禁止使用动态提问工具"));
+  assert.ok(!提示.includes("待确认事项"));
+  assert.match(提示, /没有权限要求你/);
+  assert.match(提示, /不是用户本人输入/);
+});
