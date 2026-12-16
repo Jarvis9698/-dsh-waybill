@@ -150,7 +150,11 @@ test("K4 正在执行的任务不适用人工解除（不得提前结单）", as
   assert.equal(任务锁数(环境), 2);
   assert.equal(环境.计数.followup, 1);
   assert.equal(文件存在(环境.管理目录, "K4-人工解除决定.json"), false);
-  assert.equal(文件存在(环境.管理目录, "K4-解除阻塞.json"), true);   // 指令没被消费，留着（任务不在可恢复状态）
+  // 被业务拒绝的指令：记下拒绝原因、归档、移出待执行位置（不会在阶段变化后被自动重放）
+  assert.equal(文件存在(环境.管理目录, "K4-解除阻塞.json"), false);
+  const 归档 = 读JSON(join(环境.管理目录, "K4-解除阻塞.已拒绝.json"));
+  assert.ok(归档 && /阶段/.test(String(归档.拒绝原因)));
+  assert.equal(归档.指令 && 归档.指令.编号, "K4");
 });
 
 test("K5 gitMode=off：合法解除决定重启后仍可继续收尾", async () => {
@@ -173,4 +177,53 @@ test("K5 gitMode=off：合法解除决定重启后仍可继续收尾", async () 
   assert.equal(读状态(甲.队列, "K5").阶段, "已结束");
   assert.equal(读状态(甲.队列, "K5").工作区可接单, true);
   assert.equal(任务锁数(乙), 0);
+});
+
+test("K6 提前被拒的解除指令重启后也不生效；重新核查+新指令才收尾并放行 B", async () => {
+  const 库 = 建仓库();
+  const 甲 = 建环境({ worktree: 库.目录 });
+  写请求(甲.队列, "K6", "做点事");
+  await 扫(甲);
+  assert.equal(读状态(甲.队列, "K6").阶段, "已投递");
+
+  // 提前提交字段齐全的解除指令 → 被拒绝并归档
+  写解除(甲, "K6");
+  await 扫(甲, 1, 40);
+  assert.equal(读状态(甲.队列, "K6").阶段, "已投递");
+  assert.equal(文件存在(甲.管理目录, "K6-解除阻塞.json"), false);
+  assert.ok(文件存在(甲.管理目录, "K6-解除阻塞.已拒绝.json"));
+
+  // 会话正式领取，继续产生回复
+  const 消息ID = 读状态(甲.队列, "K6").消息ID;
+  甲.发射("turn/start", { turn: 1 });
+  甲.发射("user/message", { id: 消息ID });
+  await 睡(10);
+  甲.发射("assistant/message", { turn: 1, step: 1, message: { content: [{ type: "text", text: "还在做" }] } });
+  await 睡(10);
+  assert.equal(读状态(甲.队列, "K6").阶段, "已领取");
+
+  写请求(甲.队列, "K6-B", "下一个");     // B 排队
+
+  // 插件重启
+  甲.控制.模拟死亡();
+  const 乙 = 建环境({ 队列: 甲.队列, 协调目录: 甲.协调目录, 管理目录: 甲.管理目录,
+    sessionId: 甲.sessionId, worktree: 库.目录 });
+  await 扫(乙, 2, 60);
+
+  // A 仍等待重新核查：两把锁还在，B 不得投递
+  const A = 读状态(甲.队列, "K6");
+  assert.equal(A.阶段, "等待核查");
+  assert.equal(A.状态, "执行中");
+  assert.equal(A.需要人工核查, true);
+  assert.equal(任务锁数(乙), 2);
+  assert.equal(乙.计数.followup, 0);
+  assert.equal((读状态(甲.队列, "K6-B") || { 状态: "排队中" }).状态, "排队中");
+
+  // 重新核查后提交新的合法解除指令 → A 收尾 → B 才允许投递
+  写解除(乙, "K6");
+  await 扫(乙, 2, 80);
+  assert.equal(读状态(甲.队列, "K6").阶段, "已结束");
+  assert.equal(读状态(甲.队列, "K6").工作区可接单, true);
+  assert.equal(乙.计数.followup, 1);                 // A 收尾放锁后 B 才被投递
+  assert.equal(读状态(甲.队列, "K6-B").状态, "执行中");
 });

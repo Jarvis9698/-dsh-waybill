@@ -197,3 +197,115 @@ test("M3 maxPatchBytes 按 UTF-8 字节截断，不劈多字节字符", async ()
   const 补丁段 = 段们.slice(起 + 2, 止).join("\n");
   assert.ok(Buffer.byteLength(补丁段, "utf8") <= 256, "实际保留的补丁字节数不能超过上限");
 });
+
+test("N1 补采成功后发布失败，交付文件被回退到补采前 → 状态摘要不一致 → 受损", async () => {
+  const 库 = 建仓库();
+  const 开关 = { 开: true };
+  const 环境 = 建环境({ worktree: 库.目录,
+    故障注入: (e) => 开关.开 && e.操作 === "写状态" && e.阶段 === "已结束" });
+  await 派单完成一轮(环境, "N1");
+  assert.equal(读状态(环境.队列, "N1").阶段, "结单中");
+  const 旧摘要 = 读状态(环境.队列, "N1").证据摘要;
+
+  // 记下第一次采集的证据三件套
+  const 旧证据 = readFileSync(join(环境.队列, "N1-证据.json"), "utf8");
+  const 旧凭证 = readFileSync(join(环境.队列, "N1-证据凭证.json"), "utf8");
+  const 旧diff = readFileSync(join(环境.队列, "N1-diff.txt"), "utf8");
+
+  appendFileSync(join(环境.队列, "N1-diff.txt"), "\n乱改\n");   // 破坏 → 受损
+  await 扫(环境, 1, 80);
+  assert.match(String(读状态(环境.队列, "N1").阻塞原因), /受损/);
+
+  写人工解除(环境, "N1", true);                                 // 确认补采
+  await 扫(环境, 1, 150);                                       // 补采成功，发布仍失败
+  const 补采后 = 读状态(环境.队列, "N1");
+  assert.equal(补采后.阶段, "结单中");
+  assert.notEqual(补采后.证据摘要, 旧摘要);        // 状态摘要已经是补采后的
+
+  // 把三件套回退到补采前（状态文件还留着补采后的摘要）
+  writeFileSync(join(环境.队列, "N1-证据.json"), 旧证据, "utf8");
+  writeFileSync(join(环境.队列, "N1-证据凭证.json"), 旧凭证, "utf8");
+  writeFileSync(join(环境.队列, "N1-diff.txt"), 旧diff, "utf8");
+
+  开关.开 = false;
+  await 扫(环境, 1, 150);
+  const 状态 = 读状态(环境.队列, "N1");
+  assert.equal(状态.工作区可接单, false);
+  assert.match(String(状态.阻塞原因), /受损/);
+  assert.notEqual(状态.阶段, "已结束");
+});
+
+test("N2 状态文件里的证据摘要被改坏 → 与证据不一致 → 受损阻塞", async () => {
+  const 库 = 建仓库();
+  const 开关 = { 开: true };
+  const 环境 = 建环境({ worktree: 库.目录,
+    故障注入: (e) => 开关.开 && e.操作 === "写状态" && e.阶段 === "已结束" });
+  await 派单完成一轮(环境, "N2");
+  const 状态文件 = join(环境.队列, "N2-状态.json");
+  const s = JSON.parse(readFileSync(状态文件, "utf8"));
+  s.证据摘要 = "0".repeat(64);
+  写文件(环境.队列, "N2-状态.json", s);
+
+  开关.开 = false;
+  await 扫(环境, 1, 120);
+  const 状态 = 读状态(环境.队列, "N2");
+  assert.equal(状态.工作区可接单, false);
+  assert.match(String(状态.阻塞原因), /受损/);
+});
+
+test("N3 合法补采成功但发布失败 → 恢复写盘后可继续完成，补采标记保留", async () => {
+  const 库 = 建仓库();
+  const 开关 = { 开: true };
+  const 环境 = 建环境({ worktree: 库.目录,
+    故障注入: (e) => 开关.开 && e.操作 === "写状态" && e.阶段 === "已结束" });
+  await 派单完成一轮(环境, "N3");
+  appendFileSync(join(环境.队列, "N3-diff.txt"), "\n乱改\n");
+  await 扫(环境, 1, 80);
+  assert.match(String(读状态(环境.队列, "N3").阻塞原因), /受损/);
+
+  写人工解除(环境, "N3", true);
+  await 扫(环境, 1, 150);                    // 补采成功；发布仍然失败
+  assert.equal(读状态(环境.队列, "N3").阶段, "结单中");
+  assert.equal(读状态(环境.队列, "N3").工作区可接单, false);
+
+  开关.开 = false;
+  await 扫(环境, 1, 150);
+  const 状态 = 读状态(环境.队列, "N3");
+  assert.equal(状态.阶段, "已结束");
+  assert.equal(状态.工作区可接单, true);
+  const 证据 = 读JSON(join(环境.队列, "N3-证据.json"));
+  assert.equal(证据.补采, true);
+  assert.equal(证据.证据完整, true);
+  assert.equal(状态.证据摘要, 证据.diff摘要);      // 状态里的摘要也跟着对上了
+});
+
+test("N4 证据已更新但状态进度还没写（状态过期）→ 刷新状态后继续收尾", async () => {
+  const 库 = 建仓库();
+  const 开关 = { 开: true };
+  const 环境 = 建环境({ worktree: 库.目录,
+    故障注入: (e) => 开关.开 && e.操作 === "写状态" && e.阶段 === "已结束" });
+  await 派单完成一轮(环境, "N4");
+  const 旧摘要 = 读状态(环境.队列, "N4").证据摘要;
+  const 旧采集时间 = 读状态(环境.队列, "N4").采集时间;
+
+  appendFileSync(join(环境.队列, "N4-diff.txt"), "\n乱改\n");
+  await 扫(环境, 1, 80);
+  写人工解除(环境, "N4", true);
+  await 扫(环境, 1, 150);                    // 补采成功，发布失败
+  const 新摘要 = 读状态(环境.队列, "N4").证据摘要;
+  assert.notEqual(新摘要, 旧摘要);
+
+  // 模拟「证据更新了但状态进度没写进去」：把状态里的摘要/采集时间倒回旧的
+  const 状态文件 = join(环境.队列, "N4-状态.json");
+  const s = JSON.parse(readFileSync(状态文件, "utf8"));
+  s.证据摘要 = 旧摘要;
+  s.采集时间 = 旧采集时间;
+  写文件(环境.队列, "N4-状态.json", s);
+
+  开关.开 = false;
+  await 扫(环境, 2, 80);
+  const 状态 = 读状态(环境.队列, "N4");
+  assert.equal(状态.阶段, "已结束");
+  assert.equal(状态.工作区可接单, true);
+  assert.equal(状态.证据摘要, 新摘要);          // 状态被刷新成新证据的摘要
+});
