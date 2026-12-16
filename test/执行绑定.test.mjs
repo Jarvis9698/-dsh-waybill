@@ -20,6 +20,7 @@ function 写解除(环境, 编号) {
   mkdirSync(环境.管理目录, { recursive: true });
   写文件(环境.管理目录, 编号 + "-解除阻塞.json", {
     编号, 操作人: "运维甲", 依据: "已核实会话停止", 原锁令牌: 令牌,
+    阻塞事件ID: 状态.阻塞事件ID,
     已核实: { 会话已停止: true, 无待执行消息: true, 无可能继续写入的工具: true },
   });
 }
@@ -226,4 +227,46 @@ test("K6 提前被拒的解除指令重启后也不生效；重新核查+新指�
   assert.equal(读状态(甲.队列, "K6").工作区可接单, true);
   assert.equal(乙.计数.followup, 1);                 // A 收尾放锁后 B 才被投递
   assert.equal(读状态(甲.队列, "K6-B").状态, "执行中");
+});
+
+test("K7 拒绝归档写盘失败时，早期被拒的解除指令也不会在重启后生效", async () => {
+  const 库 = 建仓库();
+  const 甲 = 建环境({ worktree: 库.目录 });
+  写请求(甲.队列, "K7", "做点事");
+  await 扫(甲);
+  assert.equal(读状态(甲.队列, "K7").阶段, "已投递");
+
+  // 让「归档已拒绝指令」的写盘失败
+  mkdirSync(join(甲.管理目录, "K7-解除阻塞.已拒绝.json"), { recursive: true });
+  写解除(甲, "K7");
+  await 扫(甲, 1, 250);
+  assert.equal(读状态(甲.队列, "K7").阶段, "已投递");     // 指令被拒（归档失败，指令留在原地）
+
+  // 会话领取并继续产生回复；B 排队
+  const 消息ID = 读状态(甲.队列, "K7").消息ID;
+  甲.发射("turn/start", { turn: 1 });
+  甲.发射("user/message", { id: 消息ID });
+  await 睡(10);
+  甲.发射("assistant/message", { turn: 1, step: 1, message: { content: [{ type: "text", text: "还在做" }] } });
+  await 睡(10);
+  写请求(甲.队列, "K7-B", "下一个");
+
+  // 重启 → 旧指令不能自动生效
+  甲.控制.模拟死亡();
+  const 乙 = 建环境({ 队列: 甲.队列, 协调目录: 甲.协调目录, 管理目录: 甲.管理目录,
+    sessionId: 甲.sessionId, worktree: 库.目录 });
+  await 扫(乙, 3, 60);
+
+  const A = 读状态(甲.队列, "K7");
+  assert.equal(A.阶段, "等待核查");
+  assert.equal(A.状态, "执行中");
+  assert.equal(任务锁数(乙), 2);
+  assert.equal(乙.计数.followup, 0);
+  assert.equal((读状态(甲.队列, "K7-B") || { 状态: "排队中" }).状态, "排队中");
+
+  // 重新核查后提交的新合法指令（带当前阻塞事件ID）→ 才收尾并放行 B
+  写解除(乙, "K7");
+  await 扫(乙, 2, 80);
+  assert.equal(读状态(甲.队列, "K7").阶段, "已结束");
+  assert.equal(乙.计数.followup, 1);
 });

@@ -71,6 +71,7 @@ await 跑("人工恢复完成", {
     mkdirSync(join(根, "admin"), { recursive: true });
     写文件(join(根, "admin"), 编号 + "-解除阻塞.json", {
       编号, 操作人: "运维甲", 依据: "已核实", 原锁令牌: 令牌,
+      阻塞事件ID: 状态.阻塞事件ID,
       已核实: { 会话已停止: true, 无待执行消息: true, 无可能继续写入的工具: true },
     });
     await 扫(乙, 1, 150);
