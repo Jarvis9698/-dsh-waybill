@@ -212,13 +212,14 @@ v0.7.0 新增可选字段「阶段」（只前进，不后退）：
 | coordDir | os.tmpdir()/dsh-waybill-coordinator | 文件锁协调目录（跨实例、跨 Host 共享） |
 | instanceId | 队列目录 + sessionId | 实例标识，写进锁归属 |
 | adminDir | ~/.dsh-waybill-admin | 可信人工恢复指令目录（不在队列目录里） |
-| disableDynamicQuestions | true | 绑定的会话禁止调用 `ask_user_question`（工具执行层 `ctx.tools.guard` 强制拦截）；设 false 恢复原行为 |
+| disableDynamicQuestions | true | 绑定的会话禁止调用 `ask_user_question`（工具执行层 `ctx.tools.guard` 强制拦截，默认开）；设 false 恢复原行为（派工提示里的禁问/待确认事项说明也一起去掉） |
 
 ## 绑定会话禁止动态提问（v0.7.0 新增）
 
 dsh-waybill 绑定的 DSH 对话是**无人值守的自动执行代理**：上级模型通过插件下发任务、等交付、审结果。
 代理不得用交互式动态提问工具等真人回答。
 
+- 插件通过 Cordis 服务依赖 `inject = ["sessionController", "sessions", "tools"]` 拿到 `ctx.tools`（真实 Host 里由 DSH 的 ToolsService 提供）。
 - 配置 `disableDynamicQuestions`（默认 **true**）：开启时插件在**工具执行层**用 `ctx.tools.guard` 注册拦截，
   只拦工具名 `ask_user_question`、且 `exec.agent.session.header.id === sessionId` 的调用；
   其它会话、其它工具、权限审批流程都不受影响。
@@ -226,9 +227,9 @@ dsh-waybill 绑定的 DSH 对话是**无人值守的自动执行代理**：上�
   多个实例各绑各的会话，互不干扰。设 `disableDynamicQuestions: false` 恢复原行为。
 - 拦截能力不可用（`ctx.tools.guard` 缺失或注册失败）时：**明确打 error 日志并拒绝自动派单**，
   不会在没生效的情况下对外宣称已禁用。
-- 派工提示同步要求：属于无人值守自动执行代理，禁止用动态提问工具；能独立做的继续做，
+- 派工提示同步要求（仅当 `disableDynamicQuestions=true`）：属于无人值守自动执行代理，禁止用动态提问工具；能独立做的继续做，
   确实缺必要业务信息就在最终回复的「待确认事项」里列出具体问题、影响范围、已完成/未完成内容，
-  不要猜需要用户授权的事，也不反复调用被禁用的工具。
+  不要猜需要用户授权的事，也不反复调用被禁用的工具。关掉配置时这段提示不再下发（权限边界提示保留）。
 
 ## 阶段与阻塞（v0.7.0 新增）
 
@@ -247,7 +248,7 @@ dsh-waybill 绑定的 DSH 对话是**无人值守的自动执行代理**：上�
 | 采集进度 / 证据摘要 / 证据字节 / 采集时间 | 「已采过证」的持久化依据（凭证只是佐证） |
 | 需要人工核查 | true = 需要人工核实并走解除流程；false = 自动进行中（采证 / 结单重试） |
 | 阻塞事件ID | 每一次「进入阻塞」的独立身份；人工解除指令必须带上当前这个 ID |
-| 采集代次 | 每次成功采集 +1；补采授权只对确认时的那一代有效（一次性，跨重启也认代次） |
+| 采集代次 | 每次成功采集 +1（随 证据 JSON / 证据凭证 / 状态 三处一起记）；补采授权只对确认时那一代有效（一次性，跨重启也认代次） |
 
 **什么时候会被阻塞（`工作区可接单=false`）**：超时或中断后无法确认会话已停止（whenIdle 没收敛、cancel 抛错、
 轮次归属不明…）、flush 失败（投递结果不确定）、证据落盘失败、释放锁失败、插件重启时发现未结束任务。
@@ -368,8 +369,11 @@ dsh-waybill 绑定的 DSH 对话是**无人值守的自动执行代理**：上�
 
 ## 测试
 
-    node --test "test/*.test.mjs"                        # Node 回归 114 项（含双进程集成）
+    node --test "test/*.test.mjs"                        # Node 回归 122 项（含双进程与真实 Cordis 集成）
     python -m unittest discover -s test -p "test_*.py"   # 客户端回归 30 项
+
+`test/真实Cordis.test.mjs` 会加载本机安装的 DSH 运行时（真实 Context / ToolsService / ctx.plugin()）验证插件能真正加载、
+拦截生效；运行时目录用 `DSH_RUNTIME_NODE_MODULES` 指定，没设时从 node 可执行文件位置推断，找不到会直接报错（不跳过）。
 
 测试用临时 Git 仓库、临时队列和模拟会话（node:test / unittest，无第三方依赖）。
 @deepseek-ai/dsh-llm 的测试桩通过 loader hook 重定向（test/stubs），不写仓库的 node_modules。

@@ -52,6 +52,9 @@
 - **第七轮验收整改（同版本）**：新增 `disableDynamicQuestions`（默认 true）——绑定会话在工具执行层被 `ctx.tools.guard` 拦截
   `ask_user_question`（其它会话/工具/审批不受影响；停机/卸载注销；不可用时告警并拒绝派单）；派工提示要求用「待确认事项」反馈；
   人工解除指令绑定 `阻塞事件ID`（拒绝即归档，归档失败也不会延期生效）；补采授权绑定 `采集代次`（一次性、跨重启有效）；
+- **第八轮验收整改（同版本）**：`inject` 增加 `tools`（修真实 Cordis 加载报错），新增真实 Cordis 集成测试（真实 Context + ToolsService + ctx.plugin()）；
+  采集代次写进 证据/凭证/状态 并参与核验，补采进度写盘失败后自动恢复会补齐代次（同一份证据重放不重复加代次）；
+  `disableDynamicQuestions=false` 时派工提示同步去掉禁问/待确认事项要求
 - **自动化测试**：`node --test "test/*.test.mjs"`（29 项）、
   `python -m unittest discover -s test -p "test_*.py"`（8 项）
 
