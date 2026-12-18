@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { 建环境, 建仓库, 写请求, 写文件, 读状态, 文件存在, 扫, 睡, 任务锁数, 记临时目录 } from "./helpers.mjs";
+import { 建环境, 建仓库, 写请求, 写文件, 读状态, 文件存在, 扫, 睡, 任务锁数, 记临时目录, 人工解除决定文件名, 拒绝归档文件名 } from "./helpers.mjs";
 
 async function 派单并完成一轮(环境, 编号) {
   写请求(环境.队列, 编号, "做点事");
@@ -86,7 +86,7 @@ test("J3 人工恢复记录写盘失败 → 解除指令保留，下次扫描重
   await 派单并完成一轮(甲, "J3");
   assert.equal(读状态(甲.队列, "J3").阶段, "结单中");
 
-  mkdirSync(join(甲.管理目录, "J3-人工解除决定.json"), { recursive: true });   // 让决定写盘失败
+  mkdirSync(join(甲.管理目录, 人工解除决定文件名(甲.队列, "J3")), { recursive: true });   // 让决定写盘失败
   写解除(甲, "J3");
   await 扫(甲, 1, 400);
 
@@ -94,7 +94,7 @@ test("J3 人工恢复记录写盘失败 → 解除指令保留，下次扫描重
   assert.equal(读状态(甲.队列, "J3").阶段, "结单中");
   assert.equal(读状态(甲.队列, "J3").工作区可接单, false);
 
-  rmSync(join(甲.管理目录, "J3-人工解除决定.json"), { recursive: true, force: true });
+  rmSync(join(甲.管理目录, 人工解除决定文件名(甲.队列, "J3")), { recursive: true, force: true });
   开关.开 = false;
   await 扫(甲, 2, 80);
   assert.equal(读状态(甲.队列, "J3").阶段, "已结束");

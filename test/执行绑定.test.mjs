@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, rmSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { 建环境, 建仓库, 写请求, 写文件, 读状态, 读JSON, 文件存在, 扫, 睡, 任务锁数 } from "./helpers.mjs";
+import { 建环境, 建仓库, 写请求, 写文件, 读状态, 读JSON, 文件存在, 扫, 睡, 任务锁数, 人工解除决定文件名, 拒绝归档文件名 } from "./helpers.mjs";
 
 async function 派单完成一轮(环境, 编号) {
   写请求(环境.队列, 编号, "做点事");
@@ -42,7 +42,7 @@ async function 造出旧执行的决定(选项) {
 
   写解除(甲, "K1");
   await 扫(甲, 1, 100);
-  const 旧决定 = 读JSON(join(甲.管理目录, "K1-人工解除决定.json"));
+  const 旧决定 = 读JSON(join(甲.管理目录, 人工解除决定文件名(甲.队列, "K1")));
   assert.ok(旧决定 && 旧决定.执行ID === 旧状态.执行ID);
   assert.equal(旧决定.队列, 旧状态.队列);
 
@@ -57,7 +57,7 @@ for (const gitMode of ["required", "off"]) {
     const { 库, 甲, 旧状态, 旧决定, 开关 } = await 造出旧执行的决定({ gitMode });
 
     // 收尾时决定已经删掉；这里把旧决定塞回去，模拟历史残留
-    写文件(甲.管理目录, "K1-人工解除决定.json", 旧决定);
+    写文件(甲.管理目录, 人工解除决定文件名(甲.队列, "K1"), 旧决定);
 
     // 清掉旧任务的全部队列文件（相当于客户端清理），换一个实例用同一个编号重新派
     清空队列(甲.队列, "K1");
@@ -93,7 +93,7 @@ test("K2 同编号同执行ID但锁令牌不同：不得沿用解除决定", asy
 
   // 伪造一份「执行ID 对、但原锁令牌不对」的决定
   mkdirSync(甲.管理目录, { recursive: true });
-  写文件(甲.管理目录, "K2-人工解除决定.json", {
+  写文件(甲.管理目录, 人工解除决定文件名(甲.队列, "K2"), {
     编号: "K2", 执行ID: 状态.执行ID, 队列: 状态.队列, 工作区: 状态.队列 && "",
     原锁令牌: "不是这一轮的令牌", 操作人: "运维甲", 依据: "伪造",
     已核实: { 会话已停止: true, 无待执行消息: true, 无可能继续写入的工具: true },
@@ -150,10 +150,10 @@ test("K4 正在执行的任务不适用人工解除（不得提前结单）", as
   assert.equal(之后.状态, "执行中");
   assert.equal(任务锁数(环境), 2);
   assert.equal(环境.计数.followup, 1);
-  assert.equal(文件存在(环境.管理目录, "K4-人工解除决定.json"), false);
+  assert.equal(文件存在(环境.管理目录, 人工解除决定文件名(环境.队列, "K4")), false);
   // 被业务拒绝的指令：记下拒绝原因、归档、移出待执行位置（不会在阶段变化后被自动重放）
   assert.equal(文件存在(环境.管理目录, "K4-解除阻塞.json"), false);
-  const 归档 = 读JSON(join(环境.管理目录, "K4-解除阻塞.已拒绝.json"));
+  const 归档 = 读JSON(join(环境.管理目录, 拒绝归档文件名(环境.队列, "K4")));
   assert.ok(归档 && /阶段/.test(String(归档.拒绝原因)));
   assert.equal(归档.指令 && 归档.指令.编号, "K4");
 });
@@ -167,7 +167,7 @@ test("K5 gitMode=off：合法解除决定重启后仍可继续收尾", async () 
 
   写解除(甲, "K5");
   await 扫(甲, 1, 100);                         // 解除被接受（决定落盘），发布失败
-  assert.ok(文件存在(甲.管理目录, "K5-人工解除决定.json"));
+  assert.ok(文件存在(甲.管理目录, 人工解除决定文件名(甲.队列, "K5")));
   assert.equal(文件存在(甲.管理目录, "K5-解除阻塞.json"), false);
 
   甲.控制.模拟死亡();
@@ -192,7 +192,7 @@ test("K6 提前被拒的解除指令重启后也不生效；重新核查+新指�
   await 扫(甲, 1, 40);
   assert.equal(读状态(甲.队列, "K6").阶段, "已投递");
   assert.equal(文件存在(甲.管理目录, "K6-解除阻塞.json"), false);
-  assert.ok(文件存在(甲.管理目录, "K6-解除阻塞.已拒绝.json"));
+  assert.ok(文件存在(甲.管理目录, 拒绝归档文件名(甲.队列, "K6")));
 
   // 会话正式领取，继续产生回复
   const 消息ID = 读状态(甲.队列, "K6").消息ID;
@@ -237,7 +237,7 @@ test("K7 拒绝归档写盘失败时，早期被拒的解除指令也不会在�
   assert.equal(读状态(甲.队列, "K7").阶段, "已投递");
 
   // 让「归档已拒绝指令」的写盘失败
-  mkdirSync(join(甲.管理目录, "K7-解除阻塞.已拒绝.json"), { recursive: true });
+  mkdirSync(join(甲.管理目录, 拒绝归档文件名(甲.队列, "K7")), { recursive: true });
   写解除(甲, "K7");
   await 扫(甲, 1, 250);
   assert.equal(读状态(甲.队列, "K7").阶段, "已投递");     // 指令被拒（归档失败，指令留在原地）

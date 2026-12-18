@@ -216,3 +216,6 @@ export async function 拨快时钟(毫秒, 动作) {
   Date.now = () => 原() + 毫秒;
   try { return await 动作(); } finally { Date.now = 原; }
 }
+
+// 管理目录文件名（按队列身份隔离）——与插件内部一致
+export const { 管理命名键, 人工解除决定文件名, 拒绝归档文件名, 采集账本文件名, 采集意图文件名, 采集暂存文件名, 算审计摘要, 取审计字段 } = await import("../lib/index.js");

@@ -125,9 +125,9 @@ test("31 交付记录（diff.txt）写入失败 → 等待核查 + 保持阻塞�
   assert.equal(状态.阶段, "等待核查");
   assert.equal(状态.工作区可接单, false);
   assert.equal(任务锁数(环境), 2);              // 锁还握着
-  const 证据 = 读JSON(join(环境.队列, "T31-证据.json"));
-  assert.equal(证据.证据完整, false);
-  assert.equal(证据.交付记录已写, false);
+  // 新流程：交付记录写失败时队列里还没有证据/凭证（原件在可信暂存里）
+  assert.equal(读JSON(join(环境.队列, "T31-证据.json")), null);
+  assert.equal(文件存在(环境.队列, "T31-证据凭证.json"), false);
 
   写请求(环境.队列, "T31b", "下一单");
   await 扫(环境);
