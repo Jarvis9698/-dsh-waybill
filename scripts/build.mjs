@@ -19,7 +19,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { register } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse as 解析路径, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { 读tgz } from "./build-tar.mjs";
@@ -27,9 +27,15 @@ import { 读tgz } from "./build-tar.mjs";
 const 脚本目录 = dirname(fileURLToPath(import.meta.url));
 const 仓库根 = dirname(脚本目录);
 /** 包内文件白名单（按路径排序；预期清单变更须评审）。 */
-const 白名单 = ["LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/coordinator.js", "lib/index.js", "package.json"];
+const 白名单 = ["LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/coordinator.js", "lib/index.js", "lib/trial-stats.js", "package.json"];
+/** 试用统计采集器源文件：只进试用包（替换 lib/trial-stats.js），原路径不打包。 */
+const 试用采集器相对 = "trial/trial-stats.js";
+/** 两包允许的差异文件（除 package.json 的 version 字段外，只允许统计模块不同）。 */
+const 允许差异 = new Set(["package.json", "lib/trial-stats.js"]);
 const 客户端相对 = "client/it_master.py";
-const 清单格式版本 = 1;
+/** 受审的正式版统计空实现（lib/trial-stats.js）的稳定摘要：正式实现必须逐字节等于它，否则拒绝构建。 */
+const 受审空实现摘要 = "56ab0dd68e549014c1b802043b287bd6500a9a5315d08c2d5d33ccd0525af355";
+const 清单格式版本 = 2;
 
 class 构建错误 extends Error {}
 const 失败 = (消息) => { throw new 构建错误(消息); };
@@ -101,6 +107,7 @@ function 读常规文件(相对, 标签) {
 function 读快照() {
   const 表 = new Map();
   for (const 相对 of 白名单) 表.set(相对, 读常规文件(相对, "输入文件"));
+  表.set(试用采集器相对, 读常规文件(试用采集器相对, "试用统计采集器"));
   return 表;
 }
 
@@ -225,6 +232,7 @@ function 写暂存(目录, 快照, 基础版本, 新版本) {
     const 目标 = join(目录, ...相对.split("/"));
     mkdirSync(dirname(目标), { recursive: true });
     let 内容 = 快照.get(相对).内容;
+    if (相对 === "lib/trial-stats.js" && 新版本) 内容 = 快照.get(试用采集器相对).内容;   // 试用包换真实采集器（正式包保持源码空实现）
     if (相对 === "package.json" && 新版本) 内容 = 改版本文本(内容.toString("utf8"), 基础版本, 新版本);
     writeFileSync(目标, 内容);
   }
@@ -426,6 +434,94 @@ function 读文件重试(路径, 次数 = 4, 间隔毫秒 = 25) {
   throw 最后;
 }
 
+// ── 统计模块角色独立验证（P0-3）────────────────────────────────
+const 延迟 = (毫秒) => new Promise((r) => setTimeout(r, 毫秒));
+
+async function 取模块(路径) {
+  try { return await import(pathToFileURL(路径).href + "?t=" + Date.now() + Math.random()); }
+  catch (e) { 失败("统计模块无法导入：" + basename(路径) + "：" + (e?.message ?? e)); }
+}
+
+/** 在隔离的临时用户目录里验证一个统计模块的行为：空实现不得有任何落盘；采集器必须能写出白名单事件。 */
+async function 验证统计行为(模, 选项, 家, 标签, 要求采集) {
+  if (!模 || typeof 模.建统计 !== "function") 失败(标签 + "：缺 建统计 接口");
+  if (typeof 模.统计实现 !== "string" || typeof 模.统计格式版本 !== "number") 失败(标签 + "：缺 统计实现/统计格式版本 标识");
+  const 旧 = {};
+  for (const k of ["HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"]) { 旧[k] = process.env[k]; }
+  旧.__保存 = 1;
+  try {
+    process.env.HOME = 家; process.env.USERPROFILE = 家;
+    process.env.HOMEDRIVE = 家.slice(0, 2); process.env.HOMEPATH = 家.slice(2);
+    if (homedir().toLowerCase() !== 家.toLowerCase()) 失败(标签 + "：临时用户目录没有生效（os.homedir() 未指向隔离目录）");
+    const 警告 = [];
+    const 句柄 = 模.建统计({
+      队列: "构建验证队列-" + 标签, 会话: "构建验证会话-" + 标签, 禁区: [],
+      记: (级, 文) => 警告.push(String(文)),
+    });
+    if (!句柄 || typeof 句柄.记录 !== "function" || typeof 句柄.关闭 !== "function" || typeof 句柄.是否启用 !== "function") {
+      失败(标签 + "：统计句柄接口不完整");
+    }
+    if (typeof 句柄.确认环境 === "function") 句柄.确认环境();
+    句柄.记录("受理", { 执行: "e-构建验证-1", 去重: "构建验证|1" });
+    句柄.记录("投递", { 执行: "e-构建验证-1", 去重: "构建验证|2", 结果: "ok" });
+    句柄.记录("提问拦截", { 执行: "e-构建验证-1" });
+    const 统计根 = join(家, ".dsh-waybill-stats");
+    const 扫文件 = () => {
+      const 出 = [];
+      if (!existsSync(统计根)) return 出;
+      const 走 = (d) => {
+        for (const 名 of readdirSync(d, { withFileTypes: true })) {
+          const 子 = join(d, 名.name);
+          if (名.isDirectory()) 走(子); else if (名.name.endsWith(".jsonl")) 出.push(子);
+        }
+      };
+      走(统计根);
+      return 出;
+    };
+    let 文件们 = [];
+    for (let 试 = 0; 试 < 60; 试++) {
+      await 延迟(25);
+      文件们 = 扫文件();
+      if (文件们.length > 0) break;
+      if (!要求采集 && 试 >= 4) break;
+    }
+    const 最后启用 = 句柄.是否启用();
+    const 已结束 = typeof 句柄.关闭 === "function" ? 句柄.关闭() : null;
+    if (已结束 && typeof 已结束.then === "function") await 已结束;
+    if (要求采集) {
+      if (最后启用 !== true) 失败(标签 + "：采集器没有启用" + JSON.stringify(警告) + " home=" + 家);
+      if (文件们.length === 0) 失败(标签 + "：采集器没有写出统计文件");
+      const 全 = 文件们.map((f) => readFileSync(f, "utf8")).join("");
+      if (!全.includes("\"event\":\"受理\"")) 失败(标签 + "：统计文件里缺 受理 事件");
+    } else {
+      if (最后启用 !== false) 失败(标签 + "：空实现竟然处于启用状态");
+      if (文件们.length !== 0) 失败(标签 + "：空实现写出了统计文件");
+      if (警告.length !== 0) 失败(标签 + "：空实现不应产生统计警告");
+    }
+  } finally {
+    for (const k of ["HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"]) {
+      const v = 旧[k];
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+}
+
+async function 校验统计角色(快照, 临时) {
+  const 正式摘要 = 快照.get("lib/trial-stats.js").sha256;
+  const 试用摘要 = 快照.get(试用采集器相对).sha256;
+  if (正式摘要 !== 受审空实现摘要) 失败("正式统计实现不是受审空实现（摘要不符）：lib/trial-stats.js");
+  if (正式摘要 === 试用摘要) 失败("两份统计实现不得相同");
+  const 正式模 = await 取模块(join(仓库根, "lib", "trial-stats.js"));
+  const 试用模 = await 取模块(join(仓库根, ...试用采集器相对.split("/")));
+  if (正式模.统计实现 !== "none") 失败("正式统计实现必须声明为 none（受审空实现）");
+  if (试用模.统计实现 !== "local-jsonl") 失败("试用统计实现必须声明为 local-jsonl");
+  await 验证统计行为(正式模, null, join(临时, "role-home-release-src"), "正式实现(源码)", false);
+  await 验证统计行为(试用模, null, join(临时, "role-home-trial-src"), "试用实现(源码)", true);
+  mkdirSync(join(临时, "role-home-trial-src"), { recursive: true });
+  mkdirSync(join(临时, "role-home-release-src"), { recursive: true });
+  return { 正式: 正式模.统计实现, 试用: 试用模.统计实现 };
+}
+
 // ── 主流程 ───────────────────────────────────────────────────
 async function main() {
   const { rc文本, out文本 } = 解析参数(process.argv.slice(2));
@@ -446,6 +542,8 @@ async function main() {
 
   const npmCli = 找npmCli();
   const 临时 = mkdtempSync(join(tmpdir(), "dsh-waybill-build-"));
+  mkdirSync(join(临时, "role-home-release-src"), { recursive: true });
+  mkdirSync(join(临时, "role-home-trial-src"), { recursive: true });
   let 输出已创建 = false;
   let 输出已写 = false;
   let 新建父们 = [];
@@ -458,6 +556,9 @@ async function main() {
     const 缓存目录 = join(临时, "npm-cache");
     mkdirSync(缓存目录, { recursive: true });
     const npm版本 = 读npm版本(npmCli, 缓存目录, 临时);
+
+    // 0) 统计模块角色独立验证（源码层）：正式=受审空实现；试用=真实采集器；两份不得相同
+    const 源码角色 = await 校验统计角色(快照, 临时);
 
     // 1) 两个 staging（同一份快照；试用包只改 version）
     const 暂存 = { trial: join(临时, "staging-trial"), release: join(临时, "staging-release") };
@@ -481,14 +582,18 @@ async function main() {
     const 试用文件表 = new Map(基础文件表);
     试用文件表.set("package.json",
       sha256(改版本文本(快照.get("package.json").内容.toString("utf8"), 基础版本, 试用版本)));
+    试用文件表.set("lib/trial-stats.js", 快照.get(试用采集器相对).sha256);   // 试用包的统计模块 == 真实采集器源文件
     const 试用验 = 核验包("试用包", 试用包字节, 试用文件表, 试用版本, 基础清单);
     const 正式验 = 核验包("正式包", 正式包字节, 基础文件表, 基础版本, 基础清单);
 
     // 4) 两包差异：除 package.json 完全相同；version 还原后深度一致
     for (const 相对 of 白名单) {
-      if (相对 === "package.json") continue;
-      if (!试用验.内容们.get(相对).equals(正式验.内容们.get(相对))) 失败("两包除 package.json 外内容不一致：" + 相对);
+      if (允许差异.has(相对)) continue;
+      if (!试用验.内容们.get(相对).equals(正式验.内容们.get(相对))) 失败("两包除版本与统计模块外内容不一致：" + 相对);
     }
+    // 统计模块：正式包 == 源码空实现（逐字节）；试用包 == 真实采集器源文件（逐字节）
+    if (!正式验.内容们.get("lib/trial-stats.js").equals(快照.get("lib/trial-stats.js").内容)) 失败("正式包的统计模块与源码空实现不一致");
+    if (!试用验.内容们.get("lib/trial-stats.js").equals(快照.get(试用采集器相对).内容)) 失败("试用包的统计模块与真实采集器源文件不一致");
     const 还原 = JSON.parse(试用验.内容们.get("package.json").toString("utf8"));
     还原.version = 基础版本;
     try { deepStrictEqual(还原, 正式验.清单); } catch { 失败("把试用包 version 还原后与正式包清单不一致"); }
@@ -501,9 +606,19 @@ async function main() {
     const 试用加载 = await 加载验证(临时, "试用包", 解包.trial);
     const 正式加载 = await 加载验证(临时, "正式包", 解包.release);
 
+    // 5b) 解包后实际统计模块的角色与行为（正式包：隔离用户目录下零副作用；试用包：能写出统计）
+    for (const d of ["pkg-release", "pkg-trial"]) mkdirSync(join(临时, "role-home-" + d), { recursive: true });
+    const 解包正式模 = await 取模块(join(解包.release, "package", "lib", "trial-stats.js"));
+    const 解包试用模 = await 取模块(join(解包.trial, "package", "lib", "trial-stats.js"));
+    if (解包正式模.统计实现 !== "none") 失败("正式包里统计模块不是 none（受审空实现）");
+    if (解包试用模.统计实现 !== "local-jsonl") 失败("试用包里统计模块不是 local-jsonl（真实采集器）");
+    await 验证统计行为(解包正式模, null, join(临时, "role-home-pkg-release"), "正式包(解包)", false);
+    await 验证统计行为(解包试用模, null, join(临时, "role-home-pkg-trial"), "试用包(解包)", true);
+    const 角色结论 = { release: { statsEnabled: false, statsRole: "noop" }, trial: { statsEnabled: true, statsRole: "collector" } };
+
     // 6) 构建前后复核：输入、客户端、Git 状态（任何变化都丢弃本次结论）
     const 后快照 = 读快照();
-    for (const 相对 of 白名单) if (后快照.get(相对).sha256 !== 快照.get(相对).sha256) 失败("构建期间输入文件发生变化：" + 相对);
+    for (const 相对 of [...白名单, 试用采集器相对]) if (后快照.get(相对).sha256 !== 快照.get(相对).sha256) 失败("构建期间输入文件发生变化：" + 相对);
     const 后客户端 = 读常规文件(客户端相对, "客户端");
     if (后客户端.sha256 !== 客户端.sha256 || 后客户端.字节数 !== 客户端.字节数) 失败("构建期间客户端发生变化：" + 客户端相对);
     const 后git = 读git信息();
@@ -537,6 +652,8 @@ async function main() {
     const 正式字节数 = 读回校验(正式文件名, 正式包字节, 正式包摘要);
     const 包信息 = (角色, 文件, 版本, 字节数, 摘要, 验, 加载) => ({
       role: 角色, file: 文件, version: 版本, bytes: 字节数, sha256: 摘要,
+      statsEnabled: 角色结论[角色].statsEnabled,
+      statsRole: 角色结论[角色].statsRole,
       files: 验.文件们, loadCheck: 加载,
     });
     const 产物 = [
@@ -547,20 +664,25 @@ async function main() {
       manifestFormat: 清单格式版本,
       mode: "preview",
       eligibleForTrial: false,
-      statsEnabled: false,
       git: { head: git.head, dirty: git.dirty },
       node: process.version,
       npm: npm版本,
       baseVersion: 基础版本,
       rc,
       client: { path: 客户端相对, bytes: 客户端.字节数, sha256: 客户端.sha256 },
-      inputs: 白名单.map((相对) => ({ path: 相对, bytes: 快照.get(相对).字节数, sha256: 快照.get(相对).sha256 })),
+      inputs: [...白名单, 试用采集器相对].sort().map((相对) => ({ path: 相对, bytes: 快照.get(相对).字节数, sha256: 快照.get(相对).sha256 })),
       packages: 产物,
       differences: {
         filesCompared: 白名单.length,
-        identicalFiles: 白名单.filter((p) => p !== "package.json"),
-        differentFiles: ["package.json"],
+        identicalFiles: 白名单.filter((p) => !允许差异.has(p)),
+        differentFiles: ["package.json", "lib/trial-stats.js"],
         packageJsonFields: [{ field: "version", release: 基础版本, trial: 试用版本 }],
+        statsModule: {
+          path: "lib/trial-stats.js",
+          release: 快照.get("lib/trial-stats.js").sha256,
+          trial: 快照.get(试用采集器相对).sha256,
+          verifiedImplementation: { release: 源码角色.正式, trial: 源码角色.试用 },
+        },
       },
     };
     // 最终输出包的一次性核验：目录归属 + 身份 + 普通文件 + 字节 + SHA256 + 与已核验内存原件一致
@@ -611,8 +733,8 @@ async function main() {
     if (临项 && 试着删除已写(临项)) 已写文件们.splice(已写文件们.indexOf(临项), 1);
     输出已写 = true;
 
-    console.log("双版本离线构建完成（preview 样包，eligibleForTrial=false，statsEnabled=false）");
-    for (const p of 产物) console.log("  " + p.role + "  " + p.file + "  " + p.bytes + " 字节  sha256 " + p.sha256);
+    console.log("双版本离线构建完成（preview 样包，eligibleForTrial=false；statsEnabled 按包记录：试用包 true，正式包 false）");
+    for (const p of 产物) console.log("  " + p.role + "  " + p.file + "  " + p.bytes + " 字节  sha256 " + p.sha256 + "  statsEnabled=" + p.statsEnabled);
     console.log("  清单 manifest.json");
   } catch (e) {
     // 统一失败处理：提交前失败 → 撤自己写的文件；提交后失败 → 先安全撤销自己的 manifest，撤不掉就保留全部产物（绝不制造空壳清单）

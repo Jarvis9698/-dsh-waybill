@@ -14,7 +14,9 @@ import { 读tgz } from "../scripts/build-tar.mjs";
 const 此处 = dirname(fileURLToPath(import.meta.url));
 const 仓库根 = join(此处, "..");
 const 构建脚本 = join(仓库根, "scripts", "build.mjs");
-const 白名单 = ["LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/coordinator.js", "lib/index.js", "package.json"];
+const 白名单 = ["LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/coordinator.js", "lib/index.js", "lib/trial-stats.js", "package.json"];
+const 试用采集器相对 = "trial/trial-stats.js";
+const 允许差异 = new Set(["package.json", "lib/trial-stats.js"]);
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
 
 const 临时们 = [];
@@ -65,7 +67,7 @@ function 包内容(tgz路径) {
   }
   return 表;
 }
-const 文件们 = ["package.json", "LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/coordinator.js", "lib/index.js", "client/it_master.py", "scripts/build.mjs", "scripts/build-tar.mjs"];
+const 文件们 = ["package.json", "LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/coordinator.js", "lib/index.js", "lib/trial-stats.js", "trial/trial-stats.js", "client/it_master.py", "scripts/build.mjs", "scripts/build-tar.mjs"];
 function 复制项目(目标, 选项 = {}) {
   for (const 相对 of 文件们) {
     if (选项.跳过?.includes(相对)) continue;
@@ -92,10 +94,10 @@ test("01 正常双版本构建：3 个产物、白名单、清单字段、实际
 
   assert.deepEqual(readdirSync(out).sort(), ["dsh-waybill-0.7.0-rc.1.tgz", "dsh-waybill-0.7.0.tgz", "manifest.json"]);
   const m = 读清单(out);
-  assert.equal(m.manifestFormat, 1);
+  assert.equal(m.manifestFormat, 2);
   assert.equal(m.mode, "preview");
   assert.equal(m.eligibleForTrial, false);
-  assert.equal(m.statsEnabled, false);
+  assert.equal("statsEnabled" in m, false, "顶层不再放可能误导的 statsEnabled；统计开关按包记录");
   assert.equal(m.baseVersion, "0.7.0");
   assert.equal(m.rc, 1);
   assert.match(m.git.head, /^[0-9a-f]{40}$/);
@@ -105,7 +107,7 @@ test("01 正常双版本构建：3 个产物、白名单、清单字段、实际
   assert.equal(m.client.path, "client/it_master.py");
   assert.equal(m.client.sha256, sha256(readFileSync(join(仓库根, "client", "it_master.py"))));
 
-  assert.deepEqual(m.inputs.map((x) => x.path), [...白名单].sort());
+  assert.deepEqual(m.inputs.map((x) => x.path), [...白名单, 试用采集器相对].sort());
   for (const 项 of m.inputs) {
     const 内容 = readFileSync(join(仓库根, ...项.path.split("/")));
     assert.equal(项.sha256, sha256(内容), "输入摘要：" + 项.path);
@@ -144,12 +146,27 @@ test("01 正常双版本构建：3 个产物、白名单、清单字段、实际
   assert.ok(!文本.includes("dsh-waybill-build-"), "清单含临时目录名");
   assert.ok(!文本.includes("?? "), "清单含原始 git 状态");
   assert.ok(!/[A-Za-z]:\\\\/.test(文本), "清单含盘符路径");
-  assert.equal(m.differences.filesCompared, 7);
-  assert.deepEqual(m.differences.differentFiles, ["package.json"]);
+  assert.equal(m.differences.filesCompared, 8);
+  assert.deepEqual(m.differences.differentFiles, ["package.json", "lib/trial-stats.js"]);
+  assert.deepEqual(m.differences.statsModule, {
+    path: "lib/trial-stats.js",
+    release: m.packages[1].files.find((f) => f.path === "lib/trial-stats.js").sha256,
+    trial: m.packages[0].files.find((f) => f.path === "lib/trial-stats.js").sha256,
+    verifiedImplementation: { release: "none", trial: "local-jsonl" },
+  });
+  assert.equal(m.packages[0].statsRole, "collector");
+  assert.equal(m.packages[1].statsRole, "noop");
+  assert.equal(m.packages[0].statsEnabled, true);
+  assert.equal(m.packages[1].statsEnabled, false);
+  // 正式包统计模块 == 源码空实现；试用包统计模块 == 真实采集器源文件
+  assert.equal(m.packages[1].files.find((f) => f.path === "lib/trial-stats.js").sha256,
+    sha256(readFileSync(join(仓库根, "lib", "trial-stats.js"))));
+  assert.equal(m.packages[0].files.find((f) => f.path === "lib/trial-stats.js").sha256,
+    sha256(readFileSync(join(仓库根, "trial", "trial-stats.js"))));
   assert.deepEqual(m.differences.packageJsonFields, [{ field: "version", release: "0.7.0", trial: "0.7.0-rc.1" }]);
 });
 
-test("02 两包除 package.json 版本外完全一致；差异只有 version", () => {
+test("02 两包只差 package.json 的 version 与 lib/trial-stats.js；其余文件逐字节相同", () => {
   const 根 = 建临时("wb-02-");
   const out = join(根, "out");
   assert.equal(跑构建(["--rc", "2", "--out", out]).状态, 0);
@@ -157,9 +174,16 @@ test("02 两包除 package.json 版本外完全一致；差异只有 version", (
   const 试用 = 包内容(join(out, "dsh-waybill-0.7.0-rc.2.tgz"));
   const 正式 = 包内容(join(out, "dsh-waybill-0.7.0.tgz"));
   for (const 相对 of 白名单) {
-    if (相对 === "package.json") continue;
+    if (允许差异.has(相对)) continue;
     assert.ok(试用.get(相对).equals(正式.get(相对)), "两包同一文件应逐字节相同：" + 相对);
   }
+  // 统计模块是允许的另一处差异：正式 == 源码空实现；试用 == 真实采集器源文件
+  assert.ok(!试用.get("lib/trial-stats.js").equals(正式.get("lib/trial-stats.js")), "试用包应换成真实采集器");
+  assert.ok(正式.get("lib/trial-stats.js").equals(readFileSync(join(仓库根, "lib", "trial-stats.js"))));
+  assert.ok(试用.get("lib/trial-stats.js").equals(readFileSync(join(仓库根, "trial", "trial-stats.js"))));
+  assert.ok(!正式.get("lib/trial-stats.js").toString("utf8").includes("local-jsonl"), "正式包不得含真实采集器");
+  assert.ok(试用.get("lib/trial-stats.js").toString("utf8").includes("local-jsonl"));
+  assert.ok(!试用.has("trial/trial-stats.js"), "真实采集器原路径不得打进包");
   const 试用清单 = JSON.parse(试用.get("package.json").toString("utf8"));
   const 正式清单 = JSON.parse(正式.get("package.json").toString("utf8"));
   assert.equal(试用清单.version, "0.7.0-rc.2");
