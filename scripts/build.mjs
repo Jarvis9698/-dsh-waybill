@@ -1,17 +1,25 @@
 #!/usr/bin/env node
 /**
- * dsh-waybill 离线双版本构建（发布准备 A 批）。
+ * dsh-waybill 离线双版本构建（发布准备 A/B/C 批）。
  *
- * 用法：node scripts/build.mjs --rc <RC序号> --out <仓库外的新绝对目录>
+ * 用法：
+ *   preview（默认）：node scripts/build.mjs [--mode preview] --rc <RC序号> --out <仓库外的新绝对目录>
+ *   candidate：     node scripts/build.mjs --mode candidate --commit <40位提交号> --preview-sha256 <64位预览清单摘要> --rc <RC序号> --out <仓库外的新绝对目录>
  *
- * 依据 docs/双构建与试用统计.md 第 1、2 节：
- *   - 从同一份输入快照（7 个白名单文件）在独立临时目录生成两个 staging 目录；
- *   - 只把试用包临时 package.json 的 version 换成 <基础版本>-rc.<RC序号>；
+ * 依据 docs/双构建与试用统计.md 第 2、4 节：
+ *   - 从同一份输入快照（白名单 8 个文件 + 试用采集器）在独立临时目录生成两个 staging 目录；
+ *   - 只把试用包临时 package.json 的 version 换成 <基础版本>-rc.<RC序号>，并换上真实试用采集器；
  *   - 在 staging 内 npm pack --offline --ignore-scripts（不联网、不装、不发布、不跑生命周期脚本）；
  *   - 解析实际 tgz：路径、类型、重复项、内容 SHA-256、两包差异、版本/入口一致性、实际加载能力；
- *   - 全部核验通过后才把两个包和 manifest.json（mode=preview / eligibleForTrial=false / statsEnabled=false）写进输出目录。
+ *   - 两包共用同一套打包、校验、加载与统计角色验证流程；清单统一由 生成清单()/序列化清单() 产出；
+ *   - preview：输出 manifestFormat=2 / mode=preview / eligibleForTrial=false（允许脏工作区）；
+ *   - candidate：要求 干净提交 + 注释标签 refs/tags/v<基础版本>-rc.<RC序号> + 受审输入与提交原始 blob 逐字节一致，
+ *     并先在内存中复现与 preview 完全一致的格式 2 清单，其 SHA-256 必须匹配 --preview-sha256；
+ *     最终清单为 manifestFormat=3 / mode=candidate / eligibleForTrial=true，并带 candidate 对象。
+ *   - 全部核验通过后才把两个包和 manifest.json 写进输出目录（manifest.json 最后原子提交）。
  *
- * 约束：只读仓库输入与 Git 信息；不在仓库里写任何文件；失败非零退出、不留下 manifest；只清理本次创建的临时内容。
+ * 约束：只读仓库输入与 Git 引用（--no-optional-locks / --no-replace-objects，禁止重定向环境变量）；
+ * 不在仓库里写任何文件、不创建分支/标签/提交；失败非零退出、不留下有效清单；只清理本次创建的临时内容。
  * 测试可用环境变量 WAYBILL_BUILD_NPM_CLI 指定 npm-cli.js 的路径（默认用与当前 node 一起安装的 npm）。
  */
 import { deepStrictEqual } from "node:assert";
@@ -35,7 +43,6 @@ const 允许差异 = new Set(["package.json", "lib/trial-stats.js"]);
 const 客户端相对 = "client/it_master.py";
 /** 受审的正式版统计空实现（lib/trial-stats.js）的稳定摘要：正式实现必须逐字节等于它，否则拒绝构建。 */
 const 受审空实现摘要 = "56ab0dd68e549014c1b802043b287bd6500a9a5315d08c2d5d33ccd0525af355";
-const 清单格式版本 = 2;
 
 class 构建错误 extends Error {}
 const 失败 = (消息) => { throw new 构建错误(消息); };
@@ -47,19 +54,39 @@ const 规范 = (p) => {
 };
 
 // ── 参数 ─────────────────────────────────────────────────────
+const 合法参数名 = new Set(["--rc", "--out", "--mode", "--commit", "--preview-sha256"]);
 function 解析参数(参数们) {
   const 值 = new Map();
   for (let i = 0; i < 参数们.length; i++) {
     const 项 = 参数们[i];
-    if (项 === "--rc" || 项 === "--out") {
-      if (值.has(项)) 失败("参数重复：" + 项);
-      if (i + 1 >= 参数们.length) 失败("参数缺少取值：" + 项);
-      值.set(项, 参数们[++i]);
-    } else 失败("未知参数或多余输入：" + 项);
+    if (!合法参数名.has(项)) 失败("未知参数或多余输入：" + 项);
+    if (值.has(项)) 失败("参数重复：" + 项);
+    if (i + 1 >= 参数们.length || String(参数们[i + 1]).startsWith("--")) 失败("参数缺少取值：" + 项);
+    值.set(项, 参数们[++i]);
   }
+  const 模式 = 值.has("--mode") ? 值.get("--mode") : "preview";
+  if (模式 !== "preview" && 模式 !== "candidate") 失败("未知构建模式：" + JSON.stringify(模式) + "（只允许 preview、candidate）");
   if (!值.has("--rc")) 失败("缺少必填参数 --rc <RC 序号>");
   if (!值.has("--out")) 失败("缺少必填参数 --out <新的绝对输出目录>");
-  return { rc文本: 值.get("--rc"), out文本: 值.get("--out") };
+  const 结果 = { 模式, rc文本: 值.get("--rc"), out文本: 值.get("--out"), commit文本: null, 预览摘要文本: null };
+  if (模式 === "preview") {
+    if (值.has("--commit")) 失败("preview 模式不接受候选专用参数 --commit");
+    if (值.has("--preview-sha256")) 失败("preview 模式不接受候选专用参数 --preview-sha256");
+  } else {
+    if (!值.has("--commit")) 失败("candidate 模式缺少必填参数 --commit <40 位完整提交号>");
+    if (!值.has("--preview-sha256")) 失败("candidate 模式缺少必填参数 --preview-sha256 <64 位预览清单 SHA-256>");
+    结果.commit文本 = 值.get("--commit");
+    结果.预览摘要文本 = 值.get("--preview-sha256");
+  }
+  return 结果;
+}
+
+/** 严格校验十六进制标识（固定长度、只含 0-9a-fA-F），统一转为小写。 */
+function 校验十六进制标识(文本, 位长, 名) {
+  if (typeof 文本 !== "string" || !new RegExp("^[0-9a-fA-F]{" + 位长 + "}$").test(文本)) {
+    失败(名 + " 必须是 " + 位长 + " 位十六进制标识：" + JSON.stringify(文本));
+  }
+  return 文本.toLowerCase();
 }
 
 function 校验RC(文本) {
@@ -112,13 +139,26 @@ function 读快照() {
 }
 
 // ── Git 信息（只读） ─────────────────────────────────────────
+const git只读环境 = () => ({ ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1" });
+const git只读参数 = (参数) => ["--no-replace-objects", "--no-optional-locks", ...参数];
 function 跑git(参数) {
-  // 只读：--no-optional-locks + GIT_OPTIONAL_LOCKS=0，避免 git status 刷新 .git/index
-  const 环境 = { ...process.env, GIT_OPTIONAL_LOCKS: "0" };
-  const r = spawnSync("git", ["--no-optional-locks", ...参数], { cwd: 仓库根, encoding: "utf8", env: 环境 });
+  // 只读：--no-optional-locks + GIT_OPTIONAL_LOCKS=0，避免 git status 刷新 .git/index；
+  // --no-replace-objects + GIT_NO_REPLACE_OBJECTS=1，禁用替换对象（防止被替换对象伪造 HEAD/标签/blob）
+  const r = spawnSync("git", git只读参数(参数), { cwd: 仓库根, encoding: "utf8", env: git只读环境() });
   if (r.error) 失败("无法执行 git：" + (r.error.message || String(r.error)));
   if (r.status !== 0) 失败("git " + 参数.join(" ") + " 失败：" + String(r.stderr || r.stdout || "").trim().slice(0, 200));
   return String(r.stdout ?? "");
+}
+function 跑git原始(参数) {
+  const r = spawnSync("git", git只读参数(参数), { cwd: 仓库根, env: git只读环境(), maxBuffer: 128 * 1024 * 1024 });
+  if (r.error) 失败("无法执行 git：" + (r.error.message || String(r.error)));
+  if (r.status !== 0) 失败("git " + 参数.join(" ") + " 失败：" + String(r.stderr ?? "").toString().trim().slice(0, 200));
+  if (Buffer.isBuffer(r.stdout)) return r.stdout;
+  return Buffer.from(String(r.stdout ?? ""), "utf8");
+}
+function 跑git试(参数) {
+  const r = spawnSync("git", git只读参数(参数), { cwd: 仓库根, encoding: "utf8", env: git只读环境(), maxBuffer: 32 * 1024 * 1024 });
+  return { 状态: r.error ? -1 : (r.status ?? -1), 输出: String(r.stdout ?? ""), 错误: String(r.stderr ?? "") };
 }
 
 function 读git信息() {
@@ -126,6 +166,135 @@ function 读git信息() {
   if (!/^[0-9a-f]{40}$/.test(head)) 失败("读不到 Git 完整 HEAD");
   const 状态 = 跑git(["-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=normal"]);
   return { head, dirty: 状态.trim().length > 0 };
+}
+
+// ── 候选模式：Git 来源与受审输入原始 blob 校验（全部只读） ──────
+/** 候选模式受审输入（按路径排序）：8 个白名单文件 + 试用采集器 + 客户端 + 本项目构建脚本。 */
+const 受审输入们 = [...白名单, 试用采集器相对, 客户端相对, "scripts/build.mjs", "scripts/build-tar.mjs"].sort();
+/** 会重定向仓库 / 工作树 / 索引 / 对象库定位或注入 Git 配置的环境变量：候选模式一律拒绝。 */
+const 禁用Git重定向变量 = [
+  "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE", "GIT_CEILING_DIRECTORIES",
+  "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+];
+function 校验Git环境() {
+  for (const 名 of 禁用Git重定向变量) {
+    if (process.env[名] !== undefined && process.env[名] !== "") 失败("拒绝受重定向的 Git 环境变量：" + 名 + "（候选构建要求实际仓库、工作树与索引定位不被重定向）");
+  }
+}
+
+/** 校验候选注释标签：必须存在、为 annotated tag、内部名称一致、直接指向 commit 且等于指定提交；返回标签对象 ID。 */
+function 验证候选标签(标签名, commit) {
+  const 引用 = "refs/tags/" + 标签名;
+  // 精确完整引用查询：git show-ref --verify 只认 refs/... 的完整引用名，不做 rev-parse 的引用名自动展开
+  // （rev-parse refs/tags/x 还会继续尝试 refs/tags/refs/tags/x 等其他位置，不能作为标签存在性证明）。
+  const 存在 = 跑git试(["show-ref", "--verify", "--hash", 引用]);
+  const oid = 存在.输出.trim();
+  if (存在.状态 !== 0 || !/^[0-9a-f]{40}$/.test(oid)) {
+    const 同名分支 = 跑git试(["show-ref", "--verify", "--hash", "refs/heads/" + 标签名]);
+    const 提示 = 同名分支.状态 === 0 && /^[0-9a-f]{40}$/.test(同名分支.输出.trim()) ? "（仅有同名分支 refs/heads/" + 标签名 + "，同名分支不能替代候选标签）" : "";
+    失败("候选标签缺失：" + 引用 + 提示);
+  }
+  const 类 = 跑git(["cat-file", "-t", oid]).trim();
+  if (类 === "commit") 失败("候选标签是轻量标签，必须使用注释标签（annotated tag）：" + 引用);
+  if (类 !== "tag") 失败("候选标签引用指向的对象类型异常（" + 类 + "）：" + 引用);
+  const 正文 = 跑git(["cat-file", "tag", oid]);
+  const 头 = 正文.split(/\r?\n\r?\n/)[0].split(/\r?\n/);
+  const 取头 = (名) => { const 行 = 头.find((l) => l.startsWith(名 + " ")); return 行 ? 行.slice(名.length + 1).trim() : null; };
+  const 对象 = 取头("object");
+  const 类型 = 取头("type");
+  const 内部名 = 取头("tag");
+  if (内部名 !== 标签名) 失败("候选标签内部名称与预期不一致：" + JSON.stringify(内部名) + " ≠ " + JSON.stringify(标签名));
+  if (类型 === "tag") 失败("拒绝嵌套标签（标签指向另一个标签对象）：" + 引用);
+  if (类型 !== "commit") 失败("候选标签目标类型必须是 commit：" + JSON.stringify(类型));
+  if (对象 !== commit) 失败("候选标签指向的提交与 --commit 不一致：" + String(对象));
+  return { 标签名, 引用, tagObject: oid };
+}
+
+/** 列出指定提交里受审输入的树条目（一次 git 调用），核对每个条目都是普通文件 blob。 */
+function 读提交树条目(commit) {
+  const 树 = 跑git原始(["ls-tree", "-z", commit, "--", ...受审输入们]);
+  const 表 = new Map();
+  for (const 记 of 树.toString("utf8").split("\0")) {
+    if (!记) continue;
+    const 制表 = 记.indexOf("\t");
+    if (制表 < 0) 失败("Git 树条目格式异常");
+    const [模式, 类型, oid] = 记.slice(0, 制表).split(" ");
+    const 路径 = 记.slice(制表 + 1);
+    表.set(路径, { 模式, 类型, oid });
+  }
+  const 结果 = new Map();
+  for (const 相对 of 受审输入们) {
+    const 条 = 表.get(相对);
+    if (!条) 失败("Git 树中找不到受审输入：" + 相对);
+    if (条.类型 !== "blob") 失败("Git 树条目不是 blob 对象（" + String(条.类型) + "）：" + 相对);
+    if (条.模式 !== "100644" && 条.模式 !== "100755") 失败("Git 树条目不是普通文件（模式 " + String(条.模式) + "）：" + 相对);
+    if (!/^[0-9a-f]{40}$/.test(条.oid || "")) 失败("Git 树条目 OID 异常：" + 相对);
+    结果.set(相对, 条.oid);
+  }
+  return 结果;
+}
+
+/** 用一次 git cat-file --batch 读取全部受审输入的原始 blob 字节（不走换行转换，不做文本解码）。 */
+function 跑git批blob(oids) {
+  const 唯一 = [...new Set(oids)];
+  const 输入 = Buffer.from(唯一.map((x) => x + "\n").join(""), "ascii");
+  const r = spawnSync("git", git只读参数(["cat-file", "--batch"]), { cwd: 仓库根, env: git只读环境(), input: 输入, maxBuffer: 256 * 1024 * 1024 });
+  if (r.error) 失败("无法执行 git：" + (r.error.message || String(r.error)));
+  if (r.status !== 0) 失败("git cat-file --batch 失败：" + String(r.stderr ?? "").toString().trim().slice(0, 200));
+  const 出 = r.stdout;
+  if (!Buffer.isBuffer(出)) 失败("git cat-file --batch 没有输出");
+  const 表 = new Map();
+  let 偏 = 0;
+  for (const oid of 唯一) {
+    const 换 = 出.indexOf(0x0a, 偏);
+    if (换 < 0) 失败("git cat-file --batch 输出不完整");
+    const 头 = 出.toString("latin1", 偏, 换).split(" ");
+    if (头[0] !== oid) 失败("git cat-file --batch 回应顺序异常");
+    if (头[1] !== "blob") 失败("Git 对象不是 blob：" + String(头[1]));
+    const 大小 = Number(头[2]);
+    const 起 = 换 + 1;
+    if (!Number.isInteger(大小) || 大小 < 0 || 起 + 大小 > 出.length) 失败("git cat-file --batch 输出长度异常");
+    表.set(oid, Buffer.from(出.subarray(起, 起 + 大小)));
+    偏 = 起 + 大小 + 1;
+  }
+  return 表;
+}
+
+/**
+ * 候选来源校验（在构建开始、提交清单前、提交后最终确认时各调用一次）：
+ *  - 拒绝 Git 环境重定向；
+ *  - 仓库根 == Git 工作树根；HEAD == --commit；暂存区/工作树/未跟踪全部干净；
+ *  - 候选标签存在且为注释标签、内部名称一致、直接指向该提交；标签对象 ID 构建期间不得变化；
+ *  - 12 个受审输入：磁盘（常规文件安全检查）== 指定提交的原始 blob 逐字节 == 用于打包的固定快照；构建期间不得变化。
+ */
+function 候选来源校验({ commit, 标签名, 对照, 快照, 标签对象 }) {
+  校验Git环境();
+  const 顶 = 跑git(["rev-parse", "--show-toplevel"]).trim();
+  let 顶真, 仓真;
+  try { 顶真 = realpathSync.native(顶); 仓真 = realpathSync.native(仓库根); } catch { 失败("无法解析 Git 工作树根的真实路径"); }
+  if (规范(顶真) !== 规范(仓真)) 失败("脚本所在仓库根与实际 Git 工作树根不一致：" + 顶);
+  const head = 跑git(["rev-parse", "HEAD"]).trim();
+  if (!/^[0-9a-f]{40}$/.test(head)) 失败("读不到 Git 完整 HEAD");
+  if (head !== commit) 失败("Git HEAD 与 --commit 不一致：HEAD " + head + " ≠ " + commit);
+  const 脏 = 跑git(["-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=normal"]);
+  if (脏.trim().length > 0) 失败("候选构建要求暂存区、工作树和未跟踪文件全部干净（首个条目：" + 脏.trim().split(/\r?\n/)[0].slice(0, 80) + "）");
+  const 标签 = 验证候选标签(标签名, commit);
+  if (标签对象 && 标签.tagObject !== 标签对象) 失败("构建期间候选标签对象发生变化（引用被移动或替换）：" + 标签.引用);
+  const 树OID = 读提交树条目(commit);
+  const blob表 = 跑git批blob([...树OID.values()]);
+  const 摘要 = new Map();
+  for (const 相对 of 受审输入们) {
+    const 盘 = 读常规文件(相对, "受审输入");
+    const blob = blob表.get(树OID.get(相对));
+    if (!blob || 盘.内容.length !== blob.length || !盘.内容.equals(blob)) 失败("实际输入与指定提交的原始 blob 不一致（含隐藏修改或换行差异）：" + 相对);
+    if (快照 && 快照.has(相对) && 快照.get(相对).sha256 !== 盘.sha256) 失败("用于打包的固定快照与当前输入不一致：" + 相对);
+    if (对照 && 对照.get(相对) !== 盘.sha256) 失败("构建期间受审输入发生变化：" + 相对);
+    摘要.set(相对, 盘.sha256);
+  }
+  if (快照) for (const 相对 of 快照.keys()) if (!摘要.has(相对)) 失败("固定快照含有未经来源核对的输入：" + 相对);
+  return { commit, 标签名, tagObject: 标签.tagObject, 摘要 };
 }
 
 // ── 输出目录安全检查 ─────────────────────────────────────────
@@ -522,11 +691,52 @@ async function 校验统计角色(快照, 临时) {
   return { 正式: 正式模.统计实现, 试用: 试用模.统计实现 };
 }
 
+// ── 清单生成（preview 与 candidate 共用同一生成与序列化逻辑） ──
+/** 生成清单对象：两种模式字段与顺序一致；仅 candidate 模式追加 candidate 对象并把格式/模式/资格置为 3/candidate/true。 */
+function 生成清单({ 模式, 候选, git, npm版本, 基础版本, 试用版本, rc, 客户端, 快照, 产物, 源码角色 }) {
+  const 是候选 = 模式 === "candidate";
+  return {
+    manifestFormat: 是候选 ? 3 : 2,
+    mode: 模式,
+    eligibleForTrial: 是候选,
+    git: { head: git.head, dirty: git.dirty },
+    node: process.version,
+    npm: npm版本,
+    baseVersion: 基础版本,
+    rc,
+    client: { path: 客户端相对, bytes: 客户端.字节数, sha256: 客户端.sha256 },
+    inputs: [...白名单, 试用采集器相对].sort().map((相对) => ({ path: 相对, bytes: 快照.get(相对).字节数, sha256: 快照.get(相对).sha256 })),
+    packages: 产物,
+    differences: {
+      filesCompared: 白名单.length,
+      identicalFiles: 白名单.filter((p) => !允许差异.has(p)),
+      differentFiles: ["package.json", "lib/trial-stats.js"],
+      packageJsonFields: [{ field: "version", release: 基础版本, trial: 试用版本 }],
+      statsModule: {
+        path: "lib/trial-stats.js",
+        release: 快照.get("lib/trial-stats.js").sha256,
+        trial: 快照.get(试用采集器相对).sha256,
+        verifiedImplementation: { release: 源码角色.正式, trial: 源码角色.试用 },
+      },
+    },
+    ...(是候选 ? { candidate: 候选 } : {}),
+  };
+}
+const 序列化清单 = (清单) => Buffer.from(JSON.stringify(清单, null, 2) + "\n", "utf8");
+
 // ── 主流程 ───────────────────────────────────────────────────
 async function main() {
-  const { rc文本, out文本 } = 解析参数(process.argv.slice(2));
+  const { 模式, rc文本, out文本, commit文本, 预览摘要文本 } = 解析参数(process.argv.slice(2));
+  const 是候选 = 模式 === "candidate";
   const rc = 校验RC(rc文本);
   const out = 校验输出路径(out文本);
+  let 指定提交 = null;
+  let 期望预览摘要 = null;
+  if (是候选) {
+    校验Git环境();
+    指定提交 = 校验十六进制标识(commit文本, 40, "--commit");
+    期望预览摘要 = 校验十六进制标识(预览摘要文本, 64, "--preview-sha256");
+  }
 
   const 快照 = 读快照();
   let 基础清单;
@@ -539,6 +749,11 @@ async function main() {
   const 试用版本 = 基础版本 + "-rc." + rc;
   const 试用文件名 = 基础清单.name + "-" + 试用版本 + ".tgz";
   const 正式文件名 = 基础清单.name + "-" + 基础版本 + ".tgz";
+  const 标签名 = "v" + 基础版本 + "-rc." + rc;
+
+  // 0a) 候选模式：构建开始时的来源校验（仓库根、HEAD、干净状态、注释标签、受审输入 vs 提交原始 blob）
+  let 候选初 = null;
+  if (是候选) 候选初 = 候选来源校验({ commit: 指定提交, 标签名, 对照: null, 快照, 标签对象: null });
 
   const npmCli = 找npmCli();
   const 临时 = mkdtempSync(join(tmpdir(), "dsh-waybill-build-"));
@@ -660,49 +875,57 @@ async function main() {
       包信息("trial", 试用文件名, 试用版本, 试用字节数, 试用包摘要, 试用验, 试用加载),
       包信息("release", 正式文件名, 基础版本, 正式字节数, 正式包摘要, 正式验, 正式加载),
     ];
-    const manifest = {
-      manifestFormat: 清单格式版本,
-      mode: "preview",
-      eligibleForTrial: false,
-      git: { head: git.head, dirty: git.dirty },
-      node: process.version,
-      npm: npm版本,
-      baseVersion: 基础版本,
-      rc,
-      client: { path: 客户端相对, bytes: 客户端.字节数, sha256: 客户端.sha256 },
-      inputs: [...白名单, 试用采集器相对].sort().map((相对) => ({ path: 相对, bytes: 快照.get(相对).字节数, sha256: 快照.get(相对).sha256 })),
-      packages: 产物,
-      differences: {
-        filesCompared: 白名单.length,
-        identicalFiles: 白名单.filter((p) => !允许差异.has(p)),
-        differentFiles: ["package.json", "lib/trial-stats.js"],
-        packageJsonFields: [{ field: "version", release: 基础版本, trial: 试用版本 }],
-        statsModule: {
-          path: "lib/trial-stats.js",
-          release: 快照.get("lib/trial-stats.js").sha256,
-          trial: 快照.get(试用采集器相对).sha256,
-          verifiedImplementation: { release: 源码角色.正式, trial: 源码角色.试用 },
-        },
-      },
+    // 清单统一由 生成清单()/序列化清单() 产出：预览格式 2 清单在两种模式下都先（在内存里）生成同一份。
+    // candidate 先用这份格式 2 预览清单的原始字节 SHA-256 与 --preview-sha256 比对（不读取任何旧预览目录）；
+    // 比对通过后，最终清单才换成格式 3（mode=candidate / eligibleForTrial=true / candidate 对象）。
+    const 清单共用 = { git, npm版本, 基础版本, 试用版本, rc, 客户端, 快照, 产物, 源码角色 };
+    const 预览清单 = 生成清单({ ...清单共用, 模式: "preview", 候选: null });
+    const 预览字节 = 序列化清单(预览清单);
+    const 预览摘要 = sha256(预览字节);
+    let 新清单文本;
+    if (是候选) {
+      if (预览摘要 !== 期望预览摘要) {
+        失败("预览摘要不匹配：本次构建对应的格式 2 预览清单 SHA-256 为 " + 预览摘要 + "，与 --preview-sha256 " + 期望预览摘要 + " 不一致");
+      }
+      const 候选清单 = 生成清单({
+        ...清单共用, 模式: "candidate",
+        候选: { tag: 标签名, tagObject: 候选初.tagObject, previewSha256: 期望预览摘要, trialFile: 试用文件名 },
+      });
+      新清单文本 = 序列化清单(候选清单).toString("utf8");
+    } else {
+      新清单文本 = 预览字节.toString("utf8");
+    }
+    // 最终输出文件的统一核验单元：身份 + 普通文件 + 字节 + SHA256 + 与已核验内存原件一致
+    const 查输出文件 = (文件, 期望字节, 期望摘要, 记录身) => {
+      const 现 = 身份(join(out, 文件));
+      if (!现 || 现.链接 || !现.是文件) 失败("最终输出文件身份异常（缺失、被替换或非普通文件）：" + 文件);
+      if (!同身份(现, 记录身)) 失败("最终输出文件已被替换（身份变化）：" + 文件);
+      const 内容 = 读文件重试(join(out, 文件));
+      if (内容.length !== 期望字节.length || sha256(内容) !== 期望摘要) 失败("最终输出包内容被改动：" + 文件);
+      return 内容.length;
     };
-    // 最终输出包的一次性核验：目录归属 + 身份 + 普通文件 + 字节 + SHA256 + 与已核验内存原件一致
+    // 最终输出包的一次性核验：目录归属 + 两个包
     const 核验最终包 = () => {
       复核输出目录(out, 归属);
-      const 查 = (文件, 期望字节, 期望摘要, 记录身) => {
-        const 现 = 身份(join(out, 文件));
-        if (!现 || 现.链接 || !现.是文件) 失败("最终输出文件身份异常（缺失、被替换或非普通文件）：" + 文件);
-        if (!同身份(现, 记录身)) 失败("最终输出文件已被替换（身份变化）：" + 文件);
-        const 内容 = 读文件重试(join(out, 文件));
-        if (内容.length !== 期望字节.length || sha256(内容) !== 期望摘要) 失败("最终输出包内容被改动：" + 文件);
-        return 内容.length;
-      };
-      查(试用文件名, 试用包字节, 试用包摘要, 试写身);
-      查(正式文件名, 正式包字节, 正式包摘要, 正写身);
+      查输出文件(试用文件名, 试用包字节, 试用包摘要, 试写身);
+      查输出文件(正式文件名, 正式包字节, 正式包摘要, 正写身);
+    };
+    // 完整交付一致性核验：目录归属 + manifest.json（普通文件、身份 == 本次提交身份、内容/字节/SHA-256） + 两个包
+    // 用于提交后一致性确认、以及候选阶段 C 耗时来源复核之后的最后一次核验（此后不再做任何耗时外部操作）
+    const 核验交付物 = () => {
+      复核输出目录(out, 归属);
+      const 清现 = 身份(正式清单路径);
+      if (!清现 || 清现.链接 || !清现.是文件) 失败("最终 manifest.json 身份异常（缺失、被替换或非普通文件）");
+      if (!同身份(清现, 临写身)) 失败("最终 manifest.json 已被替换（身份变化）");
+      const 清单读回 = 读文件重试(正式清单路径);
+      if (清单读回.length !== 清单字节.length || sha256(清单读回) !== 清单摘要) 失败("manifest.json 提交后内容被改动");
+      查输出文件(试用文件名, 试用包字节, 试用包摘要, 试写身);
+      查输出文件(正式文件名, 正式包字节, 正式包摘要, 正写身);
     };
 
-    // 清单：独占临时文件写全 → 复核归属 → 提交前再次核验两个最终包 → linkSync 原子提交 → 提交后一致性核验
+    // 清单：独占临时文件写全 → 复核归属 → 提交前再次核验两个最终包 →（候选：提交前来源复核）→ linkSync 原子提交 → 提交后一致性核验（候选：最终来源复核）
     // 提交时点 = linkSync(临时清单, manifest.json) 成功那一刻；提交后的任何失败都走「先撤销清单、再撤销包」的统一回滚。
-    const 清单文本 = JSON.stringify(manifest, null, 2) + "\n";
+    const 清单文本 = 新清单文本;
     const 清单字节 = Buffer.from(清单文本, "utf8");
     const 清单摘要 = sha256(清单字节);
     正式清单路径 = join(out, "manifest.json");
@@ -710,6 +933,8 @@ async function main() {
     const 临写身 = 独占写文件(临时清单, 清单文本);
     记已写(已写文件们, 临时清单, 临写身, 清单文本);
     核验最终包();                                   // 临时清单准备好之后、正式提交之前的再次核验
+    // 候选阶段 B：正式提交 manifest.json 之前，复核 HEAD、标签对象、干净状态与受审输入（含打包固定快照）
+    if (是候选) 候选来源校验({ commit: 指定提交, 标签名, 对照: 候选初.摘要, 快照, 标签对象: 候选初.tagObject });
     try {
       linkSync(临时清单, 正式清单路径);
     } catch (e) {
@@ -722,18 +947,25 @@ async function main() {
     清单归属已确认 = true;
     已写文件们.push({ 路径: 正式清单路径, dev: 临写身.dev, ino: 临写身.ino, 摘要: 清单摘要, 字节: 清单字节.length });
 
-    // 提交后的最终一致性：清单内容 + 两个实际包 + 目录归属
-    const 清单读回 = 读文件重试(正式清单路径);
-    if (清单读回.length !== 清单字节.length || sha256(清单读回) !== 清单摘要) 失败("manifest.json 提交后内容被改动");
-    核验最终包();
-    复核输出目录(out, 归属);
+    // 提交后的最终一致性：目录归属 + manifest.json 身份/内容 + 两个实际包
+    核验交付物();
+    // 候选阶段 C：清单提交后最终一致性确认时，再复核一次来源（HEAD、标签对象、干净状态与受审输入；含 Git 等外部进程调用）
+    if (是候选) 候选来源校验({ commit: 指定提交, 标签名, 对照: 候选初.摘要, 快照, 标签对象: 候选初.tagObject });
+    // 阶段 C 是耗时复核，期间交付物仍可能被外部改写：在报告成功之前，再做一次完整交付一致性核验。
+    // 这次核验之后不再安排任何 Git / npm 等外部进程操作，只做本地的临时清单名清理与输出。
+    核验交付物();
 
     // 验证全部通过 → 删掉临时清单名（身份一致才删；删不掉也不影响已交付内容）
     const 临项 = 已写文件们.find((x) => x.路径 === 临时清单);
     if (临项 && 试着删除已写(临项)) 已写文件们.splice(已写文件们.indexOf(临项), 1);
     输出已写 = true;
 
-    console.log("双版本离线构建完成（preview 样包，eligibleForTrial=false；statsEnabled 按包记录：试用包 true，正式包 false）");
+    if (是候选) {
+      console.log("双版本离线构建完成（candidate 候选包：manifestFormat=3、mode=candidate、eligibleForTrial=true（仅表示试用包满足构建准入，不代表已授权安装或发布）；statsEnabled 按包记录：试用包 true，正式包 false）");
+      console.log("  候选标签 " + 标签名 + "  标签对象 " + 候选初.tagObject + "  预览摘要 " + 期望预览摘要);
+    } else {
+      console.log("双版本离线构建完成（preview 预览样包：manifestFormat=2、mode=preview、eligibleForTrial=false；statsEnabled 按包记录：试用包 true，正式包 false）");
+    }
     for (const p of 产物) console.log("  " + p.role + "  " + p.file + "  " + p.bytes + " 字节  sha256 " + p.sha256 + "  statsEnabled=" + p.statsEnabled);
     console.log("  清单 manifest.json");
   } catch (e) {
