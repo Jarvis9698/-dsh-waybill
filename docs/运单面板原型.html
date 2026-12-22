@@ -90,7 +90,7 @@ function render(msg=''){
  const match=(r,k)=>k==='all'||(r.who?'bound':'wait')===k
  $('#tabs').innerHTML=[['all','全部'],['bound','已绑定'],['wait','待绑定']].map(([k,t])=>'<button data-action="'+k+'" aria-pressed="'+(k===filter)+'">'+t+' <span class="count">'+rows.filter(r=>match(r,k)).length+'</span></button>').join('')
  const visible=rows.filter(r=>match(r,filter))
- $('#rows').innerHTML=visible.length?'<table><thead><tr><th>DSH 对话</th><th>绑定状态</th><th>外部智能体</th><th>调用次数</th><th>操作</th></tr></thead><tbody>'+visible.map(r=>'<tr data-i="'+r.i+'"><td>'+btn('detail','<span class="icon">'+chat+'</span><span>'+names[r.i]+'<small>'+repos[r.i]+'  /  '+branch(r.i)+'</small></span>','title')+'</td><td>'+(r.who?'<span class="badge ready">已绑定</span>':'<span class="badge amber">待绑定</span>')+'</td><td data-label="外部智能体">'+(r.who||r.request||'<span class="muted">等待使用绑定码</span>')+'</td><td>'+(r.count??'—')+'</td><td><div class="flex ops">'+(r.who?btn('change','换绑','text')+btn('revoke','解绑'):btn(r.request?'check':'ticket',r.request?'确认申请':'管理绑定码',r.request?'primary':'text')+btn('drop','取消'))+'</div></td></tr>').join('')+'</tbody></table>':'<div class="empty"><h3>暂无'+(filter==='bound'?'已绑定':filter==='wait'?'待绑定':'')+'对话</h3><p class="help">选择对话后即可生成一次性绑定码。</p>'+btn('add','选择对话','primary')+'</div>'
+ $('#rows').innerHTML=visible.length?'<table><thead><tr><th>DSH 对话</th><th>绑定状态</th><th>外部智能体</th><th>调用次数</th><th>操作</th></tr></thead><tbody>'+visible.map(r=>'<tr data-i="'+r.i+'"><td>'+btn('detail','<span class="icon">'+chat+'</span><span>'+names[r.i]+'<small>'+repos[r.i]+'  /  '+branch(r.i)+'</small></span>','title')+'</td><td>'+(r.who?'<span class="badge ready">已绑定</span>':'<span class="badge amber">待绑定</span>')+'</td><td data-label="外部智能体">'+(r.who||r.request||'<span class="muted">等待使用绑定码</span>')+'</td><td>'+(r.count??'—')+'</td><td><div class="flex ops">'+(r.who?btn('change','换绑','text')+btn('revoke','解绑'):r.request?btn('check','核对申请','primary'):btn('ticket','管理绑定码','text')+btn('drop','取消'))+'</div></td></tr>').join('')+'</tbody></table>':'<div class="empty"><h3>暂无'+(filter==='bound'?'已绑定':filter==='wait'?'待绑定':'')+'对话</h3><p class="help">选择对话后即可生成一次性绑定码。</p>'+btn('add','选择对话','primary')+'</div>'
  $('#hint').innerHTML=info+'<span>调用次数只统计本次绑定下对话实际领取的外部任务。换绑后从零开始。</span>'
 }
 function context(i){return fields([['接入模式',modeName()],['DSH 对话',names[i]],['工作树','D:/Demo/'+repos[i]],['允许分支',branch(i)],['允许操作','派单、查询和签收本次绑定的任务'],['动态提问','绑定期间始终禁止，包括手动对话。权限审批保留。请在最终回复中查看待确认事项。']])}
@@ -105,7 +105,7 @@ function ticket(r){
  tick()
 }
 function check(r){
- pop('核对绑定申请',fields([['申请方',r.request],['身份来源','演示客户端，未连接真实服务']])+context(r.i)+'<p>确认后该智能体才能调用此对话。拒绝后本次申请和绑定码一起作废。</p>',btn('drop','拒绝')+btn('approve','确认绑定','primary'))
+ pop('核对绑定申请',fields([['申请方',r.request],['身份来源','演示客户端，未连接真实服务']])+context(r.i)+'<p>绑定码已使用。请在五分钟内核对申请，确认后该智能体才能调用此对话。拒绝后需要重新发码。</p>',btn('drop','拒绝')+btn('approve','确认绑定','primary'))
 }
 const greeting="请只检查 Waybill，使用已核准的本机 Python 和 PowerShell。仅当 DSH_WAYBILL_CLIENT 已指向可信的配套脚本绝对路径时，才执行以下检查。\n先运行 python -I -B \"$env:DSH_WAYBILL_CLIENT\" help --json\n仅当帮助成功且 handshakeAvailable 为 true 时，再运行一次 python -I -B \"$env:DSH_WAYBILL_CLIENT\" handshake --json\n入口缺失、版本不支持或检查失败就停止。不要搜索安装、读取项目或对话、使用授权、申请绑定、派单、安装软件或修改配置。\n简短说明客户端是否可用、插件是否可达、协议是否兼容及下一步。未知项请标明未知，不要输出路径、端口或凭据。"
 function guide(){
@@ -155,12 +155,12 @@ document.addEventListener('click',async e=>{
  if(r.until&&r.until<=Date.now())return tick()
  if(a==='detail')return pop('绑定详情',context(r.i)+'<small>授权只覆盖当前绑定，不授予跨项目访问权。</small>',btn('cancel','完成'))
  if(a==='ticket')return pop('等待「'+names[r.i]+'」绑定','<p>原码仅在签发时可见。重新生成将使旧码失效。</p><div id="waiting" class="help">已发给对方？可模拟对方兑换并核对申请。</div>',btn('renew','重新生成')+btn('fake','模拟收到申请','primary'))
- if(a==='fake'){r.request=callers[1];delete r.token;render();return check(r)}
+ if(a==='fake'){r.request=callers[1];delete r.token;r.until=Date.now()+300000;render();return check(r)}
  if(a==='copy'){
  const value='仅供演示，不能实际接入。一次性示例码 '+r.token,output=$('#copied')
  try{await navigator.clipboard.writeText(value);output.textContent='已复制演示指令'}catch{output.textContent=value}return}
  if(a==='renew'){Object.assign(r,invite(r.i));return ticket(r)}
- if(a==='apply'){r.request=callers[+$('#person').value];delete r.token;render();return check(r)}
+ if(a==='apply'){r.request=callers[+$('#person').value];delete r.token;r.until=Date.now()+300000;render();return check(r)}
  if(a==='check')return check(r)
  if(a==='approve'){rows[rows.indexOf(r)]={i:r.i,who:r.request,count:0};dialog.close();filter='all';return render('已模拟授权给 '+r.request)}
  if(a==='drop'){rows=rows.filter(x=>x!==r);dialog.close();return render('本次申请与绑定码已失效。')}
