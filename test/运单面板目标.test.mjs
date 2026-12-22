@@ -6,7 +6,7 @@ import { join, dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as 等待 } from "node:timers/promises";
 import { tmpdir } from "node:os";
-import { 创建目标接入端, 创建目标许可源 } from "../lib/panel-targets.js";
+import { 创建目标接入端, 创建目标许可源, 创建项目接入端 } from "../lib/panel-targets.js";
 import { 登记运行快照 } from "../lib/panel-host.js";
 import { 初始化占位库 } from "../lib/panel-reservations.js";
 
@@ -16,7 +16,7 @@ function 加载(名) {
   return import(pathToFileURL(join(依赖, "@deepseek-ai", 名, "lib", "index.js")).href);
 }
 
-async function 环境(t, 准备) {
+async function 环境(t, 准备, 创建 = 创建目标接入端) {
   const 根 = realpathSync.native(mkdtempSync(join(tmpdir(), "wb-target-")));
   const worktree = join(根, "工作 树"), cwd = join(worktree, "src");
   mkdirSync(cwd, { recursive: true });
@@ -52,15 +52,16 @@ async function 环境(t, 准备) {
       getProjections(live) { return { values: { title: live.title } }; },
     },
   };
-  const 宿主环境 = await 准备?.(t, { 服务, rows, cwd, worktree });
+  const 宿主环境 = await 准备?.(t, { 服务, rows, cwd, worktree, 按项目: 创建 === 创建项目接入端 });
+  const 第二管理者 = { ...owner, signal: new AbortController().signal };
   const ctx = 宿主环境?.ctx ?? { get: n => 服务[n] };
   const 策略 = {
     connection: { createPeer(opts) {
       const c = new AbortController();
       return { ...opts, signal: c.signal, dispose: () => c.abort() };
     } },
-    当前管理入口: o => o === owner ? 路由.signal : null,
-    取目标许可: 宿主环境?.源.取目标许可 ?? (id => 权限.get(id)),
+    当前管理入口: o => o === owner || o === 第二管理者 ? 路由.signal : null,
+    取目标许可: 宿主环境?.源?.取目标许可 ?? (id => 权限.get(id)),
     核验目标: () => true, 已安全收尾: () => true,
   };
   const 端们 = [];
@@ -69,7 +70,7 @@ async function 环境(t, 准备) {
     rmSync(根, { recursive: true, force: true });
   });
   async function 打开() {
-    const 端 = await 创建目标接入端(ctx, 库, 策略);
+    const 端 = await 创建(ctx, 库, 策略);
     端们.push(端);
     let key;
     const 来源 = 端.宿主.本机来源;
@@ -88,7 +89,7 @@ async function 环境(t, 准备) {
     const 读取 = (ref, fn = s => s.sessionId) => 端.执行(来源, key, ref, "status", fn);
     return { m, 宿主: 端.宿主, 生成, 申请, 复核, 授权, 读取 };
   }
-  return { ...宿主环境, ...await 打开(), 打开, ctx, 服务, 控制, 路由, owner, 添加, rows, 权限, 活跃, 标题读取, entries,
+  return { ...宿主环境, ...await 打开(), 打开, ctx, 服务, 控制, 路由, owner, 第二管理者, 添加, rows, 权限, 活跃, 标题读取, entries,
     根, worktree, cwd, git, a: rows[0].header.id, b: rows[1].header.id };
 }
 
@@ -303,7 +304,7 @@ test("D07 真实 Cordis 查询代理可轮换，活跃和未加载会话均可�
 });
 
 // 临时 Cordis 加载真实会话、目录、归档与查询服务。底层数据只在内存中。
-async function 隔离宿主(t, { 服务, rows, cwd, worktree }) {
+async function 隔离宿主(t, { 服务, rows, cwd, worktree, 按项目 }) {
   const { Context } = await 加载("cordis");
   const { ArraySessionData, SessionDataService } = await 加载("dsh-session-data");
   const ctx = new Context();
@@ -311,10 +312,13 @@ async function 隔离宿主(t, { 服务, rows, cwd, worktree }) {
   const 交接 = ctx.provide("configEditor", 服务.configEditor);
   ctx.provide("fs", {});
   ctx.provide("sessionPersistence", { list: async () => [] });
-  let state = { initialized: true, workspaceIds: [], archivedSessionIds: [], pinnedSessionIds: [] };
-  ctx.provide("storageDomain", { open: async () => ({
-    table: () => new Map(), global: { get: () => state, set: async s => { state = s; } }, close() {},
-  }) });
+  const { DomainFacility } = await 加载("dsh-storage-domain");
+  const unit = {
+    loadAll: async () => ({ global: null, tables: {} }),
+    async setGlobal() {}, async putRecord() {}, async deleteRecord() {}, async close() {},
+  };
+  ctx.provide("storage", { backend: { get: () => ({ kv: { open: async () => unit } }) } });
+  ctx.provide("storageDomain", new DomainFacility(ctx, { backend: "memory" }));
   ctx.plugin(SessionDataService);
   for (const 名 of ["session-store", "session-projection", "session-query", "working-directory", "workspace"]) {
     ctx.plugin((await 加载("dsh-" + 名)).default, 名 === "working-directory" ? { defaultDirectory: worktree } : {});
@@ -331,7 +335,7 @@ async function 隔离宿主(t, { 服务, rows, cwd, worktree }) {
     store.announce(live);
     return { live, 离开 };
   }
-  const 源 = 创建目标许可源(ctx);
+  const 源 = 按项目 ? null : 创建目标许可源(ctx);
   const 规则 = (sessionId, 变更) => ({ sessionId, createdAt: 100, cwd, worktree, branch: "develop",
     actions: ["status"], expiresAt: Date.now() + 600000, ...变更 });
   return { ctx, 交接, 源, 规则, 上线, ...上线(rows[0].header), 归档: ctx.get("workspaceRegistry") };
@@ -460,4 +464,204 @@ test("D08 查询发现目录服务失败时撤销，恢复服务也无法找回�
   await ctx.fiber.dispose();
   assert.ok(q.signal.aborted);
   assert.equal(源.核准(规则(a)), null);
+});
+
+async function 项目环境(t) {
+  const e = await 环境(t, 隔离宿主, 创建项目接入端);
+  const { 归档, cwd, worktree, a, 宿主, m, owner } = e;
+  const 项目 = await 归档.create(cwd);
+  await 项目.attachSession(a);
+  const 规则 = { cwd, worktree, branch: "develop", actions: ["status"], expiresAt: Date.now() + 600000 };
+  const 配置 = (p = 规则) => 宿主.更新项目规则(项目.id, p);
+  async function 选择() {
+    const { items } = await m.列出(owner);
+    assert.equal(items.length, 1);
+    assert.ok(items[0].choiceId);
+    const 页 = await m.预览(owner, items[0].choiceId);
+    assert.ok(页.ok, 页.reason);
+    return 页;
+  }
+  async function 发码() {
+    const 码 = await m.生成(owner, (await 选择()).selectionId);
+    assert.ok(码.ok, 码.reason);
+    return 码;
+  }
+  return { ...e, 项目, 规则, 配置, 选择, 发码 };
+}
+
+test("D09 只有宿主指定项目中的活跃成员可选，浏览器不能提交目标或扩大权限", async t => {
+  const { m, owner, 上线, rows, a, b, 规则, 配置, 宿主, worktree, 申请, 读取 } = await 项目环境(t);
+  上线(rows[1].header);
+  assert.deepEqual((await m.列出(owner)).items, []);
+  assert.equal(宿主.更新项目规则("missing", 规则), false);
+  assert.equal(配置({ ...规则, cwd: worktree }), false);
+  assert.equal(配置(), true);
+  规则.actions.push("dispatch");
+  规则.branch = "other";
+  assert.equal(m.更新项目规则, undefined);
+  assert.equal((await m.列出({ ...owner })).reason, "forbidden");
+  const { items } = await m.列出(owner);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].sessionId, undefined);
+  for (const x of [a, b, { sessionId: b }, "fake"]) assert.equal((await m.预览(owner, x)).ok, false);
+  const 页 = await m.预览(owner, items[0].choiceId, 规则);
+  assert.equal(页.sessionId, a);
+  assert.equal(页.branch, "develop");
+  assert.deepEqual(页.actions, ["status"]);
+  const 码 = await m.生成(owner, 页.selectionId, 规则);
+  const 审 = m.查阅(owner, 申请(码.code));
+  assert.deepEqual(审.actions, ["status"]);
+  assert.equal(审.branch, "develop");
+  const ref = (await m.答复(owner, 审.reviewId, "approve")).binding;
+  assert.deepEqual(await 读取(ref), { ok: true, value: a });
+  const [行] = (await m.列出(owner)).items;
+  assert.equal(行.blocked, "bound");
+  assert.equal(行.choiceId, undefined);
+  assert.deepEqual(await 读取(ref), { ok: true, value: a });
+  assert.equal(配置(null), true);
+  assert.deepEqual(await 读取(ref), { ok: false });
+});
+
+test("D09 项目移出立即作废绑定码，重新加入不恢复，删除项目清理待审", async t => {
+  const { m, owner, 项目, 配置, a, 发码, 申请, 归档 } = await 项目环境(t);
+  assert.ok(配置());
+  const 码 = await 发码();
+  await 项目.detachSession(a);
+  assert.deepEqual(m.待绑定(owner), []);
+  await 项目.attachSession(a);
+  assert.equal(申请(码.code), null);
+  const 审 = m.查阅(owner, 申请((await 发码()).code));
+  assert.ok(审);
+  await 归档.delete(项目.id);
+  assert.deepEqual(m.待绑定(owner), []);
+  assert.equal(await m.答复(owner, 审.reviewId, "approve"), null);
+  assert.deepEqual((await m.列出(owner)).items, []);
+});
+
+test("D09 选择编号绑定当前管理连接和页面，过期、重复选择或刷新都不能发码", async t => {
+  const { 配置, m, owner, 第二管理者, 选择 } = await 项目环境(t);
+  assert.ok(配置());
+  const 取编号 = async () => (await m.列出(owner)).items[0].choiceId;
+  const 旧 = await 取编号(), 新 = await 取编号();
+  assert.equal((await m.预览(owner, 旧)).ok, false);
+  assert.equal((await m.预览(第二管理者, 新)).ok, false);
+  const 页 = await m.预览(owner, 新);
+  assert.ok(页.ok);
+  assert.equal((await m.预览(owner, 新)).ok, false);
+  assert.equal((await m.生成(第二管理者, 页.selectionId)).ok, false);
+  const 待发 = m.生成(owner, 页.selectionId);
+  const 刷新 = await 取编号();
+  assert.equal((await 待发).ok, false);
+  assert.equal((await m.生成(owner, 页.selectionId)).ok, false);
+  const now = Date.now();
+  const 时钟 = t.mock.method(Date, "now", () => now + 301000);
+  assert.equal((await m.预览(owner, 刷新)).ok, false);
+  时钟.mock.restore();
+  assert.equal((await m.预览(owner, 刷新)).ok, false);
+  const 再选 = await 选择();
+  const 过期 = t.mock.method(Date, "now", () => now + 301000);
+  assert.equal((await m.生成(owner, 再选.selectionId)).ok, false);
+  过期.mock.restore();
+  assert.equal((await m.生成(owner, 再选.selectionId)).ok, false);
+  assert.deepEqual(m.待绑定(owner), []);
+});
+
+test("D09 规则替换阻止迟到查询、旧选择和发码，复核期间失去权限不产生绑定", async t => {
+  const { 配置, 规则, m, owner, 发码, 选择, 申请, 宿主 } = await 项目环境(t);
+  assert.ok(配置());
+  const 迟到 = m.列出(owner);
+  assert.ok(配置());
+  assert.equal((await 迟到).ok, false);
+  const [行] = (await m.列出(owner)).items;
+  assert.ok(配置());
+  assert.equal((await m.预览(owner, 行.choiceId)).ok, false);
+  const 发码中 = m.生成(owner, (await 选择()).selectionId);
+  assert.ok(配置());
+  assert.equal((await 发码中).ok, false);
+  const 审 = m.查阅(owner, 申请((await 发码()).code));
+  const 批准中 = m.答复(owner, 审.reviewId, "approve");
+  assert.equal(配置({ ...规则, actions: ["fake"] }), false);
+  assert.equal(await 批准中, null);
+  assert.equal(宿主.占用目标().size, 0);
+  assert.deepEqual((await m.列出(owner)).items, []);
+});
+
+test("D09 新旧项目互不影响，工作树和分支由宿主限定，冷会话与旧入口不能获选", async t => {
+  const { a, b, rows, 上线, m, owner, 规则, 配置, 项目, entries, 宿主, 归档, worktree } = await 项目环境(t);
+  const 乙 = 上线(rows[1].header);
+  await 项目.attachSession(b);
+  乙.离开();
+  assert.ok(配置({ ...规则, branch: "other" }));
+  let { items } = await m.列出(owner);
+  assert.equal(items.length, 1);
+  assert.equal((await m.预览(owner, items[0].choiceId)).reason, "branch");
+  for (const [根, 原因] of [[规则.cwd, "git-unavailable"], [dirname(worktree), "worktree"]]) {
+    assert.ok(配置({ ...规则, worktree: 根 }));
+    const 编号 = (await m.列出(owner)).items[0].choiceId;
+    assert.equal((await m.预览(owner, 编号)).reason, 原因);
+    assert.equal((await m.生成(owner, 编号)).ok, false);
+  }
+  assert.ok(配置());
+  entries.push({ options: { name: "dsh-waybill", config: { sessionId: a } } });
+  const 另项 = await 归档.create(worktree);
+  上线({ id: "session-other", cwd: worktree, createdAt: 101 });
+  await 另项.attachSession("session-other");
+  assert.ok(宿主.更新项目规则(另项.id, { ...规则, cwd: worktree }));
+  items = (await m.列出(owner)).items;
+  assert.equal(items.length, 2);
+  assert.equal(items.find(x => x.blocked === "legacy").choiceId, undefined);
+  const 另选 = items.find(x => !x.blocked);
+  await 归档.delete(项目.id);
+  assert.equal((await m.预览(owner, 另选.choiceId)).sessionId, "session-other");
+});
+
+test("D09 项目移出时中止正在等待的操作，重新加入仍须收尾，普通改名不影响授权", async t => {
+  const { m, owner, a, 配置, 项目, 发码, 申请, 读取, 宿主 } = await 项目环境(t);
+  assert.ok(配置());
+  const 审 = m.查阅(owner, 申请((await 发码()).code));
+  const ref = (await m.答复(owner, 审.reviewId, "approve")).binding;
+  await 项目.setTitle("项目改名");
+  const 进入 = Promise.withResolvers(), 出口 = Promise.withResolvers();
+  const 在途 = 读取(ref, (_, signal) => { 进入.resolve(signal); return 出口.promise; });
+  try {
+    const signal = await 进入.promise;
+    await 项目.detachSession(a);
+    assert.ok(signal.aborted);
+    assert.deepEqual(await 在途, { ok: false });
+    await 项目.attachSession(a);
+    const [行] = (await m.列出(owner)).items;
+    assert.equal(行.blocked, "unfinished");
+    assert.equal(行.choiceId, undefined);
+    assert.deepEqual(宿主.待收尾().map(x => x.sessionId), [a]);
+  } finally { 出口.resolve("迟到"); }
+});
+
+test("D09 项目规则未列出也会到期，回拨不能恢复，旧计时器不撤新规则", async t => {
+  const { m, owner, 配置, 规则 } = await 项目环境(t);
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  try {
+    assert.ok(配置({ ...规则, expiresAt: now + 500 }));
+    t.mock.timers.tick(500);
+    t.mock.timers.setTime(now);
+    assert.deepEqual((await m.列出(owner)).items, []);
+    assert.ok(配置({ ...规则, expiresAt: now + 500 }));
+    assert.ok(配置());
+    t.mock.timers.tick(600);
+    assert.equal((await m.列出(owner)).items.length, 1);
+  } finally { 配置(null); t.mock.timers.reset(); }
+});
+
+test("D09 取标题时规则被撤销，迟到的列表不再返回标题和选择编号", async t => {
+  const { m, owner, 配置, ctx } = await 项目环境(t);
+  assert.ok(配置());
+  const 投影 = ctx.get("sessionProjections");
+  const 方法 = t.mock.method(Object.getPrototypeOf(投影), "getProjections", () => {
+    配置(null);
+    return { values: { title: "不应返回" } };
+  });
+  try {
+    assert.deepEqual(await m.列出(owner), { ok: false, reason: "unavailable" });
+    assert.equal(方法.mock.callCount(), 1);
+  } finally { 方法.mock.restore(); }
 });
