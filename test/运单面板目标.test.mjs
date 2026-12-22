@@ -1095,14 +1095,20 @@ test("D11 遗留占位不能通过替换协调目录或跳过宿主收尾判断�
   assert.equal(检查(), undefined);
 });
 
-async function 执行环境(t) {
+async function 执行环境(t, 托管 = false) {
   const hook = registerHooks({
     resolve: (名, ctx, next) => 名 === "@deepseek-ai/dsh-llm"
       ? { shortCircuit: true, url: 模块地址("dsh-llm") } : next(名, ctx),
   });
-  let 创建;
-  try { 创建 = (await import("../lib/index.js")).创建执行接入端; }
+  let 内核;
+  try { 内核 = await import("../lib/index.js"); }
   finally { hook.deregister(); }
+  const 控制器 = { resolveAgent: async id => id === a ? { agent } : { error: "wrong target" } };
+  let 卸载控制器;
+  function 创建(ctx, 库, 选项) {
+    if (!卸载控制器) 卸载控制器 = ctx.provide("sessionController", 控制器);
+    return (托管 ? 内核.启动执行宿主 : 内核.创建执行接入端)(ctx, 库, 选项);
+  }
   const e = await 派工环境(t, 创建);
   const { ctx, a, live, 宿主, 根, git, worktree } = e;
   const 发 = (type, data, session = live) =>
@@ -1123,7 +1129,6 @@ async function 执行环境(t) {
     session: live, whenIdle: async () => {},
     followup(消息) { 已投.resolve(消息); 完成(消息); },
   };
-  ctx.provide("sessionController", { resolveAgent: async id => id === a ? { agent } : { error: "wrong target" } });
   ctx.on("session/flush", session => assert.equal(session, live));
   const ref = await e.批准();
   const 记录 = () => {
@@ -1133,7 +1138,8 @@ async function 执行环境(t) {
     const 读 = 后缀 => JSON.parse(readFileSync(文件(后缀), "utf8"));
     return { 项, id, 路径, 文件, 读 };
   };
-  return { ...e, agent, 已投, 完成, 发, ref, 记录, 执行: () => e.派工(ref, "仅修改 sample.txt") };
+  return { ...e, agent, 已投, 完成, 发, ref, 记录, 控制器, 卸载控制器,
+    执行: () => e.派工(ref, "仅修改 sample.txt") };
 }
 
 test("D12 单次执行经真实 Git 采集和终态复核，复用面板锁，不启动静态队列", async t => {
@@ -1277,4 +1283,219 @@ test("D12 终态发布后保存摘要失败，重启按实际提交结果复核�
     assert.equal(协调.读锁(工作树键).状态, 提交后 ? "不存在" : "好");
     assert.equal(投递.mock.callCount(), 1);
   }
+});
+
+test("D13 正常交付自动复核，连续派工沿用会话占位，撤权后释放", async t => {
+  const { 执行, 协调, 工作树键, 会话键, 宿主, 检查, m, owner, ref } = await 执行环境(t, true);
+  const 一 = await 执行();
+  assert.ok(一.ok);
+  assert.deepEqual(宿主.待核查执行(), []);
+  assert.equal(协调.读锁(工作树键).状态, "不存在");
+  assert.equal(协调.读锁(会话键).状态, "好");
+  assert.match(检查().reason, /待确认事项/);
+  const 二 = await 执行();
+  assert.ok(二.ok);
+  assert.notEqual(二.value.executionId, 一.value.executionId);
+  assert.ok(m.撤销(owner, ref));
+  await 等待(0);
+  assert.deepEqual(宿主.待收尾(), []);
+  assert.equal(协调.读锁(会话键).状态, "不存在");
+  assert.equal(检查(), undefined);
+});
+
+test("D13 解析会话失败确认未投递，自动清工作树锁，不重试且授权仍可用", async t => {
+  const { ctx, 执行, 宿主, 协调, 工作树键, 会话键, 读取, ref, agent } = await 执行环境(t, true);
+  const 投递 = t.mock.method(agent, "followup");
+  const 解析 = t.mock.method(ctx.get("sessionController"), "resolveAgent", async () => { throw new Error("unavailable"); });
+  try { assert.deepEqual(await 执行(), { ok: false }); }
+  finally { 解析.mock.restore(); }
+  assert.equal(投递.mock.callCount(), 0);
+  assert.deepEqual(宿主.待核查执行(), []);
+  assert.equal(协调.读锁(工作树键).状态, "不存在");
+  assert.equal(协调.读锁(会话键).状态, "好");
+  assert.ok((await 读取(ref)).ok);
+});
+
+test("D13 解析中关闭，重开可释放未投递占位，迟到解析不得送达", async t => {
+  const { ctx, 执行, 宿主, 协调, 工作树键, 会话键, 打开, ref, agent, 检查 } = await 执行环境(t, true);
+  const 进入 = Promise.withResolvers(), 恢复 = Promise.withResolvers();
+  const 投递 = t.mock.method(agent, "followup");
+  t.mock.method(ctx.get("sessionController"), "resolveAgent", () => { 进入.resolve(); return 恢复.promise; });
+  const 请求 = 执行();
+  await 进入.promise;
+  const 关闭 = 宿主.关闭();
+  assert.equal(关闭, 宿主.关闭());
+  await 关闭;
+  assert.deepEqual(await 请求, { ok: false });
+  assert.match(检查().reason, /待确认事项/);
+  const 新 = await 打开();
+  恢复.resolve({ agent });
+  await 等待(5);
+  assert.equal(投递.mock.callCount(), 0);
+  assert.equal(检查(), undefined);
+  assert.deepEqual(新.宿主.待收尾(), []);
+  assert.equal(协调.读锁(工作树键).状态, "不存在");
+  assert.equal(协调.读锁(会话键).状态, "不存在");
+  assert.equal((await 新.读取(ref)).ok, false);
+});
+
+test("D13 投递中关闭再重开，迟到的会话事件和回执不能触发采集或释放", async t => {
+  const { 执行, 宿主, agent, 完成, 记录, 检查, 打开, 协调, 工作树键, ref, 凭据 } = await 执行环境(t, true);
+  const 投递 = Promise.withResolvers(), 返回 = Promise.withResolvers();
+  let 次数 = 0;
+  agent.followup = 消息 => { 次数++; 投递.resolve(消息); return 返回.promise; };
+  const 请求 = 执行();
+  const 消息 = await 投递.promise;
+  const { 项, 文件 } = 记录();
+  await 宿主.关闭();
+  assert.deepEqual(await 请求, { ok: false });
+  const 状态 = readFileSync(文件("状态.json"));
+  const 新 = await 打开();
+  完成(消息);
+  返回.resolve();
+  await 等待(10);
+  凭据(项);
+  assert.equal(次数, 1);
+  assert.deepEqual(新.宿主.待核查执行(), [项]);
+  assert.deepEqual(readFileSync(文件("状态.json")), 状态);
+  assert.equal(existsSync(文件("证据.json")), false);
+  assert.equal(新.宿主.核实结单(项), false);
+  assert.equal(新.宿主.释放(ref), false);
+  assert.match(检查().reason, /待确认事项/);
+  assert.equal(协调.读锁(工作树键).值.编号, 项.executionId);
+});
+
+test("D13 投递标记写盘失败，提交回执不明时重启保留保护，未提交时可放行", async t => {
+  const 故障 = 注入占位故障(t);
+  for (const 提交后 of [false, true]) {
+    const { agent, 执行, 宿主, 协调, 会话键, 工作树键, 打开, 检查 } = await 执行环境(t, true);
+    const 投递 = t.mock.method(agent, "followup");
+    故障(2, 提交后);
+    assert.deepEqual(await 执行(), { ok: false });
+    await 宿主.已关闭;
+    const 新 = await 打开();
+    assert.equal(投递.mock.callCount(), 0);
+    assert.equal(新.宿主.待核查执行().length, 提交后 ? 1 : 0);
+    assert.equal(!!检查(), 提交后);
+    for (const 键 of [会话键, 工作树键]) assert.equal(协调.读锁(键).状态, 提交后 ? "好" : "不存在");
+  }
+});
+
+test("D13 终态摘要提交后回执丢失，重开先保护再复核，损坏和锁被换均不放行", async t => {
+  const 故障 = 注入占位故障(t);
+  for (const 情形 of ["正常", "证据缺失", "换锁", "丢锁"]) {
+    const { 根, agent, 执行, 宿主, 协调, 会话键, 工作树键, 打开, 检查 } = await 执行环境(t, true);
+    const 投递 = t.mock.method(agent, "followup");
+    故障(3, true);
+    assert.deepEqual(await 执行(), { ok: false });
+    await 宿主.已关闭;
+    const 锁 = 协调.读锁(工作树键).值;
+    const id = 锁.编号;
+    if (情形 === "证据缺失") rmSync(join(根, "db", id, id + "-证据凭证.json"));
+    let 异主;
+    if (情形 === "换锁" || 情形 === "丢锁") {
+      assert.ok(协调.释放锁(工作树键, 锁.令牌));
+      if (情形 === "换锁") 异主 = 协调.尝试取锁(工作树键, { 编号: id });
+    }
+    let 保护中;
+    const 新 = await 打开(undefined, undefined, { 核实遗留收尾() { 保护中 = !!检查(); return true; } });
+    const 放行 = 情形 === "正常";
+    assert.equal(投递.mock.callCount(), 1);
+    assert.equal(新.宿主.待核查执行().length, 放行 ? 0 : 1);
+    assert.equal(!!检查(), !放行);
+    assert.equal(协调.读锁(会话键).状态, 放行 ? "不存在" : "好");
+    if (放行) assert.equal(保护中, true);
+    if (异主) assert.equal(协调.读锁(工作树键).值.令牌, 异主.令牌);
+  }
+});
+
+test("D13 控制器换代时关闭旧端，缺服务不能开新端，替换后不能复用旧授权", async t => {
+  const { ctx, 卸载控制器, 控制器, 宿主, 打开, 检查, 读取, ref } = await 执行环境(t, true);
+  await 卸载控制器();
+  await 宿主.已关闭;
+  assert.deepEqual(await 读取(ref), { ok: false });
+  assert.match(检查().reason, /待确认事项/);
+  await assert.rejects(打开(), /未就绪/);
+  assert.match(检查().reason, /待确认事项/);
+  ctx.provide("sessionController", { ...控制器 });
+  const 新 = await 打开();
+  assert.deepEqual(新.宿主.待收尾(), []);
+  assert.equal(检查(), undefined);
+  assert.equal((await 新.读取(ref)).ok, false);
+});
+
+test("D13 根宿主卸载时交还独占库，新宿主恢复未知执行的提问保护", async t => {
+  const { ctx, 宿主, 打开, 执行, agent, 记录, 服务, rows, cwd, worktree } = await 执行环境(t, true);
+  agent.followup = () => { throw new Error("unknown"); };
+  assert.deepEqual(await 执行(), { ok: false });
+  const { 项 } = 记录();
+  await ctx.fiber.dispose();
+  await 宿主.已关闭;
+  const 新 = await 隔离宿主(t, { 服务, rows, cwd, worktree, 按项目: true });
+  新.ctx.provide("sessionController", { async resolveAgent() { throw new Error("no dispatch"); } });
+  const 端 = await 打开(新.ctx);
+  assert.deepEqual(端.宿主.待核查执行(), [项]);
+  const 守卫 = 新.ctx.get("tools").checkGuards({ name: "ask_user_question", agent: { session: 新.live } });
+  assert.match(守卫.reason, /待确认事项/);
+});
+
+test("D13 操作未退出前不交还库，重开不得抢占，处理器退出后才能恢复", async t => {
+  const { 读取, ref, 宿主, 打开, 检查 } = await 执行环境(t, true);
+  const 进入 = Promise.withResolvers(), 退出 = Promise.withResolvers();
+  const 请求 = 读取(ref, () => { 进入.resolve(); return 退出.promise; });
+  await 进入.promise;
+  let 结束 = false;
+  const 关闭 = 宿主.关闭().then(() => { 结束 = true; });
+  try {
+    assert.deepEqual(await 请求, { ok: false });
+    await assert.rejects(打开(), /独占/);
+    assert.equal(结束, false);
+    assert.match(检查().reason, /待确认事项/);
+  } finally { 退出.resolve(); }
+  await 关闭;
+  const 新 = await 打开();
+  assert.deepEqual(新.宿主.待收尾(), []);
+  assert.equal(检查(), undefined);
+});
+
+test("D13 工具服务换代中止旧入口，缺少拦截拒绝启动，新服务继续保护未知任务", async t => {
+  const { 执行, 宿主, 工具实例, 装工具, agent, 记录, 检查, 打开, 读取, ref } = await 执行环境(t, true);
+  const 已投 = Promise.withResolvers();
+  agent.followup = () => 已投.resolve();
+  const 请求 = 执行();
+  await 已投.promise;
+  const { 项 } = 记录();
+  const 日志 = t.mock.method(console, "error", () => {});
+  try {
+    await 工具实例.dispose();
+    await 宿主.已关闭;
+    assert.deepEqual(await 请求, { ok: false });
+    await assert.rejects(打开(), /未就绪/);
+    await 装工具();
+    assert.match(检查().reason, /待确认事项/);
+    const 新 = await 打开();
+    assert.deepEqual(新.宿主.待核查执行(), [项]);
+    assert.equal((await 读取(ref)).ok, false);
+    assert.equal((await 新.读取(ref)).ok, false);
+    assert.equal(新.宿主.释放(ref), false);
+  } finally { 日志.mock.restore(); }
+});
+
+test("D13 撤权后等待原任务收敛，核实交付后自动释放两把锁", async t => {
+  const { 执行, agent, 宿主, ref, m, owner, 检查, 协调, 工作树键, 会话键 } = await 执行环境(t, true);
+  const 进入 = Promise.withResolvers(), 继续 = Promise.withResolvers();
+  agent.whenIdle = () => { 进入.resolve(); return 继续.promise; };
+  const 请求 = 执行();
+  await 进入.promise;
+  try {
+    assert.ok(m.撤销(owner, ref));
+    assert.deepEqual(await 请求, { ok: false });
+    assert.match(检查().reason, /待确认事项/);
+    for (const 键 of [工作树键, 会话键]) assert.equal(协调.读锁(键).状态, "好");
+  } finally { 继续.resolve(); }
+  for (let i = 0; i < 100 && 宿主.待收尾().length; i++) await 等待(20);
+  assert.deepEqual(宿主.待收尾(), []);
+  assert.deepEqual(宿主.待核查执行(), []);
+  for (const 键 of [工作树键, 会话键]) assert.equal(协调.读锁(键).状态, "不存在");
+  assert.equal(检查(), undefined);
 });
