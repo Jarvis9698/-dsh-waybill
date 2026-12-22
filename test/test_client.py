@@ -1,10 +1,18 @@
 # -*- coding: utf-8 -*-
 """client/it_master.py 的兼容性回归测试（标准库 unittest）。"""
+import contextlib
+import io
 import json
+import os
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "client"))
 import it_master  # noqa: E402
@@ -288,6 +296,564 @@ class 第五轮客户端行为测试(unittest.TestCase):
     def test_普通执行中不带阻塞原因(self):
         self.写("S3", {"编号": "S3", "状态": "执行中", "阶段": "已领取"})
         self.assertIn("仍被持有", it_master.取结果(self.队列, "S3", 超时秒=0)["锁"])
+
+
+
+仓库根 = Path(__file__).resolve().parent.parent
+
+
+class 公开帮助测试(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.脚本 = 仓库根 / "client" / "it_master.py"
+        cls.客户端版本 = json.loads((仓库根 / "package.json").read_text(encoding="utf-8"))["version"]
+        cls.可选建议 = "获得派单授权后，建议每次只派一个可独立验收的目标，相关改动和测试可同单交付。"
+
+    def 运行(self, args, *, 脚本=None, cwd=None, env=None):
+        return subprocess.run(
+            [sys.executable, str(脚本 or self.脚本), *args],
+            cwd=str(cwd or 仓库根), capture_output=True, text=True,
+            encoding="utf-8", env=env,
+        )
+
+    def 取单行JSON(self, 标准输出):
+        行们 = 标准输出.splitlines()
+        self.assertEqual(len(行们), 1, "JSON 模式应只输出一行：" + repr(标准输出))
+        return json.loads(行们[0])
+
+    def test_help_首页人读JSON与旧参数兼容(self):
+        人读 = self.运行(["help"])
+        self.assertEqual(人读.returncode, 0)
+        self.assertEqual(人读.stderr, "")
+        for 词 in ["客户端版本：" + self.客户端版本, "用法：", "实际可用命令", "help handshake",
+                   "help tips", "主题：handshake / tips", "下一步", self.可选建议,
+                   "handshake --json", "不读取目标别名、队列、授权、会话或凭据"]:
+            self.assertIn(词, 人读.stdout)
+        self.assertNotIn("Traceback", 人读.stdout + 人读.stderr)
+
+        json结果 = self.运行(["help", "--json"])
+        self.assertEqual(json结果.returncode, 0)
+        self.assertEqual(json结果.stderr, "")
+        数据 = self.取单行JSON(json结果.stdout)
+        self.assertTrue(数据["ok"])
+        self.assertEqual(数据["topic"], "home")
+        self.assertEqual(数据["clientVersion"], self.客户端版本)
+        self.assertTrue(数据["offline"])
+        self.assertFalse(数据["hostChecked"])
+        self.assertTrue(数据["handshakeAvailable"])
+        self.assertIn("help", 数据["commands"])
+        self.assertIn("help handshake", 数据["commands"])
+        self.assertIn("help tips", 数据["commands"])
+        self.assertIn("handshake", 数据["commands"])
+        self.assertEqual(数据["topics"], ["handshake", "tips"])
+        self.assertEqual(数据["optionalTip"], self.可选建议)
+        self.assertIn("下一步", json结果.stdout)
+        self.assertEqual(数据["handshakeUsage"], "handshake --json")
+
+        # 旧 --help 必须保持原解析器输出，不被新 help 分流
+        旧帮助 = self.运行(["--help"])
+        self.assertEqual(旧帮助.returncode, 0)
+        self.assertIn("--目标", 旧帮助.stdout)
+        self.assertIn("解除阻塞", 旧帮助.stdout)
+
+    def test_help_主题人读JSON共用公开文案且不夸大能力(self):
+        握手JSON = self.运行(["help", "handshake", "--json"])
+        self.assertEqual(握手JSON.returncode, 0)
+        握手数据 = self.取单行JSON(握手JSON.stdout)
+        self.assertTrue(握手数据["ok"])
+        self.assertEqual(握手数据["topic"], "handshake")
+        self.assertEqual(握手数据["clientVersion"], self.客户端版本)
+        self.assertTrue(握手数据["offline"])
+        self.assertFalse(握手数据["hostChecked"])
+        self.assertTrue(握手数据["handshakeAvailable"])
+        for 字段 in ["purpose", "detectionScope", "authorizationBoundary",
+                     "failureHandling", "outcomes", "availability", "next"]:
+            self.assertTrue(握手数据.get(字段), "握手主题缺少字段：" + 字段)
+        self.assertEqual(握手数据["optionalTip"], self.可选建议)
+        self.assertIn("不授予", 握手数据["authorizationBoundary"])
+        self.assertIn("不读取目标别名、队列、绑定、会话或凭据", 握手数据["authorizationBoundary"])
+        for 词 in ["未配置", "不可达", "拒绝", "超时", "版本不兼容", "响应无效", "停止"]:
+            self.assertIn(词, 握手数据["failureHandling"])
+        self.assertIn("handshake --json", 握手数据["availability"])
+        self.assertNotIn('"hostReachable":true', json.dumps(握手数据, ensure_ascii=False))
+
+        握手人读 = self.运行(["help", "handshake"])
+        self.assertEqual(握手人读.returncode, 0)
+        self.assertEqual(握手人读.stderr, "")
+        for 词 in ["用途：", "检测范围：", "授权边界：", "失败处理：", "输出含义：",
+                   "当前可用性：", self.可选建议, 握手数据["purpose"],
+                   握手数据["detectionScope"], 握手数据["authorizationBoundary"],
+                   握手数据["failureHandling"], 握手数据["outcomes"]]:
+            self.assertIn(词, 握手人读.stdout, "握手人读应复用 JSON 公开文案：" + 词)
+
+        技巧JSON = self.运行(["help", "--json", "tips"])
+        self.assertEqual(技巧JSON.returncode, 0)
+        技巧数据 = self.取单行JSON(技巧JSON.stdout)
+        self.assertTrue(技巧数据["ok"])
+        self.assertEqual(技巧数据["topic"], "tips")
+        self.assertTrue(技巧数据["optional"])
+        self.assertFalse(技巧数据["hardLimit"])
+        self.assertEqual(技巧数据["optionalTip"], self.可选建议)
+        self.assertIn("不增加强制限制", 技巧数据["summary"])
+        for 词 in ["每次只交给 DSH 一个能独立验收的目标", "相关改动和测试可以同单交付",
+                   "无需按文件数或字数硬拆"]:
+            self.assertIn(词, 技巧数据["guidance"])
+        self.assertIn("解绑后清除旧信息", 技巧数据["example"])
+        self.assertIn("列表布局可以另派", 技巧数据["example"])
+
+        技巧人读 = self.运行(["help", "tips"])
+        self.assertEqual(技巧人读.returncode, 0)
+        for 词 in ["派单技巧（可选）", "说明：", "建议：", "示例：", self.可选建议,
+                   技巧数据["summary"], 技巧数据["guidance"], 技巧数据["example"]]:
+            self.assertIn(词, 技巧人读.stdout)
+
+    def test_help_非法参数退出码2_JSON单行且不回显输入(self):
+        标记 = "秘密标记_不应回显_9f3a"
+        for 参数 in (
+            ["help", "--json", 标记],
+            ["help", "handshake", "tips", "--json", 标记],
+            ["help", "--json", "--json"],
+            ["help", "--json", "--" + 标记],
+        ):
+            结果 = self.运行(参数)
+            self.assertEqual(结果.returncode, 2, 参数)
+            self.assertEqual(结果.stderr, "", "JSON 失败不应写杂散错误输出：" + repr(结果.stderr))
+            数据 = self.取单行JSON(结果.stdout)
+            self.assertFalse(数据["ok"])
+            self.assertTrue(数据.get("error"))
+            self.assertTrue(数据.get("message"))
+            self.assertNotIn(标记, 结果.stdout + 结果.stderr)
+            self.assertNotIn("Traceback", 结果.stdout + 结果.stderr)
+
+        人读失败 = self.运行(["help", 标记])
+        self.assertEqual(人读失败.returncode, 2)
+        self.assertEqual(人读失败.stdout, "")
+        self.assertNotEqual(人读失败.stderr.strip(), "")
+        self.assertNotIn(标记, 人读失败.stdout + 人读失败.stderr)
+        self.assertNotIn("Traceback", 人读失败.stdout + 人读失败.stderr)
+
+        多余参数 = self.运行(["help", "handshake", "extra"])
+        self.assertEqual(多余参数.returncode, 2)
+        self.assertEqual(多余参数.stdout, "")
+        self.assertNotIn("extra", 多余参数.stdout + 多余参数.stderr)
+
+    def test_help_单文件隔离无别名路径副作用(self):
+        基线命令们 = [
+            ["help"], ["help", "--json"],
+            ["help", "handshake"], ["help", "handshake", "--json"],
+            ["help", "tips"], ["help", "tips", "--json"],
+        ]
+        with tempfile.TemporaryDirectory() as 临时目录:
+            根 = Path(临时目录)
+            孤立目录 = 根 / "isolated"
+            工作目录 = 根 / "cwd"
+            家目录 = 根 / "home"
+            for d in (孤立目录, 工作目录, 家目录):
+                d.mkdir()
+            临时别名 = "秘密别名_不应出现_B8"
+            源 = self.脚本.read_text(encoding="utf-8")
+            旧片段 = "队列表 = {\n"
+            新片段 = '队列表 = {\n    "' + 临时别名 + '": Path(r"C:\\SECRET\\queue-secret"),\n'
+            注入源 = 源.replace(旧片段, 新片段, 1)
+            self.assertNotEqual(注入源, 源)
+            孤立脚本 = 孤立目录 / "it_master.py"
+            孤立脚本.write_text(注入源, encoding="utf-8")
+            环境 = os.environ.copy()
+            环境["HOME"] = str(家目录)
+            环境["USERPROFILE"] = str(家目录)
+            环境["PYTHONIOENCODING"] = "utf-8"
+            环境["PYTHONUTF8"] = "1"
+            for 参数 in 基线命令们:
+                基线 = self.运行(参数)
+                孤立 = self.运行(参数, 脚本=孤立脚本, cwd=工作目录, env=环境)
+                self.assertEqual(孤立.returncode, 0, 参数)
+                self.assertEqual(孤立.stderr, "", 参数)
+                self.assertEqual(孤立.stdout, 基线.stdout, "空目录、多别名与仓库运行公开输出应相同：" + str(参数))
+                合并 = 孤立.stdout + 孤立.stderr
+                self.assertNotIn(临时别名, 合并)
+                self.assertNotIn("SECRET", 合并)
+                self.assertNotIn("queue-secret", 合并)
+                self.assertNotIn(str(工作目录), 合并)
+                self.assertNotIn(str(家目录), 合并)
+            self.assertEqual(list(工作目录.iterdir()), [], "help 不得在工作目录创建文件或目录")
+            self.assertEqual(list(家目录.iterdir()), [], "help 不得在家目录创建文件或目录")
+            self.assertEqual(sorted(p.name for p in 孤立目录.iterdir()), ["it_master.py"], "help 不得创建其他文件")
+            # 旧 --help 保持原样：仍由旧 argparse 输出本地别名
+            旧帮助 = self.运行(["--help"], 脚本=孤立脚本, cwd=工作目录, env=环境)
+            self.assertEqual(旧帮助.returncode, 0)
+            self.assertIn("解除阻塞", 旧帮助.stdout)
+            self.assertIn(临时别名, 旧帮助.stdout, "旧 --help 仍应保留本地登记别名")
+
+
+def _C41读请求(conn, 超时=1.0):
+    conn.settimeout(超时)
+    数据 = b""
+    while b"\r\n\r\n" not in 数据 and len(数据) < 8192:
+        块 = conn.recv(4096)
+        if not 块:
+            break
+        数据 += 块
+    return 数据
+
+
+def _C41发送(conn, 数据):
+    try:
+        conn.sendall(数据)
+    except OSError:
+        pass
+
+
+def _C41响应(正文=b"", 类型="application/json; charset=utf-8", 状态="HTTP/1.1 200 OK", 额外头=None):
+    头们 = []
+    if 类型 is not None:
+        头们.append(("Content-Type", 类型))
+    if 正文 is not None:
+        头们.append(("Content-Length", str(len(正文))))
+    if 额外头:
+        头们.extend(额外头)
+    行们 = [状态] + [k + ": " + v for k, v in 头们]
+    return ("\r\n".join(行们) + "\r\n\r\n").encode("utf-8") + (正文 or b"")
+
+
+class C41回环服务:
+    def __init__(self, 处理):
+        self.监听 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.监听.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.监听.bind(("127.0.0.1", 0))
+        self.监听.listen(5)
+        self.端口 = self.监听.getsockname()[1]
+        self.连接数 = 0
+        self.请求们 = []
+        self.异常 = []
+        self._停 = threading.Event()
+        self._处理 = 处理
+        self._线程 = threading.Thread(target=self._运行, daemon=True)
+        self._线程.start()
+
+    def _运行(self):
+        self.监听.settimeout(0.1)
+        while not self._停.is_set():
+            try:
+                conn, _ = self.监听.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.连接数 += 1
+            try:
+                self._处理(conn, self)
+            except Exception as e:
+                self.异常.append(e)
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def 停(self):
+        self._停.set()
+        try:
+            self.监听.close()
+        except OSError:
+            pass
+        self._线程.join(timeout=1.0)
+
+
+class C41握手探测测试(unittest.TestCase):
+    def 起服务(self, 处理):
+        服务 = C41回环服务(处理)
+        self.addCleanup(服务.停)
+        return 服务
+
+    def 单次回复服务(self, 响应数据, 延迟=0.0):
+        def 处理(conn, 服务):
+            服务.请求们.append(_C41读请求(conn))
+            if 延迟:
+                time.sleep(延迟)
+            _C41发送(conn, 响应数据)
+        return self.起服务(处理)
+
+    def 探一次回复(self, 响应数据, 超时=1.0):
+        return it_master.探测本机握手(self.单次回复服务(响应数据).端口, 超时秒=超时)
+
+    def test_C41_端口校验与缺失不发请求(self):
+        self.assertEqual(it_master.探测本机握手(), {"code": "not_configured", "protocol": None})
+        self.assertEqual(it_master.探测本机握手(None), {"code": "not_configured", "protocol": None})
+        with mock.patch.object(it_master.socket, "socket", side_effect=AssertionError("不应创建套接字")):
+            for 端口 in (True, False, 0, -1, 65536, 3080.0, "3080", [], object()):
+                结果 = it_master.探测本机握手(端口)
+                self.assertEqual(结果, {"code": "invalid_config", "protocol": None}, repr(端口))
+                self.assertEqual(set(结果.keys()), {"code", "protocol"})
+            for 超时 in (0, -1, True, "3", float("inf"), float("nan")):
+                结果 = it_master.探测本机握手(3080, 超时秒=超时)
+                self.assertEqual(结果, {"code": "invalid_config", "protocol": None}, repr(超时))
+
+    def test_C41_成功请求格式与单次连接(self):
+        正文 = b'{"service":"dsh-waybill","protocol":1}'
+        服务 = self.单次回复服务(_C41响应(正文))
+        with contextlib.redirect_stdout(io.StringIO()) as 标准输出, contextlib.redirect_stderr(io.StringIO()) as 错误输出:
+            结果 = it_master.探测本机握手(服务.端口, 超时秒=1.0)
+        self.assertEqual(结果, {"code": "ok", "protocol": 1})
+        self.assertEqual(set(结果.keys()), {"code", "protocol"})
+        self.assertEqual(服务.连接数, 1)
+        self.assertEqual(len(服务.请求们), 1)
+        请求 = 服务.请求们[0]
+        self.assertTrue(请求.startswith(b"GET /api/waybill/handshake HTTP/1.1\r\n"))
+        self.assertIn(b"Host: 127.0.0.1:" + str(服务.端口).encode() + b"\r\n", 请求)
+        self.assertIn(b"\r\n\r\n", 请求)
+        self.assertEqual(请求.split(b"\r\n\r\n", 1)[1], b"", "必须无正文")
+        小写 = 请求.lower()
+        for 禁词 in (b"authorization", b"cookie", b"proxy", b"forwarded", b"x-access", b"x-session"):
+            self.assertNotIn(禁词, 小写)
+        self.assertEqual(服务.异常, [])
+        self.assertEqual(标准输出.getvalue(), "")
+        self.assertEqual(错误输出.getvalue(), "")
+
+    def test_C41_401与403返回拒绝(self):
+        for 状态 in ("401 Unauthorized", "403 Forbidden"):
+            服务 = self.单次回复服务(_C41响应(b"denied", 类型="text/plain", 状态="HTTP/1.1 " + 状态))
+            结果 = it_master.探测本机握手(服务.端口, 超时秒=1.0)
+            self.assertEqual(结果, {"code": "denied", "protocol": None})
+            self.assertEqual(服务.连接数, 1)
+            self.assertEqual(len(服务.请求们), 1)
+
+    def test_C41_跳转不跟随且其他状态为异常响应(self):
+        目标 = self.起服务(lambda conn, 服务: 服务.请求们.append(_C41读请求(conn)))
+        跳转正文 = _C41响应(b"", 类型=None, 状态="HTTP/1.1 302 Found",
+                         额外头=[("Location", "http://127.0.0.1:" + str(目标.端口) + "/api/waybill/handshake")])
+        跳转源 = self.单次回复服务(跳转正文)
+        结果 = it_master.探测本机握手(跳转源.端口, 超时秒=1.0)
+        self.assertEqual(结果, {"code": "invalid_response", "protocol": None})
+        self.assertEqual(跳转源.连接数, 1)
+        self.assertEqual(目标.连接数, 0, "禁止跟随重定向")
+        for 状态行 in ("HTTP/1.1 204 No Content", "HTTP/1.1 500 Internal Server Error", "HTTP/1.1 404 Not Found"):
+            self.assertEqual(self.探一次回复(_C41响应(b"", 类型=None, 状态=状态行)),
+                             {"code": "invalid_response", "protocol": None})
+
+    def test_C41_不可达与总超时预算(self):
+        空 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        空.bind(("127.0.0.1", 0))
+        空端口 = 空.getsockname()[1]
+        空.close()
+        self.assertEqual(it_master.探测本机握手(空端口, 超时秒=4.0),
+                         {"code": "unreachable", "protocol": None})
+
+        def 不回(conn, 服务):
+            服务.请求们.append(_C41读请求(conn))
+            服务._停.wait(1.5)
+        静默 = self.起服务(不回)
+        起 = time.monotonic()
+        结果 = it_master.探测本机握手(静默.端口, 超时秒=0.25)
+        耗时 = time.monotonic() - 起
+        self.assertEqual(结果, {"code": "timeout", "protocol": None})
+        self.assertLess(耗时, 0.75)
+        self.assertEqual(静默.连接数, 1)
+
+        def 慢速分段(conn, 服务):
+            服务.请求们.append(_C41读请求(conn))
+            _C41发送(conn, b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+            for _ in range(30):
+                if 服务._停.is_set():
+                    break
+                服务._停.wait(0.05)
+                _C41发送(conn, b" ")
+        慢 = self.起服务(慢速分段)
+        起 = time.monotonic()
+        结果 = it_master.探测本机握手(慢.端口, 超时秒=0.3)
+        耗时 = time.monotonic() - 起
+        self.assertEqual(结果, {"code": "timeout", "protocol": None})
+        self.assertLess(耗时, 0.85, "慢速分段响应不得重置总超时")
+        self.assertEqual(慢.连接数, 1)
+        self.assertEqual(len(慢.请求们), 1)
+
+    def test_C41_慢响应在预算内仍可成功(self):
+        正文 = b'{"service":"dsh-waybill","protocol":1}'
+        响应 = _C41响应(正文)
+        def 分段(conn, 服务):
+            服务.请求们.append(_C41读请求(conn))
+            for i in range(0, len(响应), 8):
+                if 服务._停.is_set():
+                    break
+                服务._停.wait(0.02)
+                _C41发送(conn, 响应[i:i + 8])
+        服务 = self.起服务(分段)
+        结果 = it_master.探测本机握手(服务.端口, 超时秒=1.5)
+        self.assertEqual(结果, {"code": "ok", "protocol": 1})
+
+    def test_C41_异常响应与协议校验(self):
+        合法 = b'{"service":"dsh-waybill","protocol":1}'
+        def 响(正文, 类型="application/json; charset=utf-8", 状态="HTTP/1.1 200 OK", 额外头=None):
+            return _C41响应(正文, 类型=类型, 状态=状态, 额外头=额外头)
+        异常们 = [
+            ("非JSON类型", 响(合法, 类型="text/plain")),
+            ("非UTF8字符集", 响(合法, 类型="application/json; charset=iso-8859-1")),
+            ("缺少类型", _C41响应(合法, 类型=None)),
+            ("错误服务名", 响(b'{"service":"other","protocol":1}')),
+            ("缺少字段", 响(b'{"service":"dsh-waybill"}')),
+            ("额外字段", 响(b'{"service":"dsh-waybill","protocol":1,"extra":true}')),
+            ("重复键", 响(b'{"service":"dsh-waybill","service":"dsh-waybill","protocol":1}')),
+            ("非法JSON", 响(b"{")),
+            ("空正文", 响(b"")),
+            ("非法UTF8", 响(b"\xff\xfe")),
+            ("协议布尔", 响(b'{"service":"dsh-waybill","protocol":true}')),
+            ("协议浮点", 响(b'{"service":"dsh-waybill","protocol":1.0}')),
+            ("协议字符串", 响(b'{"service":"dsh-waybill","protocol":"1"}')),
+            ("协议零", 响(b'{"service":"dsh-waybill","protocol":0}')),
+            ("协议负数", 响(b'{"service":"dsh-waybill","protocol":-1}')),
+            ("畸形状态行", b"NOTHTTP 200 OK\r\n\r\n"),
+            ("空连接", b""),
+            ("响应头超限", b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Pad: " + b"a" * 9000 + b"\r\n\r\n{}"),
+            ("截断正文", b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\""),
+            ("超限声明", b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1025\r\n\r\n{}"),
+        ]
+        for 名称, 响应 in 异常们:
+            结果 = self.探一次回复(响应)
+            self.assertEqual(结果, {"code": "invalid_response", "protocol": None}, 名称)
+        # 重复 Content-Length、超限正文、无长度超限、分块超限
+        for 名称, 响应 in [
+            ("重复头", b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"),
+            ("超限正文", _C41响应(合法 + b" " * 1024)),
+            ("无长度超限", b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n" + 合法 + b" " * 1024),
+            ("分块超限", b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n401\r\n" + b" " * 1025 + b"\r\n0\r\n\r\n"),
+        ]:
+            self.assertEqual(self.探一次回复(响应), {"code": "invalid_response", "protocol": None}, 名称)
+
+    def test_C41_协议不兼容与边界成功(self):
+        响应 = _C41响应(b'{"service":"dsh-waybill","protocol":2}')
+        self.assertEqual(self.探一次回复(响应), {"code": "incompatible", "protocol": 2})
+        响应99 = _C41响应(b'{"service":"dsh-waybill","protocol":99}')
+        self.assertEqual(self.探一次回复(响应99), {"code": "incompatible", "protocol": 99})
+        基础 = b'{"service":"dsh-waybill","protocol":1}'
+        填充 = b" " * (1024 - len(基础)) + 基础
+        self.assertEqual(len(填充), 1024)
+        self.assertEqual(self.探一次回复(_C41响应(填充)), {"code": "ok", "protocol": 1})
+        填充超 = b" " * (1025 - len(基础)) + 基础
+        self.assertEqual(len(填充超), 1025)
+        self.assertEqual(self.探一次回复(_C41响应(填充超)), {"code": "invalid_response", "protocol": None})
+        # 合法分块响应
+        分块 = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+                + hex(len(基础))[2:].encode() + b"\r\n" + 基础 + b"\r\n0\r\n\r\n")
+        self.assertEqual(self.探一次回复(分块), {"code": "ok", "protocol": 1})
+
+    def test_C41_不完整拒绝与不支持的编码不能采信(self):
+        正文 = b'{"service":"dsh-waybill","protocol":1}'
+        分块 = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+                + b"%x\r\n" % len(正文) + 正文 + b"\r\n0\r\n")
+        for 名称, 数据 in [
+            ("截断状态", b"HTTP/1.1 403 Forbidden\r\n"),
+            ("截断拒绝正文", b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 3\r\n\r\nx"),
+            ("编码不符", _C41响应(正文, 额外头=[("Content-Encoding", "gzip")])),
+            ("字符集未闭合", _C41响应(正文, 类型='application/json; charset="UTF-8')),
+            ("分块尾行无效", 分块 + b"NOT-A-FIELD\r\n\r\n"),
+            ("缺分块结束符", 分块),
+        ]:
+            with self.subTest(名称):
+                self.assertEqual(self.探一次回复(数据), {"code": "invalid_response", "protocol": None})
+
+    def test_C41_不读取代理环境且单次失败不重试(self):
+        服务 = self.单次回复服务(_C41响应(b"", 类型=None, 状态="HTTP/1.1 500 Internal Server Error"))
+        代理 = self.单次回复服务(_C41响应(b'{"service":"dsh-waybill","protocol":1}'))
+        地址 = f"http://127.0.0.1:{代理.端口}"
+        # 仅修改子进程副本。Windows 上清空再恢复 os.environ 会丢失空值变量。
+        环境 = {k: v for k, v in os.environ.items()
+              if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
+        环境.update(http_proxy=地址, https_proxy=地址, all_proxy=地址, no_proxy="")
+        结果 = subprocess.run(
+            [sys.executable, "-I", "-B", "-c",
+             "import json,sys; sys.path.insert(0,sys.argv[1]); import it_master; "
+             "print(json.dumps(it_master.探测本机握手(int(sys.argv[2]),1.0)))",
+             str(仓库根 / "client"), str(服务.端口)],
+            capture_output=True, text=True, env=环境, timeout=8, check=True,
+        )
+        self.assertEqual(结果.stderr, "")
+        self.assertEqual(json.loads(结果.stdout), {"code": "invalid_response", "protocol": None})
+        self.assertEqual(代理.连接数, 0)
+        self.assertEqual(服务.连接数, 1, "失败不得重试")
+        self.assertEqual(len(服务.请求们), 1)
+        self.assertEqual(服务.异常, [])
+
+class C42公开握手测试(unittest.TestCase):
+    def setUp(self):
+        临时 = tempfile.TemporaryDirectory()
+        self.addCleanup(临时.cleanup)
+        self.目录 = Path(临时.name)
+        self.脚本 = self.目录 / "配套 客户端.py"
+        源 = (仓库根 / "client" / "it_master.py").read_text(encoding="utf-8")
+        self.脚本.write_text(源.replace("队列表 = {", '队列表 = {"SECRET_ALIAS": Path("SECRET_QUEUE"),', 1),
+                             encoding="utf-8")
+
+    def 运行(self, 端口=None, 参数=("handshake", "--json")):
+        环境 = {k: v for k, v in os.environ.items() if k.upper() != "DSH_WAYBILL_PORT"}
+        if 端口 is not None:
+            环境["DSH_WAYBILL_PORT"] = str(端口)
+        进程 = subprocess.run([sys.executable, "-I", "-B", str(self.脚本), *参数],
+                            cwd=self.目录, env=环境, capture_output=True, text=True,
+                            encoding="utf-8", timeout=8)
+        self.assertEqual(进程.stderr, "")
+        self.assertEqual(len(进程.stdout.splitlines()), 1)
+        self.assertNotIn("SECRET", 进程.stdout)
+        self.assertNotIn(str(self.目录), 进程.stdout)
+        self.assertEqual(list(self.目录.iterdir()), [self.脚本])
+        return 进程.returncode, json.loads(进程.stdout)
+
+    def test_C42_参数配置错误和离线帮助不探测(self):
+        服务 = C41回环服务(lambda conn, s: s.请求们.append(_C41读请求(conn)))
+        self.addCleanup(服务.停)
+        for 参数 in [("help", "--json"), ("help", "handshake", "--json")]:
+            退出, 数据 = self.运行(服务.端口, 参数)
+            self.assertEqual(退出, 0)
+            self.assertFalse(数据["hostChecked"])
+            self.assertTrue(数据["handshakeAvailable"])
+        for 参数 in [(), ("--json", "--json"), ("--json", "--目标", "SECRET"),
+                    ("--port", str(服务.端口)), ("--help",), ("--队列", "SECRET")]:
+            退出, 数据 = self.运行(服务.端口, ("handshake", *参数))
+            self.assertEqual((退出, 数据["code"]), (2, "invalid_argument"))
+        for 端口 in (None, "", "0", "65536", "080", "+80", " 80", "８０", "SECRET", "80\n",
+                    f"http://127.0.0.1:{服务.端口}"):
+            退出, 数据 = self.运行(端口)
+            self.assertEqual((退出, 数据["code"]), (2, "invalid_config" if 端口 else "not_configured"))
+            self.assertIsNone(数据["hostReachable"])
+            self.assertIsNone(数据["compatible"])
+        self.assertEqual(服务.连接数, 0)
+
+    def test_C42_真实进程只发一条请求且区分结果(self):
+        for 响应, 代码, 版本, 可达, 兼容 in [
+            (_C41响应(b'{"service":"dsh-waybill","protocol":1}'), "ok", 1, True, True),
+            (_C41响应(b'{"service":"dsh-waybill","protocol":2}'), "incompatible", 2, True, False),
+            (_C41响应(b"SECRET", 状态="HTTP/1.1 401 Unauthorized"), "denied", None, None, None),
+            (_C41响应(b"SECRET"), "invalid_response", None, None, None),
+        ]:
+            def 响应器(conn, s, 数据=响应):
+                s.请求们.append(_C41读请求(conn))
+                _C41发送(conn, 数据)
+            服务 = C41回环服务(响应器)
+            self.addCleanup(服务.停)
+            退出, 数据 = self.运行(服务.端口)
+            self.assertEqual(服务.连接数, 1)
+            self.assertEqual(服务.请求们, [
+                f"GET /api/waybill/handshake HTTP/1.1\r\nHost: 127.0.0.1:{服务.端口}\r\nConnection: close\r\n\r\n".encode()
+            ])
+            self.assertEqual(退出, 0 if 代码 == "ok" else 1)
+            self.assertEqual(数据["code"], 代码)
+            self.assertEqual(数据["ok"], 代码 == "ok")
+            self.assertTrue(数据["clientReady"])
+            self.assertIs(数据["hostReachable"], 可达)
+            self.assertIs(数据["compatible"], 兼容)
+            self.assertEqual(数据["protocol"], 版本)
+            self.assertNotIn(str(服务.端口), json.dumps(数据))
+
+    def test_C42_连接失败与超时不能推断兼容性(self):
+        for 代码, 可达 in (("timeout", None), ("unreachable", False)):
+            输出 = io.StringIO()
+            with mock.patch.object(it_master.os, "environ", {"DSH_WAYBILL_PORT": "12345"}), \
+                    mock.patch.object(it_master, "探测本机握手", return_value={"code": 代码, "protocol": None}) as 探测, \
+                    contextlib.redirect_stdout(输出):
+                self.assertEqual(it_master._公开握手入口(["--json"]), 1)
+            探测.assert_called_once_with(12345)
+            数据 = json.loads(输出.getvalue())
+            self.assertEqual(数据["code"], 代码)
+            self.assertIs(数据["hostReachable"], 可达)
+            self.assertIsNone(数据["compatible"])
 
 
 if __name__ == "__main__":

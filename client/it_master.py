@@ -30,7 +30,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import random
+import re
+import socket
 import string
 import sys
 import time
@@ -41,6 +45,12 @@ try:
     sys.stdout.reconfigure(encoding="utf-8")
 except Exception:
     pass
+try:
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+__version__ = "0.7.0"
 
 # ── 队列注册表：加新项目只改这里 ─────────────────────────────────
 队列表 = {
@@ -400,9 +410,475 @@ def 清理(队列: Path, 保留个数: int = 20) -> int:
     return 计数
 
 
+_可选拆单建议 = "获得派单授权后，建议每次只派一个可独立验收的目标，相关改动和测试可同单交付。"
+_旧版本机命令 = ["派", "状态", "取", "中断", "催", "概况", "清理", "解除阻塞"]
+_握手端口变量 = "DSH_WAYBILL_PORT"
+
+
+def _公开帮助对象(topic):
+    if topic == "handshake":
+        return {
+            "ok": True,
+            "topic": "handshake",
+            "clientVersion": __version__,
+            "version": __version__,
+            "offline": True,
+            "title": "握手说明（离线）",
+            "purpose": "握手用于检查当前环境能否使用 Waybill，以及客户端、插件入口和协议是否可用；查看本主题只做离线说明，不执行实际握手。",
+            "detectionScope": f"handshake --json 只直连用户在 {_握手端口变量} 中明确指定的本机端口一次，总超时 3 秒。只检查服务标识和协议，不扫描、不跟随跳转。",
+            "authorizationBoundary": "握手不需要也不授予对话授权，不读取目标别名、队列、绑定、会话或凭据，不创建目录，不派单，不增加调用次数，也不申请绑定。",
+            "failureHandling": "未配置可信入口、不可达、拒绝、超时、版本不兼容或响应无效时，应说明原因并停止；不要查找其他安装或端口，不要读取项目或对话，不要申请绑定、使用已有授权、派单、安装软件或修改配置。",
+            "outcomes": "客户端可用、插件可达、协议兼容与具体对话授权分别判断；握手成功只说明检查当时的连通与兼容情况，不表示已有绑定、授权或派单权限。",
+            "availability": "客户端支持 handshake --json。本页未检查配置或宿主。",
+            "optionalTip": _可选拆单建议,
+            "next": "下一步请先确认本机入口可信。仅在用户要求检查时运行 handshake --json。",
+            "hostChecked": False,
+            "handshakeAvailable": True,
+        }
+    if topic == "tips":
+        return {
+            "ok": True,
+            "topic": "tips",
+            "clientVersion": __version__,
+            "version": __version__,
+            "offline": True,
+            "title": "派单技巧（可选）",
+            "optional": True,
+            "hardLimit": False,
+            "summary": "以下是可选建议，不是强制限制，不增加强制限制，也不增加字数或任务数量限制。",
+            "guidance": "获得派单授权后，建议由你保留完整计划，每次只交给 DSH 一个能独立验收的目标。带上本步必要的上下文、操作边界、验证方法和停止条件。验收后按结果和授权范围决定下一步。相关改动和测试可以同单交付；需要一起验证的改动可以合并，无需按文件数或字数硬拆。",
+            "example": "本单只要求「解绑后清除旧信息，迟到的响应也不能让旧信息重新出现。补充并运行回归测试，报告结果后停止。」列表布局可以另派。",
+            "optionalTip": _可选拆单建议,
+            "next": "下一步：查看 help handshake 了解握手与授权边界，或运行 help 返回首页。",
+        }
+    return {
+        "ok": True,
+        "topic": "home",
+        "clientVersion": __version__,
+        "version": __version__,
+        "offline": True,
+        "usage": "python client/it_master.py help [handshake|tips] [--json]",
+        "commands": ["help", "help handshake", "help tips", "handshake", *_旧版本机命令],
+        "handshakeUsage": "handshake --json",
+        "publicHelpCommands": ["help", "help handshake", "help tips"],
+        "legacyCommands": list(_旧版本机命令),
+        "legacyCommandNote": "现有本机文件队列命令仍需本地配置与明确目标；公开帮助不读取或展示目标别名、队列、授权、会话或凭据。",
+        "topics": ["handshake", "tips"],
+        "next": "下一步可运行 help handshake 了解握手边界，或运行 help tips 查看可选拆单技巧。",
+        "optionalTip": _可选拆单建议,
+        "optionalNote": "可选建议，不增加强制限制，也不增加字数或任务数量限制。",
+        "hostChecked": False,
+        "handshakeAvailable": True,
+    }
+
+
+def _渲染公开帮助(topic):
+    if topic == "handshake":
+        d = _公开帮助对象("handshake")
+        return "\n".join([
+            "握手说明（离线）",
+            "客户端版本：" + d["clientVersion"],
+            "用途：" + d["purpose"],
+            "检测范围：" + d["detectionScope"],
+            "授权边界：" + d["authorizationBoundary"],
+            "失败处理：" + d["failureHandling"],
+            "输出含义：" + d["outcomes"],
+            "当前可用性：" + d["availability"],
+            "可选建议：" + d["optionalTip"],
+            d["next"],
+            "说明：本主题完全离线，不读取目标别名、队列、授权、会话或凭据，不创建目录，不联网。",
+        ])
+    if topic == "tips":
+        d = _公开帮助对象("tips")
+        return "\n".join([
+            "派单技巧（可选）",
+            "客户端版本：" + d["clientVersion"],
+            "说明：" + d["summary"],
+            "建议：" + d["guidance"],
+            "示例：" + d["example"],
+            "可选建议：" + d["optionalTip"],
+            d["next"],
+            "说明：这只是可选技巧，不增加强制限制。",
+        ])
+    d = _公开帮助对象(None)
+    return "\n".join([
+        "Waybill 客户端离线公开帮助",
+        "客户端版本：" + d["clientVersion"],
+        "用法：" + d["usage"],
+        "实际可用命令：",
+        "  help                显示本帮助首页",
+        "  help handshake      查看握手用途、授权边界与失败处理",
+        "  help tips           查看可选拆单技巧与示例",
+        "  handshake --json    检查已配置的本机入口与协议，不申请授权",
+        "  现有本机文件队列命令（需本地配置）：" + " / ".join(_旧版本机命令),
+        "主题：" + " / ".join(d["topics"]),
+        d["next"],
+        "可选建议：" + d["optionalTip"],
+        "说明：本帮助完全离线，不读取目标别名、队列、授权、会话或凭据，不创建目录，不联网。",
+    ])
+
+
+def _公开帮助失败(json_mode, 原因代码):
+    if 原因代码 == "unknown_topic":
+        消息 = "未知的帮助主题。可用主题：handshake、tips。"
+    else:
+        消息 = "无效的帮助参数。用法：help [handshake|tips] [--json]。"
+    if json_mode:
+        print(json.dumps({
+            "ok": False,
+            "error": 原因代码,
+            "message": 消息,
+            "错误": 消息,
+        }, ensure_ascii=False, separators=(",", ":")))
+    else:
+        print(消息, file=sys.stderr)
+    return 2
+
+
+def _公开帮助入口(args):
+    json_mode = "--json" in args
+    tokens = []
+    seen_json = False
+    duplicate_json = False
+    for arg in args:
+        if arg == "--json":
+            if seen_json:
+                duplicate_json = True
+            seen_json = True
+        else:
+            tokens.append(arg)
+    if duplicate_json or len(tokens) > 1:
+        return _公开帮助失败(json_mode, "invalid_argument")
+    if not tokens:
+        topic = None
+    elif tokens[0] in ("handshake", "tips"):
+        topic = tokens[0]
+    elif tokens[0].startswith("-"):
+        return _公开帮助失败(json_mode, "invalid_argument")
+    else:
+        return _公开帮助失败(json_mode, "unknown_topic")
+    if json_mode:
+        print(json.dumps(_公开帮助对象(topic), ensure_ascii=False, separators=(",", ":")))
+    else:
+        print(_渲染公开帮助(topic))
+    return 0
+
+
+_握手最大正文字节 = 1024
+_握手最大响应头字节 = 8192
+_握手路径 = "/api/waybill/handshake"
+
+
+class _握手超时(Exception):
+    pass
+
+
+class _握手响应无效(Exception):
+    pass
+
+
+class _握手重复键(ValueError):
+    pass
+
+
+def _握手读无重复对象(pairs):
+    结果 = {}
+    for 键, 值 in pairs:
+        if 键 in 结果:
+            raise _握手重复键()
+        结果[键] = 值
+    return 结果
+
+
+class _握手读取器:
+    def __init__(self, 套接字, 截止):
+        self.套接字 = 套接字
+        self.截止 = 截止
+        self.缓冲 = bytearray()
+        self.结束 = False
+
+    def _读(self, 最多):
+        if self.结束 or 最多 <= 0:
+            return False
+        剩余 = self.截止 - time.monotonic()
+        if 剩余 <= 0:
+            raise _握手超时()
+        try:
+            self.套接字.settimeout(剩余)
+            块 = self.套接字.recv(min(最多, 1024))
+        except (socket.timeout, TimeoutError):
+            raise _握手超时()
+        except OSError:
+            raise _握手响应无效()
+        if not 块:
+            self.结束 = True
+            return False
+        self.缓冲.extend(块)
+        return True
+
+    def 读行(self, 最大长度):
+        while True:
+            位置 = self.缓冲.find(b"\n")
+            if 位置 >= 0:
+                if 位置 + 1 > 最大长度:
+                    raise _握手响应无效()
+                行 = bytes(self.缓冲[:位置 + 1])
+                del self.缓冲[:位置 + 1]
+                if not 行.endswith(b"\r\n"):
+                    raise _握手响应无效()
+                return 行[:-2]
+            if len(self.缓冲) > 最大长度:
+                raise _握手响应无效()
+            可读 = 最大长度 + 1 - len(self.缓冲)
+            if 可读 <= 0 or not self._读(可读):
+                raise _握手响应无效()
+
+    def 读精确(self, 数量):
+        if 数量 < 0 or 数量 > _握手最大正文字节:
+            raise _握手响应无效()
+        while len(self.缓冲) < 数量:
+            if not self._读(数量 - len(self.缓冲)):
+                raise _握手响应无效()
+        数据 = bytes(self.缓冲[:数量])
+        del self.缓冲[:数量]
+        return 数据
+
+    def 读到结束有限(self):
+        结果 = bytearray()
+        while True:
+            if self.缓冲:
+                取数 = min(len(self.缓冲), (_握手最大正文字节 + 1) - len(结果))
+                if 取数 <= 0:
+                    raise _握手响应无效()
+                结果.extend(self.缓冲[:取数])
+                del self.缓冲[:取数]
+                if len(结果) > _握手最大正文字节:
+                    raise _握手响应无效()
+            if self.结束:
+                break
+            可读 = (_握手最大正文字节 + 1) - len(结果)
+            if 可读 <= 0:
+                raise _握手响应无效()
+            self._读(可读)
+        return bytes(结果)
+
+
+def _握手读分块正文(读取器):
+    结果 = bytearray()
+    while True:
+        行 = 读取器.读行(128)
+        # 固定握手应答只支持普通分块，不解释扩展或尾部字段。
+        if not re.fullmatch(rb"[0-9a-fA-F]+", 行):
+            raise _握手响应无效()
+        大小 = int(行, 16)
+        if 大小 == 0:
+            if 读取器.读精确(2) != b"\r\n":
+                raise _握手响应无效()
+            break
+        if 大小 > _握手最大正文字节 - len(结果):
+            raise _握手响应无效()
+        结果.extend(读取器.读精确(大小))
+        if 读取器.读精确(2) != b"\r\n":
+            raise _握手响应无效()
+    return bytes(结果)
+
+
+def _握手解析应答(读取器):
+    def 结果(代码, 协议=None):
+        return {"code": 代码, "protocol": 协议}
+
+    状态行 = 读取器.读行(256)
+    头字节 = len(状态行) + 2
+    匹配 = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3}) [\t\x20-\x7e\x80-\xff]*", 状态行)
+    if not 匹配:
+        raise _握手响应无效()
+    状态码 = int(匹配[1])
+    if 状态码 not in (200, 401, 403):
+        return 结果("invalid_response")
+
+    头 = {}
+    合法头名字符 = set("!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    while True:
+        行 = 读取器.读行(min(1024, _握手最大响应头字节 - 头字节))
+        头字节 += len(行) + 2
+        if 头字节 > _握手最大响应头字节:
+            raise _握手响应无效()
+        if 行 == b"":
+            break
+        if b":" not in 行:
+            raise _握手响应无效()
+        名字节, 值字节 = 行.split(b":", 1)
+        if not 名字节 or re.search(rb"[\x00-\x08\x0a-\x1f\x7f]", 值字节):
+            raise _握手响应无效()
+        try:
+            头名 = 名字节.decode("ascii")
+            头值 = 值字节.decode("latin-1").strip(" \t")
+        except UnicodeDecodeError:
+            raise _握手响应无效()
+        if any(字符 not in 合法头名字符 for 字符 in 头名):
+            raise _握手响应无效()
+        小写名 = 头名.lower()
+        if 小写名 in 头:
+            raise _握手响应无效()
+        头[小写名] = 头值
+
+    if 头.get("content-encoding", "identity").lower() != "identity" or "trailer" in 头:
+        raise _握手响应无效()
+    if 状态码 == 200 and not re.fullmatch(
+        r'application/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:"utf-?8"|utf-?8))?',
+        头.get("content-type", ""), re.IGNORECASE | re.ASCII,
+    ):
+        raise _握手响应无效()
+    传输编码 = 头.get("transfer-encoding")
+    内容长度 = 头.get("content-length")
+    if 传输编码 is not None and 内容长度 is not None:
+        raise _握手响应无效()
+    if 内容长度 is not None:
+        if not 内容长度 or any(字符 not in "0123456789" for 字符 in 内容长度):
+            raise _握手响应无效()
+        长度 = int(内容长度)
+        if 长度 > _握手最大正文字节:
+            raise _握手响应无效()
+        正文 = 读取器.读精确(长度)
+    elif 传输编码 is not None:
+        if 传输编码.lower() != "chunked":
+            raise _握手响应无效()
+        正文 = _握手读分块正文(读取器)
+    else:
+        正文 = 读取器.读到结束有限()
+    if 状态码 in (401, 403):
+        return 结果("denied")
+    try:
+        文本 = 正文.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _握手响应无效()
+    try:
+        数据 = json.loads(文本, object_pairs_hook=_握手读无重复对象)
+    except Exception:
+        raise _握手响应无效()
+    if not isinstance(数据, dict) or set(数据.keys()) != {"service", "protocol"}:
+        raise _握手响应无效()
+    服务 = 数据.get("service")
+    协议 = 数据.get("protocol")
+    if type(服务) is not str or 服务 != "dsh-waybill":
+        raise _握手响应无效()
+    if type(协议) is not int or 协议 <= 0:
+        raise _握手响应无效()
+    if 协议 != 1:
+        return 结果("incompatible", 协议)
+    return 结果("ok", 1)
+
+
+def 探测本机握手(端口=None, 超时秒=3.0):
+    """单次直连 127.0.0.1 的本机握手探测；仅返回 code 与 protocol。"""
+    def 结果(代码, 协议=None):
+        return {"code": 代码, "protocol": 协议}
+
+    if 端口 is None:
+        return 结果("not_configured")
+    if isinstance(端口, bool) or not isinstance(端口, int) or 端口 < 1 or 端口 > 65535:
+        return 结果("invalid_config")
+    if isinstance(超时秒, bool) or not isinstance(超时秒, (int, float)):
+        return 结果("invalid_config")
+    try:
+        超时数 = float(超时秒)
+    except (TypeError, ValueError, OverflowError):
+        return 结果("invalid_config")
+    if not math.isfinite(超时数) or 超时数 <= 0:
+        return 结果("invalid_config")
+
+    截止 = time.monotonic() + 超时数
+    套接字 = None
+    try:
+        套接字 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        剩余 = 截止 - time.monotonic()
+        if 剩余 <= 0:
+            raise _握手超时()
+        套接字.settimeout(剩余)
+        try:
+            套接字.connect(("127.0.0.1", 端口))
+        except (socket.timeout, TimeoutError):
+            raise _握手超时()
+        except OSError:
+            return 结果("unreachable")
+        剩余 = 截止 - time.monotonic()
+        if 剩余 <= 0:
+            raise _握手超时()
+        套接字.settimeout(剩余)
+        请求 = ("GET " + _握手路径 + " HTTP/1.1\r\nHost: 127.0.0.1:" + str(端口)
+                + "\r\nConnection: close\r\n\r\n").encode("ascii")
+        try:
+            套接字.sendall(请求)
+        except (socket.timeout, TimeoutError):
+            raise _握手超时()
+        except OSError:
+            return 结果("unreachable")
+        return _握手解析应答(_握手读取器(套接字, 截止))
+    except _握手超时:
+        return 结果("timeout")
+    except _握手响应无效:
+        return 结果("invalid_response")
+    except (socket.timeout, TimeoutError):
+        return 结果("timeout")
+    except OSError:
+        return 结果("unreachable")
+    except Exception:
+        return 结果("invalid_response")
+    finally:
+        if 套接字 is not None:
+            try:
+                套接字.close()
+            except Exception:
+                pass
+
+
+_握手提示 = {
+    "ok": "本机入口可达，协议兼容。本次检查没有申请对话授权。",
+    "invalid_argument": "仅支持 handshake --json，请停止检查。",
+    "not_configured": "未配置可信的本机入口，请停止并向用户确认。",
+    "invalid_config": "本机入口配置无效，请停止并向用户确认。",
+    "unreachable": "本机入口不可达，请停止并确认目标宿主是否已启动。",
+    "timeout": "握手超时，请停止并向用户报告。",
+    "denied": "请求被拒绝，请停止并确认本机握手是否已启用。",
+    "incompatible": "协议版本不兼容，请停止并核对配套版本。",
+    "invalid_response": "响应无效，无法确认插件，请停止并核对本机入口。",
+}
+
+
+def _公开握手入口(args):
+    # 参数错误时连端口都不读取，禁止回落到含本地别名的旧解析器。
+    if args != ["--json"]:
+        结果 = {"code": "invalid_argument", "protocol": None}
+    else:
+        原值 = os.environ.get(_握手端口变量)
+        if not 原值:
+            结果 = {"code": "not_configured", "protocol": None}
+        elif not re.fullmatch(r"[1-9][0-9]{0,4}", 原值):
+            结果 = {"code": "invalid_config", "protocol": None}
+        else:
+            结果 = 探测本机握手(int(原值))
+    代码 = 结果["code"]
+    # 只有验证了服务标识，才将应答归因于 Waybill。
+    可达 = {"ok": True, "incompatible": True, "unreachable": False}.get(代码)
+    print(json.dumps({
+        "ok": 代码 == "ok", "code": 代码, "clientReady": True,
+        "hostReachable": 可达, "compatible": 代码 == "ok" if 可达 else None,
+        "protocol": 结果["protocol"], "publicTopics": ["help", "handshake"],
+        "next": _握手提示[代码],
+    }, ensure_ascii=False, separators=(",", ":")))
+    if 代码 in ("invalid_argument", "not_configured", "invalid_config"):
+        return 2
+    return 0 if 代码 == "ok" else 1
+
+
 def main() -> int:
+    argv = sys.argv[1:]
+    if argv and argv[0] == "help":
+        return _公开帮助入口(argv[1:])
+    if argv and argv[0] == "handshake":
+        return _公开握手入口(argv[1:])
     ap = argparse.ArgumentParser(description="dsh-it-master 通用客户端")
-    ap.add_argument("命令", choices=["派", "状态", "取", "中断", "催", "概况", "清理", "解除阻塞"])
+    ap.add_argument("命令", choices=_旧版本机命令)
     ap.add_argument("--目标", default="proj-b", help="队列名：" + " / ".join(队列表))
     ap.add_argument("--队列", default=None, help="直接给队列目录，优先于 --目标")
     ap.add_argument("--编号", default=None)

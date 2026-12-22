@@ -4,7 +4,48 @@
 
 > 第十九轮插件核心整改已通过隔离验收，尚未灰度。需配套使用包含后续修复的插件，见[验收基线](../docs/第十九轮验收.md)。`取` 返回成功后仍须核实采集进度、代次、凭证和实际交付。
 
-## 先确认目标
+## 只查看帮助
+
+开发工作树的单文件客户端已支持离线公开帮助。可从仓库根目录运行以下命令，或使用已核准的脚本路径。RC.1 配套的旧脚本没有这些子命令。
+
+```powershell
+python client/it_master.py help --json
+python client/it_master.py help handshake
+python client/it_master.py help tips
+```
+
+三种用法均可加 `--json`，省略时显示人读版。把 `help` 放在脚本名之后的第一位，无需提供目标或队列。成功退出 0，主题或参数错误退出 2。JSON 模式在标准输出写一行，失败时检查 `ok`、`error` 和 `message`。
+
+`help handshake` 只解释握手。`handshakeAvailable: true` 表示脚本支持探测，`hostChecked: false` 表示这次帮助没有连接宿主。旧 `--help` 可能列出本机登记的别名，避免把它作为公开说明转发。
+
+## 本机握手
+
+适用于同机运行的开发版面板与配套 Python 单文件。RC.1 不支持。外部智能体需要能在自己的执行环境中运行已核准的 Python 3 和 PowerShell，并能直连目标 DSH 现有的本机 HTTP 服务。容器、沙箱、远端终端的回环地址可能指向不同环境。
+
+由用户或受信任的启动器预先提供以下两个进程环境变量。面板和脚本不会写入这些设置，也不会扫描端口、安装命令、读取 DSH 配置或搜索脚本。
+
+| 变量 | 用途 |
+|---|---|
+| `DSH_WAYBILL_CLIENT` | 外部智能体使用的配套 `it_master.py` 绝对路径。先核实来源及版本。由 PowerShell 展开，脚本不按此变量加载其他文件。 |
+| `DSH_WAYBILL_PORT` | 目标 DSH 已确认的 HTTP 监听端口。只接受 1 到 65535 的 ASCII 十进制整数，不含前导零、空格、地址或 URL。仅握手命令读取。 |
+
+在外部智能体实际使用的进程中确认设置已经生效。不要把临时终端中的设置当成其他已运行应用的配置。脚本路径缺失或不可信时停止。下列两条命令分步运行，先确认帮助成功且 `handshakeAvailable` 为真，再运行第二条。
+
+```powershell
+python -I -B "$env:DSH_WAYBILL_CLIENT" help --json
+python -I -B "$env:DSH_WAYBILL_CLIENT" handshake --json
+```
+
+脚本只向 `127.0.0.1` 的指定端口发起一次无凭据请求，总超时 3 秒。不跟随跳转、不重试。结果为一行 JSON，`clientReady` 表示客户端可运行，`hostReachable` 表示能否确认 Waybill 服务可达，`compatible` 表示协议兼容，未知值为 `null`。握手不验证对端身份，不绑定、不派单、不计入调用次数。
+
+| 退出码 | code | 含义 |
+|---|---|---|
+| 0 | `ok` | 收到协议 1 应答，没有申请任何授权。 |
+| 1 | `incompatible` | 服务标识匹配，协议版本不兼容。 |
+| 1 | `unreachable`、`timeout`、`denied`、`invalid_response` | 连接失败、超时、请求被拒绝或响应无效。按 `next` 说明停止并报告，不换端口尝试。 |
+| 2 | `not_configured`、`invalid_config`、`invalid_argument` | 端口缺失、端口无效或命令参数错误。未发起请求。 |
+
+## 派单前确认目标
 
 - 客户端自带的 `队列表` 只有注释示例。下文用 `--队列` 指向已配置的目录。也可以先在本地登记别名，再用 `--目标`。两者同时传入时，`--队列` 优先。
 - 确认队列目录、会话、工作树和分支对应，且没有其他写入者。路径写错时客户端可能新建一个无人监听的目录。目标别名不代表操作授权。
