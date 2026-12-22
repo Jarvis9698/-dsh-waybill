@@ -62,15 +62,15 @@ async function 环境(t, 准备, 创建 = 创建目标接入端) {
     } },
     当前管理入口: o => o === owner || o === 第二管理者 ? 路由.signal : null,
     取目标许可: 宿主环境?.源?.取目标许可 ?? (id => 权限.get(id)),
-    核验目标: () => true, 已安全收尾: () => true,
+    核验目标: () => true, 已安全收尾: () => true, 核实遗留收尾: () => true,
   };
   const 端们 = [];
   t.after(async () => {
     for (const 端 of 端们) await 端.宿主.关闭();
     rmSync(根, { recursive: true, force: true });
   });
-  async function 打开() {
-    const 端 = await 创建(ctx, 库, 策略);
+  async function 打开(宿主上下文 = ctx) {
+    const 端 = await 创建(宿主上下文, 库, 策略);
     端们.push(端);
     let key;
     const 来源 = 端.宿主.本机来源;
@@ -310,6 +310,15 @@ async function 隔离宿主(t, { 服务, rows, cwd, worktree, 按项目 }) {
   const ctx = new Context();
   t.after(() => ctx.fiber.dispose());
   const 交接 = ctx.provide("configEditor", 服务.configEditor);
+  const { ToolsService } = await 加载("dsh-tools");
+  ctx.provide("systemPrompt", { tools() {}, section() {}, getSectionOrder: () => 0 });
+  const 装工具 = async () => {
+    const fiber = ctx.plugin(ToolsService);
+    for (let i = 0; i < 150 && !ctx.get("tools"); i++) await 等待(10);
+    assert.ok(ctx.get("tools"));
+    return fiber;
+  };
+  const 工具实例 = 按项目 ? await 装工具() : null;
   ctx.provide("fs", {});
   ctx.provide("sessionPersistence", { list: async () => [] });
   const { DomainFacility } = await 加载("dsh-storage-domain");
@@ -338,7 +347,7 @@ async function 隔离宿主(t, { 服务, rows, cwd, worktree, 按项目 }) {
   const 源 = 按项目 ? null : 创建目标许可源(ctx);
   const 规则 = (sessionId, 变更) => ({ sessionId, createdAt: 100, cwd, worktree, branch: "develop",
     actions: ["status"], expiresAt: Date.now() + 600000, ...变更 });
-  return { ctx, 交接, 源, 规则, 上线, ...上线(rows[0].header), 归档: ctx.get("workspaceRegistry") };
+  return { ctx, 交接, 源, 规则, 上线, 工具实例, 装工具, ...上线(rows[0].header), 归档: ctx.get("workspaceRegistry") };
 }
 
 test("D08 只核准显式范围内的本机活跃对话，冻结动作，替换或缩权失败不恢复旧许可", async t => {
@@ -664,4 +673,164 @@ test("D09 取标题时规则被撤销，迟到的列表不再返回标题和选�
     assert.deepEqual(await m.列出(owner), { ok: false, reason: "unavailable" });
     assert.equal(方法.mock.callCount(), 1);
   } finally { 方法.mock.restore(); }
+});
+
+async function 提问环境(t) {
+  const e = await 项目环境(t);
+  const { ctx, m, owner, a, 配置, 申请, 发码 } = e;
+  assert.ok(配置());
+  const 检查 = (id = a, name = "ask_user_question", 其他 = {}) =>
+    ctx.get("tools").checkGuards({ name, agent: { session: { header: { id } } }, ...其他 });
+  const 复核 = async () => m.查阅(owner, 申请((await 发码()).code));
+  const 批准 = async () => (await m.答复(owner, (await 复核()).reviewId, "approve")).binding;
+  return { ...e, 检查, 复核, 批准 };
+}
+
+test("D10 仅批准后禁止绑定会话 legacy 和 timed 提问，手动对话同样受限，收尾后恢复", async t => {
+  const { m, owner, a, b, 宿主, 发码, 检查, 申请, 批准, 读取 } = await 提问环境(t);
+  assert.equal(检查(), undefined);
+  const 码 = await 发码();
+  assert.equal(检查(), undefined);
+  const 审 = m.查阅(owner, 申请(码.code));
+  assert.equal(检查(), undefined);
+  assert.deepEqual(await m.答复(owner, 审.reviewId, "reject"), { approved: false });
+  assert.equal(检查(), undefined);
+  const ref = await 批准();
+  assert.match(检查().reason, /待确认事项/);
+  assert.match(检查(a, "ask_user_question", { input: { questions: [{}] }, timeoutMs: 30000 }).reason, /待确认事项/);
+  assert.equal(检查(b), undefined);
+  assert.equal(检查(a, "bash"), undefined);
+  assert.equal(检查(a, "approval"), undefined);
+  assert.deepEqual(await 读取(ref), { ok: true, value: a });
+  assert.equal(m.撤销(owner, ref), true);
+  assert.match(检查().reason, /待确认事项/);
+  assert.equal(宿主.释放(ref), true);
+  assert.equal(检查(), undefined);
+});
+
+test("D10 真实工具执行链中独立审批仍可拒绝，批准也不能跳过提问限制", async t => {
+  const { ctx, a, b, 批准 } = await 提问环境(t);
+  const tools = ctx.get("tools"), 审批 = [], 执行 = [];
+  const 工具 = ["ask_user_question", "ordinary"].map(name => ({
+    name, description: "fixture", parameters: { type: "object", properties: {} },
+    output: { schema: { type: "string" }, render: () => [{ type: "text", text: "ok" }] },
+    async execute(_, exec) { 执行.push([name, exec.agent.session.header.id]); return "ok"; },
+  }));
+  tools.setRoot({ include() { return () => {}; }, get: n => 工具.find(x => x.name === n), getAll: () => 工具 });
+  let 允许 = true;
+  ctx.on("tools/pre-execute", () => ({ kind: "ask" }));
+  ctx.provide("approval", { async request({ toolName }) {
+    审批.push(toolName);
+    return 允许 ? "allowed-once" : "rejected";
+  } });
+  async function 调用(id, name, args = {}) {
+    const { results } = await tools.execute({
+      agent: { session: { header: { id } } }, signal: new AbortController().signal,
+      calls: [{ type: "tool_call", name, id: "test", arguments: JSON.stringify(args) }],
+    });
+    return results[0].result;
+  }
+  await 批准();
+  const 问 = "ask_user_question";
+  assert.match((await 调用(a, 问)).error.message, /待确认事项/);
+  assert.match((await 调用(a, 问, { questions: [{}], timeoutMs: 1000 })).error.message, /待确认事项/);
+  assert.equal((await 调用(b, 问)).value, "ok");
+  允许 = false;
+  assert.match((await 调用(a, "ordinary")).error.message, /rejected/);
+  允许 = true;
+  assert.equal((await 调用(a, "ordinary")).value, "ok");
+  assert.deepEqual(审批, [问, 问, 问, "ordinary", "ordinary"]);
+  assert.deepEqual(执行, [[问, b], ["ordinary", a]]);
+});
+
+test("D10 热重开保留未收尾保护，竞争打开失败不撤旧拦截，遗留核实后才解除", async t => {
+  const { 检查, 批准, 打开, 宿主, 读取 } = await 提问环境(t);
+  const ref = await 批准();
+  await assert.rejects(打开);
+  assert.match(检查().reason, /待确认事项/);
+  await 宿主.关闭();
+  assert.match(检查().reason, /待确认事项/);
+  assert.deepEqual(await 读取(ref), { ok: false });
+  const 新 = await 打开();
+  assert.match(检查().reason, /待确认事项/);
+  assert.deepEqual(await 新.读取(ref), { ok: false });
+  assert.equal(新.宿主.释放({ ...ref, revision: ref.revision + 1 }), false);
+  assert.match(检查().reason, /待确认事项/);
+  assert.equal(新.宿主.释放(ref), true);
+  assert.equal(检查(), undefined);
+});
+
+test("D10 工具服务卸载中止在途调用，替接后恢复遗留保护，旧授权不能复活", async t => {
+  const { 工具实例, 装工具, 检查, 批准, 宿主, 读取 } = await 提问环境(t);
+  const ref = await 批准();
+  const 进入 = Promise.withResolvers(), 出口 = Promise.withResolvers();
+  const 在途 = 读取(ref, (_, signal) => { 进入.resolve(signal); return 出口.promise; });
+  const signal = await 进入.promise;
+  try {
+    await 工具实例.dispose();
+    assert.ok(signal.aborted);
+    assert.deepEqual(await 在途, { ok: false });
+    await 装工具();
+    assert.match(检查().reason, /待确认事项/);
+    assert.equal(宿主.释放(ref), false);
+    assert.deepEqual(await 读取(ref), { ok: false });
+  } finally { 出口.resolve("迟到"); }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(宿主.释放(ref), true);
+  assert.equal(检查(), undefined);
+});
+
+test("D10 服务缺失、拒绝注册或空注册都禁止发码，旧决定不能跨服务重新使用", async t => {
+  const { ctx, 工具实例, 装工具, 复核, m, owner, 选择, 检查 } = await 提问环境(t);
+  const 审 = await 复核();
+  await 工具实例.dispose();
+  const 试发 = async () => m.生成(owner, (await 选择()).selectionId);
+  assert.equal((await 试发()).reason, "guard-unavailable");
+  for (const guard of [() => { throw new Error("failed"); }, () => () => {}]) {
+    const 卸载 = ctx.provide("tools", { guard, checkGuards: () => undefined });
+    assert.equal((await 试发()).reason, "guard-unavailable");
+    await 卸载();
+  }
+  await 装工具();
+  assert.equal(await m.答复(owner, 审.reviewId, "approve"), null);
+  assert.ok((await 试发()).ok);
+  assert.equal(检查(), undefined);
+});
+
+test("D10 工具核验抛错先撤权并告警，保留仍生效的拦截，不干扰其他监听", async t => {
+  const { ctx, 检查, 批准, 读取, 宿主, b } = await 提问环境(t);
+  const tools = ctx.get("tools");
+  const 注销 = tools.guard(exec => exec.name === "ask_user_question" && exec.agent?.session?.header?.id === b ? "其他实例" : undefined);
+  const ref = await 批准();
+  const 日志 = t.mock.method(console, "error", () => {});
+  const 故障 = t.mock.method(Object.getPrototypeOf(tools), "checkGuards", () => { throw new Error("private"); });
+  try {
+    assert.deepEqual(await 读取(ref), { ok: false });
+    assert.equal(日志.mock.callCount(), 1);
+    assert.match(日志.mock.calls[0].arguments[0], /动态提问保护/);
+    assert.doesNotMatch(日志.mock.calls[0].arguments[0], /private/);
+  } finally { 故障.mock.restore(); 日志.mock.restore(); }
+  assert.match(检查().reason, /待确认事项/);
+  assert.deepEqual(await 读取(ref), { ok: false });
+  assert.equal(宿主.释放(ref), true);
+  await 宿主.关闭();
+  assert.equal(检查(), undefined);
+  assert.equal(检查(b).reason, "其他实例");
+  注销();
+});
+
+test("D10 重建宿主按占位库恢复保护，不恢复凭据或绑定，不需先选择会话", async t => {
+  const { a, rows, 服务, cwd, worktree, ctx, 批准, 打开, 宿主 } = await 提问环境(t);
+  const ref = await 批准();
+  await 宿主.关闭();
+  await ctx.fiber.dispose();
+  const 新 = await 隔离宿主(t, { 服务, rows, cwd, worktree, 按项目: true });
+  const 检查 = () => 新.ctx.get("tools").checkGuards({ name: "ask_user_question", agent: { session: 新.live } });
+  assert.equal(检查(), undefined);
+  const 接管 = await 打开(新.ctx);
+  assert.match(检查().reason, /待确认事项/);
+  assert.deepEqual(接管.宿主.待收尾().map(x => x.sessionId), [a]);
+  assert.deepEqual(await 接管.读取(ref), { ok: false });
+  assert.equal(接管.宿主.释放(ref), true);
+  assert.equal(检查(), undefined);
 });
