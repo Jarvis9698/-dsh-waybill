@@ -1788,8 +1788,8 @@ async function 管理站环境(t) {
   const origin = ctx.get("webServer").getOrigin();
   const 路径 = origin + "/api/waybill/v1/projects/";
   const headers = { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "same-origin", "X-Waybill-Panel": "1" };
-  async function 请求(path, body = {}, options = {}) {
-    const r = await fetch(路径 + path, { method: "POST", headers, body: JSON.stringify(body), ...options, signal: AbortSignal.timeout(8000) });
+  async function 请求(path, body = {}, options = {}, 前缀 = 路径) {
+    const r = await fetch(前缀 + path, { method: "POST", headers, body: JSON.stringify(body), ...options, signal: AbortSignal.timeout(8000) });
     const text = await r.text();
     return { status: r.status, headers: r.headers, text, data: text.startsWith("{") ? JSON.parse(text) : null };
   }
@@ -2021,4 +2021,302 @@ test("D15 读取未完成的确认正文时交接入口，中止旧请求且新�
     assert.equal((await 决定(reviewId)).status, 409);
     assert.equal((await 列表()).rule, null);
   } finally { req.destroy(); }
+});
+
+async function 对话站环境(t) {
+  const e = await 管理站环境(t);
+  const 目标 = (path, body, options) => e.请求(path, body, options, e.origin + "/api/waybill/v1/targets/");
+  const 授权项目 = async (mode = "dispatch") => {
+    assert.equal((await e.决定((await e.预览(mode)).reviewId)).data.applied, true);
+    return e.列表();
+  };
+  const 列对话 = async choiceId => {
+    const r = await 目标("list", { choiceId });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.headers.get("cache-control"), "no-store");
+    return r.data.items;
+  };
+  const 选对话 = choiceId => 目标("preview", { choiceId });
+  return { ...e, 目标, 授权项目, 列对话, 选对话 };
+}
+
+test("D16 获准项目列出和预览，完整标识与许可留在宿主，不发码或绑定", async t => {
+  const { a, 项目, 目标, 列表, 预览, 授权项目, 列对话, 选对话, m, owner, 宿主, worktree, cwd } = await 对话站环境(t);
+  const 无权 = await 列表();
+  assert.equal(无权.targetsId, undefined);
+  assert.equal((await 目标("list", { choiceId: 无权.choiceId })).status, 409);
+  const 行 = await 授权项目();
+  assert.notEqual(行.targetsId, 行.choiceId);
+  assert.equal((await 目标("list", { choiceId: 行.choiceId })).status, 409);
+  const items = await 列对话(行.targetsId);
+  assert.equal(items.length, 1);
+  const [项] = items;
+  assert.deepEqual(Object.keys(项).sort(), ["blocked", "branch", "choiceId", "sessionShort", "title", "worktreeShort"]);
+  assert.equal(项.sessionShort, "aaaaaaaa");
+  assert.equal(项.blocked, null);
+  assert.equal((await 选对话(行.targetsId)).status, 409);
+  assert.equal((await m.预览(owner, 项.choiceId)).ok, false);
+  const r = await 选对话(项.choiceId);
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.headers.get("cache-control"), "no-store");
+  const { confirmBy, selectionId } = r.data;
+  assert.ok(selectionId && confirmBy > Date.now() && confirmBy <= Date.now() + 300000);
+  assert.deepEqual(r.data, { ok: true, title: 项.title, sessionShort: 项.sessionShort, selectionId, worktree, cwd,
+    branch: "develop", actions: ["dispatch", "status"], expiresAt: 行.rule.expiresAt, disableDynamicQuestions: true, confirmBy });
+  for (const id of [a, 项目.id]) assert.ok(!(JSON.stringify(items) + r.text).includes(id));
+  assert.equal((await 选对话(项.choiceId)).status, 409);
+  assert.deepEqual(m.待绑定(owner), []);
+  assert.equal(宿主.占用目标().size, 0);
+  await 预览("status");
+  assert.equal((await m.生成(owner, selectionId)).ok, false);
+});
+
+test("D16 宿主规则只读仍可选对话，拒绝自报范围、会话 ID 以及跨入口编号", async t => {
+  const { 宿主, 项目, 规则, a, 列表, 列对话, 目标, 选对话, 请求, owner, m } = await 对话站环境(t);
+  assert.ok(宿主.更新项目规则(项目.id, 规则));
+  const 行 = await 列表();
+  assert.equal(行.blocked, "host-policy");
+  assert.equal(行.choiceId, undefined);
+  assert.equal((await 请求("preview", { choiceId: 行.targetsId, mode: "remove" })).status, 409);
+  const [{ choiceId }] = await 列对话(行.targetsId);
+  for (const x of [{ sessionId: a }, { choiceId: a }, { choiceId, sessionId: a }, { choiceId, mode: "dispatch" },
+    { choiceId, cwd: 规则.cwd }, { choiceId, actions: ["dispatch"] }, { choiceId, hours: 8 }]) {
+    for (const p of ["list", "preview"]) assert.equal((await 目标(p, x)).status, 400);
+  }
+  assert.equal((await 目标("generate", { choiceId })).status, 400);
+  const r = await 选对话(choiceId);
+  assert.deepEqual(r.data.actions, ["status"]);
+  const 内部 = (await m.列出(owner)).items[0];
+  assert.equal((await 选对话(内部.choiceId)).status, 409);
+});
+
+test("D16 同名同前缀、短 ID 与缺标题，列表只读取获准目标的标题投影", async t => {
+  const { ctx, a, b, 上线, rows, cwd, 项目, 授权项目, 列对话, 选对话 } = await 对话站环境(t);
+  上线(rows[1].header);
+  for (const id of ["session-aaaaaaaa-2", "xyz"]) {
+    上线({ id, createdAt: 102, cwd });
+    await 项目.attachSession(id);
+  }
+  const { targetsId } = await 授权项目();
+  const 调用 = [];
+  const 投影 = t.mock.method(Object.getPrototypeOf(ctx.get("sessionProjections")), "getProjections", (s, keys) => {
+    调用.push([s.id, keys]);
+    return { values: { title: s.id === "xyz" ? "" : "同名", content: "不应泄露" } };
+  });
+  const items = await 列对话(targetsId);
+  投影.mock.restore();
+  assert.equal(items.length, 3);
+  assert.equal(new Set(items.map(x => x.sessionShort)).size, 3);
+  assert.equal(items.filter(x => x.title === "同名").length, 2);
+  assert.equal(items.filter(x => x.title === x.sessionShort).length, 1);
+  assert.equal(调用.length, 3);
+  for (const [id, keys] of 调用) { assert.notEqual(id, b); assert.deepEqual(keys, ["title"]); }
+  const 选 = items.find(x => x.title === "同名");
+  const r = await 选对话(选.choiceId);
+  assert.equal(r.data.sessionShort, 选.sessionShort);
+  for (const s of [a, b, "xyz", "session-aaaaaaaa-2", "不应泄露"]) assert.ok(!(JSON.stringify(items) + r.text).includes(s));
+});
+
+test("D16 同目录项目按登记区分，未授权、归属冲突和非所选项目均不提供选择", async t => {
+  const { m, owner, 宿主, 规则, 项目, a, b, cwd, 上线, rows, 归档, 列对话, 选对话, 请求 } = await 对话站环境(t);
+  上线(rows[1].header);
+  const 乙 = { id: "another-workspace", title: "乙", path: cwd, sessionIds: [b],
+    getSessionHeaders: () => [rows[1].header] };
+  const 原型 = Object.getPrototypeOf(归档), 旧查询 = 原型.get;
+  const 查询 = t.mock.method(原型, "get", function (id) {
+    return id === 乙.id ? 乙 : 旧查询.call(this, id);
+  });
+  const 列举 = t.mock.method(原型, "list", () => [项目, 乙]);
+  try {
+    assert.ok(宿主.更新项目规则(项目.id, 规则));
+    const [甲行, 乙行] = (await 请求("list")).data.items;
+    assert.equal(乙行.targetsId, undefined);
+    assert.deepEqual((await 列对话(甲行.targetsId)).map(x => x.sessionShort), ["aaaaaaaa"]);
+    assert.ok(宿主.更新项目规则(乙.id, { ...规则, actions: ["dispatch", "status"] }));
+    const [甲页, 乙页] = (await 请求("list")).data.items;
+    const [乙项] = await 列对话(乙页.targetsId);
+    assert.equal(乙项.sessionShort, "bbbbbbbb");
+    assert.deepEqual((await 选对话(乙项.choiceId)).data.actions, ["dispatch", "status"]);
+    const [甲项] = await 列对话(甲页.targetsId);
+    assert.equal(甲项.sessionShort, "aaaaaaaa");
+    乙.sessionIds.push(a);
+    assert.equal((await 选对话(甲项.choiceId)).status, 409);
+    assert.deepEqual(await 列对话(甲页.targetsId), []);
+    assert.deepEqual((await 列对话(乙页.targetsId)).map(x => x.sessionShort), ["bbbbbbbb"]);
+    assert.deepEqual(m.待绑定(owner), []);
+  } finally { 列举.mock.restore(); 查询.mock.restore(); }
+});
+
+test("D16 归档或移出立即废弃旧选择，恢复成员不恢复预览，分支变化不能选", async t => {
+  const { a, 项目, 归档, git, 授权项目, 列对话, 选对话, m, owner } = await 对话站环境(t);
+  const { targetsId } = await 授权项目();
+  const [旧] = await 列对话(targetsId);
+  await 归档.archiveSession(a);
+  assert.equal((await 选对话(旧.choiceId)).status, 409);
+  assert.deepEqual(await 列对话(targetsId), []);
+  await 归档.unarchiveSession(a);
+  const [新] = await 列对话(targetsId);
+  const r = await 选对话(新.choiceId);
+  assert.equal(r.status, 200);
+  await 项目.detachSession(a);
+  await 项目.attachSession(a);
+  assert.equal((await m.生成(owner, r.data.selectionId)).ok, false);
+  const [再选] = await 列对话(targetsId);
+  git("switch", "-c", "other");
+  const 失效 = await 选对话(再选.choiceId);
+  assert.equal(失效.status, 409);
+  assert.equal(失效.data.reason, "branch");
+  git("switch", "develop");
+  assert.equal((await 选对话(再选.choiceId)).status, 409);
+  assert.deepEqual(m.待绑定(owner), []);
+});
+
+test("D16 拦截旧队列、待绑定、已绑定和撤权后收尾占位，均无选择编号", async t => {
+  const { 授权项目, a, entries, 列对话, 选对话, m, owner, 申请, 派工, agent, 宿主 } = await 对话站环境(t);
+  const { targetsId } = await 授权项目();
+  const 行 = async () => (await 列对话(targetsId))[0];
+  const 阻止 = async why => {
+    const x = await 行();
+    assert.equal(x.blocked, why);
+    assert.equal(x.choiceId, undefined);
+  };
+  const 旧 = await 行();
+  entries.push({ options: { name: "dsh-waybill", config: { sessionId: a } } });
+  assert.equal((await 选对话(旧.choiceId)).status, 409);
+  await 阻止("legacy");
+  entries.pop();
+  const 页 = await 选对话((await 行()).choiceId);
+  const 码 = await m.生成(owner, 页.data.selectionId);
+  assert.ok(码.ok);
+  await 阻止("pending");
+  const 审 = m.查阅(owner, 申请(码.code));
+  const ref = (await m.答复(owner, 审.reviewId, "approve")).binding;
+  await 阻止("bound");
+  const 开始 = Promise.withResolvers(), 结束 = Promise.withResolvers();
+  agent.whenIdle = () => { 开始.resolve(); return 结束.promise; };
+  const 任务 = 派工(ref, "仅修改 sample.txt");
+  try {
+    await Promise.race([开始.promise, 任务.then(() => assert.fail("未进入收尾"))]);
+    assert.ok(m.撤销(owner, ref));
+    assert.equal((await 任务).ok, false);
+    await 阻止("unfinished");
+  } finally { 结束.resolve(); }
+  for (let i = 0; i < 150 && 宿主.待收尾().length; i++) await 等待(20);
+  assert.ok((await 行()).choiceId);
+});
+
+test("D16 登录、同源与路由交接检查复用于对话接口，跨登录不能取用编号", async t => {
+  const { 授权项目, 列对话, 选对话, headers, 目标, owner, 切换, 登入, 连接, 撤, 挂载, 列表 } = await 对话站环境(t);
+  const { targetsId } = await 授权项目();
+  const [{ choiceId }] = await 列对话(targetsId);
+  for (const [p, id] of [["list", targetsId], ["preview", choiceId]]) {
+    const body = { choiceId: id };
+    切换(owner);
+    assert.equal((await 目标(p, body, { headers: { ...headers, Origin: "null" } })).status, 403);
+    assert.equal((await 目标(p, body, { method: "GET", body: undefined })).status, 405);
+    assert.equal((await 目标(p + "?extra", body)).status, 400);
+    切换(undefined);
+    assert.equal((await 目标(p, body)).status, 401);
+    切换(连接());
+    assert.equal((await 目标(p, body)).status, 403);
+    切换(登入());
+    assert.equal((await 目标(p, body)).status, 409);
+  }
+  切换(owner);
+  挂载();
+  撤();
+  assert.equal((await 选对话(choiceId)).status, 409);
+  assert.equal((await 目标("list", { choiceId: targetsId })).status, 409);
+  assert.ok((await 列对话((await 列表()).targetsId))[0].choiceId);
+});
+
+function 延迟一次查询(t, ctx) {
+  const 开始 = Promise.withResolvers(), 结束 = Promise.withResolvers();
+  const 原型 = Object.getPrototypeOf(ctx.get("sessionQuery")), 查询 = 原型.listSessions;
+  const 模拟 = t.mock.method(原型, "listSessions", async function (...args) {
+    模拟.mock.restore();
+    const 行 = await 查询.apply(this, args);
+    开始.resolve();
+    await 结束.promise;
+    return 行;
+  });
+  return { 开始: 开始.promise, 放行: 结束.resolve };
+}
+
+test("D16 同一登录并发刷新只保留最新对话页，慢查询丢弃，预览和选择均不可回放", async t => {
+  const { ctx, 授权项目, 目标, 列对话, 选对话, m, owner, 列表 } = await 对话站环境(t);
+  const { targetsId } = await 授权项目();
+  const { 开始, 放行 } = 延迟一次查询(t, ctx);
+  const 旧 = 目标("list", { choiceId: targetsId });
+  let 行;
+  try {
+    await Promise.race([开始, 旧.then(() => assert.fail("未进入查询"))]);
+    [行] = await 列对话(targetsId);
+  } finally { 放行(); }
+  const 慢 = await 旧;
+  assert.equal(慢.status, 409);
+  assert.equal(慢.data.items, undefined);
+  const 结果 = await Promise.all([选对话(行.choiceId), 选对话(行.choiceId)]);
+  assert.deepEqual(结果.map(x => x.status).sort(), [200, 409]);
+  const { selectionId } = 结果.find(x => x.status === 200).data;
+  await 列对话(targetsId);
+  assert.equal((await m.生成(owner, selectionId)).ok, false);
+  const [现] = await 列对话(targetsId);
+  await 列表();
+  assert.equal((await 选对话(现.choiceId)).status, 409);
+  assert.equal((await 目标("list", { choiceId: targetsId })).status, 409);
+});
+
+test("D16 选定后同一项目在另一登录缩权，旧预览不能沿用，重新授权也不复活", async t => {
+  const { owner, 切换, 登入, 授权项目, 列对话, 选对话, m, 列表, 目标 } = await 对话站环境(t);
+  const { targetsId } = await 授权项目();
+  const r = await 选对话((await 列对话(targetsId))[0].choiceId);
+  assert.equal(r.status, 200);
+  const 乙 = 登入();
+  切换(乙);
+  await 授权项目("status");
+  切换(owner);
+  assert.equal((await m.生成(owner, r.data.selectionId)).ok, false);
+  assert.equal((await 目标("list", { choiceId: targetsId })).status, 409);
+  const [项] = await 列对话((await 列表()).targetsId);
+  assert.deepEqual((await 选对话(项.choiceId)).data.actions, ["status"]);
+  切换(乙);
+  await 授权项目();
+  切换(owner);
+  assert.equal((await m.生成(owner, r.data.selectionId)).ok, false);
+  assert.deepEqual(m.待绑定(owner), []);
+});
+
+test("D16 查询中途交接路由或撤权，迟到预览不能带回路径和选择编号", async t => {
+  const { ctx, 授权项目, 列对话, 选对话, 宿主, 挂载, 撤, 项目, cwd } = await 对话站环境(t);
+  for (const 交接 of [false, true]) {
+    const [行] = await 列对话((await 授权项目()).targetsId);
+    const { 开始, 放行 } = 延迟一次查询(t, ctx);
+    const 请求 = 选对话(行.choiceId);
+    try {
+      await Promise.race([开始, 请求.then(() => assert.fail("未进入查询"))]);
+      if (交接) { 挂载(); 撤(); }
+      else assert.ok(宿主.更新项目规则(项目.id, null));
+    } finally { 放行(); }
+    const r = await 请求;
+    assert.equal(r.status, 交接 ? 403 : 409);
+    assert.equal(r.data.selectionId, undefined);
+    assert.ok(!JSON.stringify(r.data).includes(JSON.stringify(cwd)));
+  }
+});
+
+test("D16 项目选择至预览共用五分钟，刷新对话不延长，时间回拨后不能复活旧选择", async t => {
+  const { 授权项目, 列对话, 选对话, m, owner, 目标 } = await 对话站环境(t);
+  const 起始 = Date.now(), { targetsId } = await 授权项目(), 取时 = Date.now();
+  const 时间 = t.mock.method(Date, "now", () => 取时 + 240000);
+  try {
+    const [行] = await 列对话(targetsId);
+    const 页 = await 选对话(行.choiceId);
+    assert.equal(页.status, 200);
+    assert.ok(页.data.confirmBy >= 起始 + 300000 && 页.data.confirmBy <= 取时 + 300000);
+    时间.mock.mockImplementation(() => 页.data.confirmBy);
+    assert.equal((await m.生成(owner, 页.data.selectionId)).ok, false);
+    assert.equal((await 目标("list", { choiceId: targetsId })).status, 409);
+  } finally { 时间.mock.restore(); }
+  assert.equal((await 目标("list", { choiceId: targetsId })).status, 409);
 });
