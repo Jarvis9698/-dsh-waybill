@@ -684,10 +684,10 @@ test("D09 取标题时规则被撤销，迟到的列表不再返回标题和选�
   } finally { 方法.mock.restore(); }
 });
 
-async function 提问环境(t, 创建) {
+async function 提问环境(t, 创建, 预设 = true) {
   const e = await 项目环境(t, 创建);
   const { ctx, m, owner, a, 配置, 申请, 发码 } = e;
-  assert.ok(配置());
+  if (预设) assert.ok(配置());
   const 检查 = (id = a, name = "ask_user_question", 其他 = {}) =>
     ctx.get("tools").checkGuards({ name, agent: { session: { header: { id } } }, ...其他 });
   const 复核 = async () => m.查阅(owner, 申请((await 发码()).code));
@@ -1095,7 +1095,7 @@ test("D11 遗留占位不能通过替换协调目录或跳过宿主收尾判断�
   assert.equal(检查(), undefined);
 });
 
-async function 执行环境(t, 托管 = false) {
+async function 执行环境(t, 托管 = false, 预设 = true) {
   const hook = registerHooks({
     resolve: (名, ctx, next) => 名 === "@deepseek-ai/dsh-llm"
       ? { shortCircuit: true, url: 模块地址("dsh-llm") } : next(名, ctx),
@@ -1109,7 +1109,7 @@ async function 执行环境(t, 托管 = false) {
     if (!卸载控制器) 卸载控制器 = ctx.provide("sessionController", 控制器);
     return (托管 ? 内核.启动执行宿主 : 内核.创建执行接入端)(ctx, 库, 选项);
   }
-  const e = await 派工环境(t, 创建);
+  const e = 预设 ? await 派工环境(t, 创建) : await 提问环境(t, 创建, false);
   const { ctx, a, live, 宿主, 根, git, worktree } = e;
   const 发 = (type, data, session = live) =>
     session.append(type, data, type.endsWith("/message") ? { surfaceOp: "append" } : undefined);
@@ -1130,7 +1130,7 @@ async function 执行环境(t, 托管 = false) {
     followup(消息) { 已投.resolve(消息); 完成(消息); },
   };
   ctx.on("session/flush", session => assert.equal(session, live));
-  const ref = await e.批准();
+  const ref = 预设 ? await e.批准() : undefined;
   const 记录 = () => {
     const [项] = 宿主.待核查执行();
     const id = 项.executionId, 路径 = join(根, "db", id);
@@ -1498,4 +1498,261 @@ test("D13 撤权后等待原任务收敛，核实交付后自动释放两把锁"
   assert.deepEqual(宿主.待核查执行(), []);
   for (const 键 of [工作树键, 会话键]) assert.equal(协调.读锁(键).状态, "不存在");
   assert.equal(检查(), undefined);
+});
+
+async function 规则环境(t) {
+  const e = await 执行环境(t, true, false);
+  const { m, owner, cwd } = e;
+  const 取行 = (o = owner) => m.列出项目(o).items.find(x => x.cwd === cwd);
+  const 预览规则 = (mode = "status", hours = mode === "remove" ? undefined : 1, o = owner) =>
+    m.预览项目规则(o, 取行(o).choiceId, mode, hours);
+  async function 确认规则(mode, hours) {
+    const 页 = await 预览规则(mode, hours);
+    assert.ok(页.ok, 页.reason);
+    assert.deepEqual(await m.答复项目规则(owner, 页.reviewId, "approve"), { ok: true, applied: true });
+    return 页;
+  }
+  return { ...e, 取行, 预览规则, 确认规则 };
+}
+
+test("D14 首次无授权，明确确认项目后仍须单独发码审批，按所选范围派工", async t => {
+  const { m, owner, 取行, 预览规则, worktree, cwd, 项目, 宿主, 发码, 申请, 派工, agent } = await 规则环境(t);
+  const 投递 = t.mock.method(agent, "followup");
+  assert.equal(取行().rule, null);
+  assert.deepEqual((await m.列出(owner)).items, []);
+  assert.equal((await m.预览项目规则(owner, 项目.id, "dispatch", 1)).ok, false);
+  const now = Date.now();
+  const 页 = await 预览规则("dispatch", 8);
+  assert.ok(页.ok, 页.reason);
+  assert.equal(页.previous, null);
+  assert.equal(页.rule.cwd, cwd);
+  assert.equal(页.rule.worktree, worktree);
+  assert.equal(页.rule.branch, "develop");
+  assert.deepEqual(页.rule.actions, ["dispatch", "status"]);
+  assert.ok(页.rule.expiresAt >= now + 8 * 3600000 && 页.rule.expiresAt <= Date.now() + 8 * 3600000);
+  assert.deepEqual((await m.列出(owner)).items, []);
+  assert.deepEqual(await m.答复项目规则(owner, 页.reviewId, "approve"), { ok: true, applied: true });
+  assert.equal((await m.答复项目规则(owner, 页.reviewId, "approve")).ok, false);
+  assert.equal(宿主.占用目标().size, 0);
+  const 码 = await 发码();
+  const 复核 = m.查阅(owner, 申请(码.code));
+  assert.deepEqual(复核.actions, 页.rule.actions);
+  assert.equal(复核.worktree, worktree);
+  assert.equal(投递.mock.callCount(), 0);
+  const ref = (await m.答复(owner, 复核.reviewId, "approve")).binding;
+  assert.ok((await 派工(ref, "仅修改 sample.txt")).ok);
+  assert.equal(投递.mock.callCount(), 1);
+});
+
+test("D14 拒绝自报范围、复制的身份及非交互连接，原有宿主策略不能被面板覆盖", async t => {
+  const { m, owner, 取行, 预览规则, 配置, 规则, worktree, 项目 } = await 规则环境(t);
+  for (const o of [{ ...owner }, { ...owner, interactions: "none" }, { ...owner, principal: { kind: "waybill-client" } }, null]) {
+    assert.deepEqual(m.列出项目(o), { ok: false, reason: "forbidden" });
+  }
+  const 行 = 取行();
+  assert.ok(!JSON.stringify(行).includes(项目.id));
+  for (const id of [worktree, 项目.id, { cwd: 规则.cwd }, "fake"]) {
+    assert.equal((await m.预览项目规则(owner, id, "dispatch", 1)).ok, false);
+  }
+  for (const [mode, hours] of [[规则, 1], ["admin", 8], [["dispatch"], 1], ["dispatch", -1],
+    ["status", "1"], ["dispatch", Date.now()], ["dispatch", Infinity]]) {
+    assert.equal((await 预览规则(mode, hours)).ok, false);
+  }
+  const 页 = await 预览规则();
+  assert.throws(() => 页.rule.actions.push("dispatch"));
+  assert.throws(() => { 页.rule.worktree = "fake"; });
+  assert.ok(配置());
+  assert.equal((await m.答复项目规则(owner, 页.reviewId, "approve")).ok, false);
+  const 锁定 = 取行();
+  assert.equal(锁定.blocked, "host-policy");
+  assert.equal(锁定.choiceId, undefined);
+  assert.equal((await 预览规则("dispatch")).ok, false);
+  assert.equal((await 预览规则("remove")).ok, false);
+});
+
+test("D14 缩权撤销原绑定，状态权限禁止派工，切换分支后仍可移除规则", async t => {
+  const { m, owner, 确认规则, 读取, 批准, 取行, 派工, git, agent, 检查 } = await 规则环境(t);
+  const 投递 = t.mock.method(agent, "followup");
+  await 确认规则("dispatch");
+  const 原 = await 批准();
+  assert.ok((await 读取(原)).ok);
+  const 缩减 = await 确认规则("status");
+  assert.deepEqual(缩减.previous.actions, ["dispatch", "status"]);
+  assert.deepEqual(缩减.rule.actions, ["status"]);
+  assert.equal((await 读取(原)).ok, false);
+  assert.equal(检查(), undefined);
+  const 新 = await 批准();
+  assert.equal((await 派工(新, "无权投递")).ok, false);
+  assert.equal(投递.mock.callCount(), 0);
+  assert.ok((await 读取(新)).ok);
+  git("switch", "-c", "other");
+  const 移除 = await 确认规则("remove");
+  assert.equal(移除.rule, null);
+  assert.equal(取行().rule, null);
+  assert.equal((await 读取(新)).ok, false);
+  assert.deepEqual((await m.列出(owner)).items, []);
+});
+
+test("D14 规则选择和确认绑定原管理连接、路由及五分钟页面，刷新或拒绝后不能重用", async t => {
+  const { m, 取行, owner, 第二管理者, 预览规则, 路由 } = await 规则环境(t);
+  const id = 取行().choiceId;
+  assert.equal((await m.预览项目规则(第二管理者, id, "status", 1)).ok, false);
+  const 页 = await m.预览项目规则(owner, id, "status", 1);
+  assert.ok(页.ok);
+  const 批 = (p, o = owner) => m.答复项目规则(o, p.reviewId, "approve");
+  assert.equal((await 批(页, 第二管理者)).ok, false);
+  assert.deepEqual(await m.答复项目规则(owner, 页.reviewId, "reject"), { ok: true, applied: false });
+  assert.equal((await 批(页)).ok, false);
+  const 旧 = await 预览规则();
+  取行();
+  assert.equal((await 批(旧)).ok, false);
+  const 迟到 = await 预览规则();
+  const 在途 = 批(迟到);
+  取行();
+  assert.equal((await 在途).ok, false);
+  const 超时 = await 预览规则();
+  const 时钟 = t.mock.method(Date, "now", () => 超时.confirmBy);
+  assert.equal((await 批(超时)).ok, false);
+  时钟.mock.restore();
+  assert.equal((await 批(超时)).ok, false);
+  assert.equal(取行().rule, null);
+  const 路由页 = await 预览规则();
+  路由.abort();
+  assert.equal((await 批(路由页)).ok, false);
+  assert.deepEqual(m.列出项目(owner), { ok: false, reason: "forbidden" });
+});
+
+test("D14 两位管理者并发确认只能一份生效，后续更新作废原绑定码与待审请求", async t => {
+  const { m, 取行, owner, 第二管理者, 预览规则, 确认规则, 发码, 申请 } = await 规则环境(t);
+  const 甲 = await 预览规则("dispatch"), 乙 = await 预览规则("status", 1, 第二管理者);
+  const 结果 = await Promise.all([m.答复项目规则(owner, 甲.reviewId, "approve"),
+    m.答复项目规则(第二管理者, 乙.reviewId, "approve")]);
+  assert.equal(结果.filter(x => x.applied).length, 1);
+  assert.deepEqual(取行().rule, 结果[0].applied ? 甲.rule : 乙.rule);
+  const 原码 = await 发码();
+  await 确认规则("dispatch");
+  assert.equal(申请(原码.code), null);
+  const 待审 = m.查阅(owner, 申请((await 发码()).code));
+  await 确认规则("status");
+  assert.equal(await m.答复(owner, 待审.reviewId, "approve"), null);
+  assert.deepEqual(m.待绑定(owner), []);
+});
+
+test("D14 确认前切换分支、分离 HEAD、非 Git 项目均不得从现场自动授权", async t => {
+  const { m, owner, 预览规则, git, 取行, 根, 归档 } = await 规则环境(t);
+  const 页 = await 预览规则("dispatch");
+  git("switch", "-c", "other");
+  assert.equal((await m.答复项目规则(owner, 页.reviewId, "approve")).reason, "branch");
+  git("switch", "develop");
+  assert.equal((await m.答复项目规则(owner, 页.reviewId, "approve")).ok, false);
+  git("switch", "--detach");
+  assert.equal((await 预览规则("status")).reason, "branch");
+  const 非库 = join(根, "no-git");
+  mkdirSync(非库);
+  await 归档.create(非库);
+  const 行 = m.列出项目(owner).items.find(x => x.cwd === 非库);
+  assert.equal((await m.预览项目规则(owner, 行.choiceId, "status", 8)).reason, "git-unavailable");
+  assert.equal(取行().rule, null);
+});
+
+test("D14 删除后原目录重建项目不能继承规则或确认页，同名目录不影响其他授权", async t => {
+  const { m, owner, 归档, 项目, cwd, 根, 预览规则, 确认规则, 取行, a, 读取, 批准 } = await 规则环境(t);
+  await 项目.setTitle("同名");
+  assert.equal(await 归档.create(cwd), 项目);
+  const 另址 = join(根, "another", "src");
+  mkdirSync(另址, { recursive: true });
+  await 归档.create(另址, "同名");
+  await 确认规则("dispatch");
+  const 原 = await 批准();
+  assert.equal(m.列出项目(owner).items.find(x => x.cwd === 另址).rule, null);
+  const 页 = await 预览规则();
+  await 归档.delete(项目.id);
+  const 替代 = await 归档.create(cwd, "同名");
+  await 替代.attachSession(a);
+  assert.notEqual(替代.id, 项目.id);
+  assert.equal((await m.答复项目规则(owner, 页.reviewId, "approve")).ok, false);
+  assert.equal(取行().rule, null);
+  assert.equal((await 读取(原)).ok, false);
+  assert.deepEqual((await m.列出(owner)).items, []);
+  const 新页 = await 预览规则();
+  await 归档.delete(替代.id);
+  await 归档.create(cwd, "同名");
+  assert.equal((await m.答复项目规则(owner, 新页.reviewId, "approve")).ok, false);
+});
+
+test("D14 真实 Peer 仅受信 owner 可管理，释放、关闭和重载后不恢复规则", async t => {
+  const { ctx, 宿主, 打开, 预览规则, 确认规则, 批准, 读取, owner, m } = await 规则环境(t);
+  const { Peer } = await 加载("dsh-client-connection");
+  const 甲 = new Peer(ctx, { principal: { kind: "owner" } });
+  const 乙 = new Peer(ctx, { principal: { kind: "owner" }, interactions: "none" });
+  const 外部 = new Peer(ctx, { principal: { kind: "waybill-client" }, interactions: "answer" });
+  await 确认规则("status");
+  const 原 = await 批准(), 页 = await 预览规则();
+  await 宿主.关闭();
+  assert.equal((await 读取(原)).ok, false);
+  assert.equal(m.列出项目(owner).ok, false);
+  const 路由 = new AbortController();
+  const 新 = await 打开(ctx, undefined, { 当前管理入口: o => [甲, 乙, 外部].includes(o) ? 路由.signal : null });
+  for (const o of [owner, 乙, 外部, { ...甲 }]) assert.equal(新.m.列出项目(o).reason, "forbidden");
+  const [行] = 新.m.列出项目(甲).items;
+  assert.equal(行.rule, null);
+  assert.equal((await 新.m.答复项目规则(甲, 页.reviewId, "approve")).ok, false);
+  const 待审 = await 新.m.预览项目规则(甲, 行.choiceId, "dispatch", 1);
+  assert.ok(待审.ok);
+  await 甲.dispose();
+  assert.equal((await 新.m.答复项目规则(甲, 待审.reviewId, "approve")).ok, false);
+  assert.equal((await 新.读取(原)).ok, false);
+});
+
+test("D14 模拟同目录不同项目时成员独立，选择一项不授权另一项", async t => {
+  const { m, owner, 项目, cwd, 归档, rows, 上线, b, a } = await 规则环境(t);
+  上线(rows[1].header);
+  // 当前 DSH 会合并相同规范路径。额外模拟允许两条记录共用路径的宿主。
+  const 乙 = { id: "second-project", title: "同目录乙", path: cwd, sessionIds: [b],
+    getSessionHeaders: () => [rows[1].header] };
+  const 原型 = Object.getPrototypeOf(归档);
+  const 旧查询 = 原型.get;
+  const 查询 = t.mock.method(原型, "get", function (id) {
+    return id === 乙.id ? 乙 : 旧查询.call(this, id);
+  });
+  const 列举 = t.mock.method(原型, "list", () => [项目, 乙]);
+  try {
+    const [甲行, 乙行] = m.列出项目(owner).items;
+    assert.notEqual(甲行.choiceId, 乙行.choiceId);
+    const 页 = await m.预览项目规则(owner, 乙行.choiceId, "dispatch", 1);
+    assert.ok((await m.答复项目规则(owner, 页.reviewId, "approve")).applied);
+    const 两行 = m.列出项目(owner).items;
+    assert.equal(两行[0].rule, null);
+    assert.deepEqual(两行[1].rule.actions, ["dispatch", "status"]);
+    const { items } = await m.列出(owner);
+    assert.equal(items.length, 1);
+    const 选定 = await m.预览(owner, items[0].choiceId);
+    assert.equal(选定.sessionId, b);
+    assert.notEqual(选定.sessionId, a);
+  } finally { 列举.mock.restore(); 查询.mock.restore(); }
+});
+
+test("D14 列项目不读会话或探测未选仓库，改名使待确认页失效，期限按原预览计算", async t => {
+  const { ctx, 取行, owner, 项目, m, 预览规则, 确认规则, 批准, 读取 } = await 规则环境(t);
+  const 读会话 = t.mock.method(Object.getPrototypeOf(ctx.get("sessionQuery")), "listSessions",
+    () => { throw new Error("forbidden"); });
+  try {
+    assert.ok(取行().choiceId);
+    const 页 = await 预览规则();
+    await 项目.setTitle("已改名");
+    assert.equal((await m.答复项目规则(owner, 页.reviewId, "approve")).ok, false);
+    assert.equal(取行().rule, null);
+    const 新 = await 确认规则("status", 1);
+    assert.equal(新.title, "已改名");
+    assert.equal(取行().rule.expiresAt, 新.rule.expiresAt);
+    assert.equal(读会话.mock.callCount(), 0);
+  } finally { 读会话.mock.restore(); }
+  const ref = await 批准();
+  const 截止 = 取行().rule.expiresAt;
+  const 时间 = t.mock.method(Date, "now", () => 截止);
+  try { assert.equal(取行().rule, null); }
+  finally { 时间.mock.restore(); }
+  assert.equal(取行().rule, null);
+  assert.equal((await 读取(ref)).ok, false);
+  assert.deepEqual((await m.列出(owner)).items, []);
 });
