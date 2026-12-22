@@ -60,6 +60,11 @@ async function 等行(家, 至少 = 1, 超时 = 4000) {
   return 读统计行(家);
 }
 const warningCount = (w) => w.filter((x) => x.includes("停用")).length;
+async function 等停用警告(警告) {
+  // 异步初始化尚未完成时，是否启用() 也会返回 false。用实际告警区分停用和待定。
+  const 止 = Date.now() + 5000;
+  while (!warningCount(警告) && Date.now() < 止) await 等(20);
+}
 function 建句柄(家, 选项 = {}) {
   const 警告 = [];
   const 句柄 = 建统计(Object.assign({ 队列: "Q-原始队列-标记", 会话: "S-原始会话-标记", 禁区: [], 记: (l, w) => 警告.push(String(w)) }, 选项));
@@ -351,8 +356,9 @@ test("D2 当日文件被换成硬链接 / 普通同名新文件 → 停用，不
     rmSync(f); linkSync(无关, f);                 // 硬链接到无关文件（nlink=2）
     const { 句柄: s2, 警告 } = 建句柄(家);
     s2.确认环境(); s2.记录("受理", { 执行: "e2", 去重: "h1" });
-    await 等(300);
+    await 等停用警告(警告);
     assert.equal(s2.是否启用(), false);
+    await s2.关闭();
     assert.equal(警告.length, 1);
     assert.equal(readFileSync(无关, "utf8"), "DO NOT TOUCH\n", "硬链接指向的无关文件不得被追加");
   });
@@ -364,8 +370,9 @@ test("D2 当日文件被换成硬链接 / 普通同名新文件 → 停用，不
     rmSync(f); writeFileSync(f, "REPLACED-BY-OTHER\n");     // 删除后新建的同名普通文件（新身份）
     const { 句柄: s2, 警告 } = 建句柄(家);
     s2.确认环境(); s2.记录("受理", { 执行: "e2", 去重: "r1" });
-    await 等(300);
+    await 等停用警告(警告);
     assert.equal(s2.是否启用(), false);
+    await s2.关闭();
     assert.equal(警告.length, 1);
     assert.equal(readFileSync(f, "utf8"), "REPLACED-BY-OTHER\n", "被替换的同名文件不得被追加");
   });
@@ -612,8 +619,9 @@ test("F2 轮转删除失败（unlink 抛错）→ 停用并警告一次；读取
     try {
       const { 句柄: s2, 警告 } = 建句柄(家, { 队列: "Q-F2", 会话: "S-F2" });
       s2.确认环境(); s2.记录("受理", { 执行: "e2", 去重: "f2b" });
-      await 等(300);
+      await 等停用警告(警告);
       assert.equal(s2.是否启用(), false, "删除失败应停用");
+      await s2.关闭();
       assert.equal(警告.filter((w) => w.includes("已停用")).length, 1);
       assert.ok(找文件们(统计根(家)).some((f) => f.includes(旧日)), "删除失败的文件仍在（没当成已删）");
     } finally { fsmod.promises.unlink = 原; }
@@ -624,8 +632,9 @@ test("F2 轮转删除失败（unlink 抛错）→ 停用并警告一次；读取
     try {
       const { 句柄: s, 警告 } = 建句柄(家);
       s.确认环境(); s.记录("受理", { 执行: "e" });
-      await 等(300);
+      await 等停用警告(警告);
       assert.equal(s.是否启用(), false);
+      await s.关闭();
       assert.equal(警告.filter((w) => w.includes("已停用")).length, 1);
     } finally { fsmod.promises.readdir = 原读; }
   });
@@ -773,7 +782,7 @@ test("H6 恢复接管的任务：终态事件不带总耗时（无可靠原始�
     开关.发布失败 = false;
     甲.控制.模拟死亡();
     甲.控制.停机();                                  // 模拟旧进程结束（统计句柄随之关闭，不再并发写）
-    await 等(200);                                  // 等旧进程的统计排空收尾（真实重启也不会并存）
+    assert.equal(await 甲.控制.等待统计关闭(5000), true, "接管前应排空旧实例统计");
     const 乙 = 建环境({ 队列: 甲.队列, 协调目录: 甲.协调目录, 管理目录: 甲.管理目录, sessionId: 甲.sessionId, worktree: 库.目录 });
     await 扫(乙);
     assert.ok(乙.日志.some((x) => String(x[1]).includes("等待核查")), "接管后进入等待人工核查");
@@ -788,7 +797,7 @@ test("H6 恢复接管的任务：终态事件不带总耗时（无可靠原始�
     assert.equal(读状态(甲.队列, "H6").状态, "已完成");
     for (let i = 0; i < 100; i++) { await 等(40); if (读统计行(家).some((x) => x.event === "终态")) break; }
     乙.控制.停机();
-    await 等(200);
+    assert.equal(await 乙.控制.等待统计关闭(5000), true, "核对终态前应排空新实例统计");
     const 终 = 读统计行(家).filter((x) => x.event === "终态");
     assert.equal(终.length, 1);
     assert.equal(终[0].result, "已完成");

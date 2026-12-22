@@ -218,7 +218,8 @@ test("U1 首次追加失败：去重键不提前提交；重新初始化后重�
       首轮警告 = 警告;
       s1.确认环境();
       s1.记录("终态", { 执行: "e", 去重: "终态|U1", 结果: "已完成" });
-      await 等(300);
+      const 止 = Date.now() + 5000;
+      while (!撞停用(警告) && Date.now() < 止) await 等(20);
       assert.equal(s1.是否启用(), false);
       assert.equal(撞停用(警告), 1);
       assert.equal(读统计行(家).length, 0, "追加失败 → 日志为空");
@@ -284,13 +285,16 @@ test("U3 日志追加成功、最后一次清单提交失败 → 重启按 pendi
       const 止2 = Date.now() + 5000;
       while (Date.now() < 止2 && s1.是否启用()) await 等(30);
       assert.equal(s1.是否启用(), false, "清单提交失败 → 停用");
+      await s1.关闭();  // 停用先于释放写者租约，重启前等清理完成
     } finally { fsmod.promises.link = 原link; }
     const 实际字节 = fsmod.statSync(文件).size;
     assert.ok(读统计行(家).length === 2, "日志已写入（受理 + 终态）");
     // 重启：初始化对账 pending → 提交 bytes/seen
     const { 句柄: s2, 警告 } = 建句柄(家);
     s2.确认环境();
-    await 等(200);
+    // 初始化和 pending 对账均为异步磁盘操作。遇到明确停用立即断言，否则有界等待。
+    const 就绪期限 = Date.now() + 5000;
+    while (!s2.是否启用() && !撞停用(警告) && Date.now() < 就绪期限) await 等(20);
     assert.equal(s2.是否启用(), true, "重启对账应成功：" + JSON.stringify(警告));
     s2.记录("终态", { 执行: "e", 去重: "终态|U3", 结果: "已完成" });   // 重放
     s2.记录("投递", { 执行: "e", 去重: "投递|U3", 结果: "ok" });
@@ -531,9 +535,12 @@ test("V1 首次清单创建时目标代次突然存在 → 不覆盖、停用、
     try {
       const { 句柄: s, 警告 } = 建句柄(家);
       s.确认环境();
-      await 等(400);
+      // 初始化未完成时也会显示未启用，等到实际冲突告警再检查保护结果。
+      const 止 = Date.now() + 5000;
+      while (!撞停用(警告) && Date.now() < 止) await 等(20);
       assert.equal(s.是否启用(), false);
       assert.equal(撞停用(警告), 1);
+      await s.关闭();
       assert.ok(陌生, "应命中首次就位钩子");
       assert.equal(readFileSync(陌生, "utf8"), "UNRELATED-FIRST\n", "陌生对象不得被覆盖");
     } finally { fsmod.promises.link = 原link; }
