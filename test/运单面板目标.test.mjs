@@ -1757,16 +1757,54 @@ test("D14 列项目不读会话或探测未选仓库，改名使待确认页失�
   assert.deepEqual((await m.列出(owner)).items, []);
 });
 
+// 系统随机分配的端口可能被 fetch 禁用。仅在注册测试登录和管理路由之前换端口，不重试业务请求。
+async function 启动测试网服(ctx, WebServer, 探测 = fetch) {
+  for (let i = 0; ; i++) {
+    const web = ctx.plugin(WebServer, { host: "127.0.0.1", port: 0 });
+    for (let j = 0; j < 300 && !ctx.get("webServer"); j++) await 等待(10);
+    const origin = ctx.get("webServer").getOrigin();
+    assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
+    try {
+      await 探测(origin + "/waybill-test-port", { method: "HEAD", redirect: "manual", signal: AbortSignal.timeout(5000) });
+      return web;
+    } catch (e) {
+      await web.dispose();
+      if (e.cause?.message !== "bad port" || i >= 2) throw e;
+    }
+  }
+}
+
+test("D17 隔离网服仅在 fetch 拒绝临时端口时重新分配，其他错误原样上报", async t => {
+  const { Context } = await 加载("cordis");
+  const { WebServer } = await 加载("dsh-host-webserver");
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  let 次数 = 0;
+  const web = await 启动测试网服(ctx, WebServer, async (url, options) => {
+    if (++次数 === 1) throw new TypeError("fetch failed", { cause: new Error("bad port") });
+    assert.equal(options.method, "HEAD");
+    return fetch(url, options);
+  });
+  assert.ok(次数 >= 2);
+  await web.dispose();
+  let 失败 = 0;
+  await assert.rejects(启动测试网服(ctx, WebServer, async () => {
+    失败++;
+    throw new Error("unexpected");
+  }), /unexpected/);
+  assert.equal(失败, 1);
+});
+
 async function 管理站环境(t) {
   const e = await 规则环境(t);
   const { ctx, 打开 } = e;
   await e.宿主.关闭();
   const { 创建项目管理入口 } = await import("../lib/panel.js");
   const { WebServer } = await 加载("dsh-host-webserver");
-  const web = ctx.plugin(WebServer, { host: "127.0.0.1", port: 0 });
+  const web = await 启动测试网服(ctx, WebServer);
   ctx.plugin(await 加载("dsh-client-connection"), { trustedHosts: [] });
   const hub = ctx.plugin((await 加载("dsh-device-hub")).default, {});
-  for (const 名 of ["webServer", "deviceHub", "connection.authentication"]) {
+  for (const 名 of ["deviceHub", "connection.authentication"]) {
     for (let i = 0; i < 300 && !ctx.get(名); i++) await 等待(10);
     assert.ok(ctx.get(名), 名);
   }
@@ -2319,4 +2357,315 @@ test("D16 项目选择至预览共用五分钟，刷新对话不延长，时间�
     assert.equal((await 目标("list", { choiceId: targetsId })).status, 409);
   } finally { 时间.mock.restore(); }
   assert.equal((await 目标("list", { choiceId: targetsId })).status, 409);
+});
+
+async function 邀请站环境(t) {
+  const e = await 对话站环境(t);
+  await e.授权项目();
+  const 邀请 = (path, body, options) => e.请求(path, body, options, e.origin + "/api/waybill/v1/invitations/");
+  async function 选定() {
+    const [行] = await e.列对话((await e.列表()).targetsId);
+    const r = await e.选对话(行.choiceId);
+    assert.equal(r.status, 200);
+    return r.data.selectionId;
+  }
+  const 签发 = selectionId => 邀请("issue", { selectionId });
+  const 待绑定 = async () => {
+    const r = await 邀请("list", {});
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("cache-control"), "no-store");
+    return r.data.items;
+  };
+  const 重发 = actionId => 邀请("reissue", { actionId });
+  const 取消 = actionId => 邀请("cancel", { actionId });
+  return { ...e, 邀请, 选定, 签发, 待绑定, 重发, 取消 };
+}
+
+function 检查签发(r) {
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("cache-control"), "no-store");
+  assert.deepEqual(Object.keys(r.data).sort(), ["code", "deadline", "ok"]);
+  assert.ok(r.data.ok && /^[\w-]{22}\.[\w-]{32}$/.test(r.data.code));
+  assert.ok(r.data.deadline > Date.now() && r.data.deadline <= Date.now() + 300000);
+  return r.data.code;
+}
+
+test("D17 仅能从面板预览签发一次，摘要不含原码、完整 ID 或内部邀请编号", async t => {
+  const { 选定, 签发, 待绑定, m, owner, 宿主, a, 申请, 重发, 取消 } = await 邀请站环境(t);
+  assert.deepEqual(await 待绑定(), []);
+  const 内部 = await m.预览(owner, (await m.列出(owner)).items[0].choiceId);
+  assert.equal((await 签发(内部.selectionId)).status, 409);
+  const selectionId = await 选定();
+  const r = await 签发(selectionId);
+  const code = 检查签发(r);
+  const 重试 = await 签发(selectionId);
+  assert.equal(重试.status, 409);
+  assert.ok(!重试.text.includes(code));
+  const [行] = await 待绑定();
+  assert.deepEqual(Object.keys(行).sort(), ["actionId", "branch", "deadline", "hasApplication", "sessionShort", "title", "worktreeShort"]);
+  assert.equal(行.deadline, r.data.deadline);
+  assert.equal(行.hasApplication, false);
+  assert.equal(行.sessionShort, "aaaaaaaa");
+  for (const s of [code, code.split(".")[0], a]) assert.ok(!JSON.stringify(行).includes(s));
+  assert.equal(宿主.占用目标().size, 0);
+  const id = 申请(code);
+  assert.ok(id);
+  assert.equal(申请(code), null);
+  for (const 操作 of [取消, 重发]) assert.equal((await 操作(行.actionId)).status, 409);
+  const [待审] = await 待绑定();
+  assert.ok(待审.hasApplication);
+  assert.equal(待审.actionId, undefined);
+  assert.ok(!JSON.stringify(待审).includes(id));
+  assert.equal(宿主.占用目标().size, 0);
+  const 审 = m.查阅(owner, id);
+  assert.ok(审?.reviewId);
+  await m.答复(owner, 审.reviewId, "reject");
+  assert.deepEqual(await 待绑定(), []);
+});
+
+test("D17 重发替换旧版本，旧码和刷新前操作均失效，取消不发码", async t => {
+  const { 选定, 签发, 待绑定, 重发, 取消, 申请 } = await 邀请站环境(t);
+  const 首 = 检查签发(await 签发(await 选定()));
+  const [旧] = await 待绑定(), [新] = await 待绑定();
+  assert.notEqual(旧.actionId, 新.actionId);
+  assert.equal((await 取消(旧.actionId)).status, 409);
+  const 次 = 检查签发(await 重发(新.actionId));
+  assert.ok(首 !== 次);
+  assert.equal(申请(首), null);
+  assert.equal((await 取消(新.actionId)).status, 409);
+  assert.equal((await 重发(新.actionId)).status, 409);
+  const [现] = await 待绑定();
+  assert.deepEqual((await 取消(现.actionId)).data, { ok: true });
+  assert.equal(申请(次), null);
+  assert.deepEqual(await 待绑定(), []);
+});
+
+test("D17 同源与登录检查覆盖四个接口，只接受对应编号，其他登录和旧管理入口不能操作", async t => {
+  const { owner, 切换, 登入, 连接, 邀请, 选定, 签发, 待绑定, a, m, headers, 重发, 取消, 挂载, 撤 } = await 邀请站环境(t);
+  const selectionId = await 选定(), 乙 = 登入();
+  切换(乙);
+  assert.equal((await 签发(selectionId)).status, 409);
+  切换(owner);
+  检查签发(await 签发(selectionId));
+  const [{ actionId }] = await 待绑定();
+  const [{ inviteId }] = m.待绑定(owner);
+  const api = 连接();
+  for (const [p, x] of [["issue", { selectionId }], ["list", {}], ["reissue", { actionId }], ["cancel", { actionId }]]) {
+    切换(undefined);
+    assert.equal((await 邀请(p, x)).status, 401);
+    切换(api);
+    assert.equal((await 邀请(p, x)).status, 403);
+    切换(owner);
+    assert.equal((await 邀请(p, x, { headers: { ...headers, Origin: "null" } })).status, 403);
+    assert.equal((await 邀请(p, x, { method: "GET", body: undefined })).status, 405);
+    assert.equal((await 邀请(p + "?extra", x)).status, 400);
+    for (const 额外 of [{ sessionId: a }, { inviteId }, { applicationId: "x" }, { actions: ["dispatch"] }]) {
+      assert.equal((await 邀请(p, { ...x, ...额外 })).status, 400);
+    }
+  }
+  切换(乙);
+  assert.equal((await 重发(actionId)).status, 409);
+  assert.equal((await 取消(actionId)).status, 409);
+  切换(owner);
+  挂载();
+  撤();
+  assert.equal((await 取消(actionId)).status, 409);
+  assert.equal((await 重发(actionId)).status, 409);
+  assert.equal((await 取消((await 待绑定())[0].actionId)).status, 200);
+});
+
+test("D17 签发已成功但浏览器中止响应，重试不能取回原码，凭最新列表可重新签发", async t => {
+  const { origin, headers, 选定, 签发, 待绑定, 重发, 申请, m, 挂载, 撤 } = await 邀请站环境(t);
+  const 已签 = Promise.withResolvers(), 放行 = Promise.withResolvers();
+  挂载({
+    ...m, async 签发绑定码(...args) {
+      const 结果 = await m.签发绑定码(...args);
+      已签.resolve(结果);
+      await 放行.promise;
+      return 结果;
+    },
+  });
+  撤();
+  const selectionId = await 选定(), 控制 = new AbortController();
+  const 响应 = fetch(origin + "/api/waybill/v1/invitations/issue", {
+    method: "POST", headers, body: JSON.stringify({ selectionId }), signal: 控制.signal,
+  });
+  let 旧;
+  try {
+    旧 = await Promise.race([已签.promise, 响应.then(() => assert.fail("未经过签发入口"))]);
+    assert.ok(旧.ok);
+    控制.abort();
+    await assert.rejects(响应, { name: "AbortError" });
+  } finally { 放行.resolve(); }
+  const 重试 = await 签发(selectionId);
+  assert.equal(重试.status, 409);
+  assert.ok(!重试.text.includes(旧.code));
+  const [行] = await 待绑定();
+  assert.ok(!JSON.stringify(行).includes(旧.code));
+  const code = 检查签发(await 重发(行.actionId));
+  assert.equal(申请(旧.code), null);
+  assert.ok(申请(code));
+});
+
+test("D17 同一预览并发签发只有一次成功，两次登录持有的旧邀请也不能取消新版本", async t => {
+  const { owner, 切换, 登入, 选定, 签发, 待绑定, 重发, 取消, 申请 } = await 邀请站环境(t);
+  const selectionId = await 选定();
+  const 结果 = await Promise.all([签发(selectionId), 签发(selectionId)]);
+  assert.deepEqual(结果.map(x => x.status).sort(), [200, 409]);
+  const 首 = 检查签发(结果.find(x => x.status === 200));
+  const [甲页] = await 待绑定();
+  const 乙 = 登入();
+  切换(乙);
+  const [乙页] = await 待绑定();
+  const 新 = 检查签发(await 重发(乙页.actionId));
+  切换(owner);
+  assert.equal((await 取消(甲页.actionId)).status, 409);
+  assert.equal(申请(首), null);
+  const [行] = await 待绑定();
+  const 同时 = await Promise.all([重发(行.actionId), 取消(行.actionId)]);
+  assert.deepEqual(同时.map(x => x.status).sort(), [200, 409]);
+  assert.equal(申请(新), null);
+  if (同时[0].status === 200) assert.ok(申请(检查签发(同时[0])));
+  else assert.deepEqual(await 待绑定(), []);
+});
+
+for (const 场景 of ["客户端兑换", "刷新列表", "另一登录取消", "管理入口交接", "项目缩权"]) {
+  test("D17 重发等待期间" + 场景 + "，迟到请求不能覆盖新状态", async t => {
+    const { ctx, 选定, 签发, 待绑定, 重发, 申请, 取消, 切换, 登入, owner, 撤, 挂载, 宿主, 项目, 规则, m } = await 邀请站环境(t);
+    const code = 检查签发(await 签发(await 选定()));
+    const [旧] = await 待绑定();
+    const { 开始, 放行 } = 延迟一次查询(t, ctx);
+    const 操作 = 重发(旧.actionId);
+    let id;
+    try {
+      await Promise.race([开始, 操作.then(() => assert.fail("未进入重发查询"))]);
+      if (场景 === "客户端兑换") {
+        id = 申请(code);
+        assert.ok(id);
+      } else if (场景 === "刷新列表") {
+        await 待绑定();
+      } else if (场景 === "另一登录取消") {
+        切换(登入());
+        assert.equal((await 取消((await 待绑定())[0].actionId)).status, 200);
+        切换(owner);
+      } else if (场景 === "管理入口交接") {
+        挂载();
+        撤();
+      } else {
+        assert.ok(宿主.更新项目规则(项目.id, 规则));
+      }
+    } finally { 放行(); }
+    const r = await 操作;
+    assert.equal(r.status, 场景 === "管理入口交接" ? 403 : 409);
+    assert.equal(Object.hasOwn(r.data, "code"), false);
+    assert.ok(!r.text.includes(code));
+    if (id) {
+      assert.ok((await 待绑定())[0].hasApplication);
+      assert.ok(m.查阅(owner, id)?.reviewId);
+    } else if (场景 === "项目缩权" || 场景 === "另一登录取消") {
+      assert.deepEqual(await 待绑定(), []);
+      assert.equal(申请(code), null);
+    } else {
+      assert.ok(申请(code));
+    }
+  });
+}
+
+test("D17 发码前切分支、缩权或移出不签发，重发复核分支但切分支仍能取消", async t => {
+  const { 选定, 签发, 待绑定, 重发, 取消, git, 宿主, 规则, 项目, a, 申请 } = await 邀请站环境(t);
+  const 旧 = await 选定();
+  git("switch", "-c", "changed");
+  assert.equal((await 签发(旧)).data.reason, "branch");
+  git("switch", "develop");
+  assert.equal((await 签发(旧)).status, 409);
+  const 次 = await 选定();
+  assert.ok(宿主.更新项目规则(项目.id, 规则));
+  assert.equal((await 签发(次)).status, 409);
+  const 三 = await 选定();
+  await 项目.detachSession(a);
+  await 项目.attachSession(a);
+  assert.equal((await 签发(三)).status, 409);
+  assert.deepEqual(await 待绑定(), []);
+  const code = 检查签发(await 签发(await 选定()));
+  git("switch", "changed");
+  const r = await 重发((await 待绑定())[0].actionId);
+  assert.equal(r.data.reason, "branch");
+  assert.equal((await 取消((await 待绑定())[0].actionId)).status, 200);
+  assert.equal(申请(code), null);
+});
+
+test("D17 已到期的邀请在列表中清理，时间恢复后无法重发、取消或兑换", async t => {
+  const { 选定, 签发, 待绑定, 重发, 取消, 申请 } = await 邀请站环境(t);
+  const code = 检查签发(await 签发(await 选定()));
+  const [行] = await 待绑定();
+  const 时间 = t.mock.method(Date, "now", () => 行.deadline);
+  try { assert.deepEqual(await 待绑定(), []); }
+  finally { 时间.mock.restore(); }
+  assert.equal((await 重发(行.actionId)).status, 409);
+  assert.equal((await 取消(行.actionId)).status, 409);
+  assert.equal(申请(code), null);
+  assert.deepEqual(await 待绑定(), []);
+});
+
+test("D17 取最新待绑定标题时恰好兑换，旧摘要失效，刷新后只提示待确认", async t => {
+  const { ctx, 邀请, 选定, 签发, 申请, 待绑定 } = await 邀请站环境(t);
+  const code = 检查签发(await 签发(await 选定()));
+  const 原型 = Object.getPrototypeOf(ctx.get("sessionProjections"));
+  const 方法 = t.mock.method(原型, "getProjections", () => {
+    assert.ok(申请(code));
+    return { values: { title: "旧标题" } };
+  });
+  try {
+    const r = await 邀请("list");
+    assert.equal(r.status, 409);
+    assert.equal(r.data.items, undefined);
+    assert.ok(!r.text.includes("旧标题"));
+  } finally { 方法.mock.restore(); }
+  const [新] = await 待绑定();
+  assert.ok(新.hasApplication);
+  assert.equal(新.actionId, undefined);
+});
+
+test("D17 从本机预览、签发和重发到内部申请，批准前不绑定，批准后只向原对话投递一次", async t => {
+  const { m, owner, agent, 选定, 签发, 申请, 待绑定, 重发, 读取, 派工, a, 宿主 } = await 邀请站环境(t);
+  const 投递 = t.mock.method(agent, "followup");
+  const 首 = 检查签发(await 签发(await 选定()));
+  const 次 = 检查签发(await 重发((await 待绑定())[0].actionId));
+  assert.equal(申请(首), null);
+  const 审 = m.查阅(owner, 申请(次));
+  assert.equal(宿主.占用目标().size, 0);
+  assert.equal(投递.mock.callCount(), 0);
+  const ref = (await m.答复(owner, 审.reviewId, "approve")).binding;
+  assert.deepEqual(await 待绑定(), []);
+  assert.deepEqual(await 读取(ref), { ok: true, value: a });
+  assert.ok((await 派工(ref, "仅修改 sample.txt")).ok);
+  assert.equal(投递.mock.callCount(), 1);
+  assert.ok(m.撤销(owner, ref));
+  assert.equal((await 读取(ref)).ok, false);
+  assert.equal(申请(次), null);
+});
+
+test("D17 取消和重发只影响指定邀请，同名对话列表保留短标识和独立动作", async t => {
+  const { ctx, 项目, 上线, rows, 列表, 列对话, 选对话, 签发, 待绑定, 重发, 取消, 申请 } = await 邀请站环境(t);
+  上线(rows[1].header);
+  await 项目.attachSession(rows[1].header.id);
+  const 方法 = t.mock.method(Object.getPrototypeOf(ctx.get("sessionProjections")), "getProjections",
+    () => ({ values: { title: "同名" } }));
+  try {
+    const 发给 = async short => {
+      const 行 = (await 列对话((await 列表()).targetsId)).find(x => x.sessionShort === short);
+      return 检查签发(await 签发((await 选对话(行.choiceId)).data.selectionId));
+    };
+    const a = await 发给("aaaaaaaa"), b = await 发给("bbbbbbbb");
+    const items = await 待绑定();
+    assert.deepEqual(items.map(x => x.title), ["同名", "同名"]);
+    const 甲 = items.find(x => x.sessionShort === "aaaaaaaa");
+    const 乙 = items.find(x => x.sessionShort === "bbbbbbbb");
+    assert.equal((await 取消(甲.actionId)).status, 200);
+    const 新 = 检查签发(await 重发(乙.actionId));
+    assert.equal(申请(a), null);
+    assert.equal(申请(b), null);
+    assert.ok(申请(新));
+    assert.deepEqual((await 待绑定()).map(x => x.sessionShort), ["bbbbbbbb"]);
+  } finally { 方法.mock.restore(); }
 });
