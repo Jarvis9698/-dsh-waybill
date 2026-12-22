@@ -1,14 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as 等待 } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { 创建目标接入端, 创建目标许可源, 创建项目接入端 } from "../lib/panel-targets.js";
-import { 登记运行快照 } from "../lib/panel-host.js";
+import { 登记运行快照, 规范化路径 } from "../lib/panel-host.js";
 import { 初始化占位库 } from "../lib/panel-reservations.js";
+import { 取协调器 } from "../lib/coordinator.js";
 
 function 加载(名) {
   const 依赖 = [process.env.DSH_RUNTIME_NODE_MODULES, process.env.DSH_NODE_MODULES,
@@ -55,7 +57,10 @@ async function 环境(t, 准备, 创建 = 创建目标接入端) {
   const 宿主环境 = await 准备?.(t, { 服务, rows, cwd, worktree, 按项目: 创建 === 创建项目接入端 });
   const 第二管理者 = { ...owner, signal: new AbortController().signal };
   const ctx = 宿主环境?.ctx ?? { get: n => 服务[n] };
+  const 协调目录 = join(根, "coord"), 结单 = new Map();
+  mkdirSync(协调目录);
   const 策略 = {
+    协调目录, 读取结单依据: x => 结单.get(x.executionId),
     connection: { createPeer(opts) {
       const c = new AbortController();
       return { ...opts, signal: c.signal, dispose: () => c.abort() };
@@ -69,8 +74,8 @@ async function 环境(t, 准备, 创建 = 创建目标接入端) {
     for (const 端 of 端们) await 端.宿主.关闭();
     rmSync(根, { recursive: true, force: true });
   });
-  async function 打开(宿主上下文 = ctx) {
-    const 端 = await 创建(宿主上下文, 库, 策略);
+  async function 打开(宿主上下文 = ctx, 数据库 = 库, 变更 = {}) {
+    const 端 = await 创建(宿主上下文, 数据库, { ...策略, ...变更 });
     端们.push(端);
     let key;
     const 来源 = 端.宿主.本机来源;
@@ -87,10 +92,11 @@ async function 环境(t, 准备, 创建 = 创建目标接入端) {
     const 复核 = async id => m.查阅(owner, 申请((await 生成(id)).code));
     const 授权 = async id => (await m.答复(owner, (await 复核(id)).reviewId, "approve")).binding;
     const 读取 = (ref, fn = s => s.sessionId) => 端.执行(来源, key, ref, "status", fn);
-    return { m, 宿主: 端.宿主, 生成, 申请, 复核, 授权, 读取 };
+    const 派工 = (ref, fn) => 端.执行(来源, key, ref, "dispatch", fn);
+    return { m, 宿主: 端.宿主, 生成, 申请, 复核, 授权, 读取, 派工 };
   }
   return { ...宿主环境, ...await 打开(), 打开, ctx, 服务, 控制, 路由, owner, 第二管理者, 添加, rows, 权限, 活跃, 标题读取, entries,
-    根, worktree, cwd, git, a: rows[0].header.id, b: rows[1].header.id };
+    根, worktree, cwd, git, 协调目录, 结单, a: rows[0].header.id, b: rows[1].header.id };
 }
 
 test("D07 仅管理者可查获准普通对话，过滤隐藏与歧义项，不读日志或激活会话", async t => {
@@ -832,5 +838,256 @@ test("D10 重建宿主按占位库恢复保护，不恢复凭据或绑定，不�
   assert.deepEqual(接管.宿主.待收尾().map(x => x.sessionId), [a]);
   assert.deepEqual(await 接管.读取(ref), { ok: false });
   assert.equal(接管.宿主.释放(ref), true);
+  assert.equal(检查(), undefined);
+});
+
+async function 派工环境(t) {
+  const e = await 提问环境(t);
+  const 规则 = { ...e.规则, actions: ["dispatch", "status"] };
+  assert.ok(e.配置(规则));
+  const 协调 = 取协调器(e.协调目录);
+  const 会话键 = "session:" + e.a, 工作树键 = "worktree:" + 规范化路径(e.worktree);
+  const 凭据 = (请求, 变更) => e.结单.set(请求.executionId, {
+    ...请求, 已确认停止: true, 证据已核验: true, 终态已发布: true, ...变更,
+  });
+  return { ...e, 规则, 协调, 会话键, 工作树键, 凭据 };
+}
+
+test("D11 同会话两库只能有一个消费者，静态任务锁未知时不抢占", async t => {
+  const { 根, 打开, 项目, 规则, ctx, owner, a, 协调, 会话键, 复核, m, 宿主 } = await 派工环境(t);
+  const 目录 = join(根, "second");
+  const 乙 = await 打开(ctx, { 目录, 库号: await 初始化占位库(目录) });
+  assert.ok(乙.宿主.更新项目规则(项目.id, 规则));
+  const 旧锁 = 协调.尝试取锁(会话键, { 会话: a, 编号: "old" });
+  assert.ok(旧锁.ok);
+  assert.equal(await 复核(), null);
+  assert.equal(协调.读锁(会话键).值.令牌, 旧锁.令牌);
+  assert.ok(协调.释放锁(会话键, 旧锁.令牌));
+  const 甲页 = await 复核();
+  const [行] = (await 乙.m.列出(owner)).items;
+  const 预览 = await 乙.m.预览(owner, 行.choiceId);
+  const 码 = await 乙.m.生成(owner, 预览.selectionId);
+  const 乙页 = 乙.m.查阅(owner, 乙.申请(码.code));
+  assert.ok(甲页 && 乙页);
+  const 批准 = await m.答复(owner, 甲页.reviewId, "approve");
+  assert.ok(批准.approved);
+  assert.equal(await 乙.m.答复(owner, 乙页.reviewId, "approve"), null);
+  assert.equal(乙.宿主.占用目标().size, 0);
+  assert.equal(协调.尝试取锁(会话键, { 编号: "legacy" }).ok, false);
+  assert.equal(宿主.释放(批准.binding), false);
+});
+
+test("D11 并发派工只投递一次，停止、证据、终态和执行身份缺一不可", async t => {
+  const { 派工, 批准, 读取, 宿主, 凭据, 会话键, 工作树键, 协调, a } = await 派工环境(t);
+  const ref = await 批准();
+  assert.equal(协调.读锁(工作树键).状态, "不存在");
+  let 次数 = 0;
+  const 投递 = async (_, signal, 有效, id) => {
+    assert.ok(有效() && !signal.aborted);
+    assert.equal(协调.读锁(工作树键).值.编号, id);
+    assert.equal(宿主.待核查执行()[0].executionId, id);
+    次数++;
+    return id;
+  };
+  const 结果 = await Promise.all([派工(ref, 投递), 派工(ref, 投递)]);
+  assert.equal(次数, 1);
+  assert.equal(结果.filter(x => x.ok).length, 1);
+  const [项] = 宿主.待核查执行();
+  assert.deepEqual(项, { ...ref, sessionId: a, executionId: 结果.find(x => x.ok).value });
+  assert.equal(宿主.核实结单(项), false);
+  for (const 错 of [{ 已确认停止: false }, { 证据已核验: false }, { 终态已发布: false },
+    { sessionId: "other" }, { bindingId: "other" }, { revision: ref.revision + 1 }, { executionId: "other" }]) {
+    凭据(项, 错);
+    assert.equal(宿主.核实结单(项), false);
+  }
+  assert.equal(协调.读锁(工作树键).状态, "好");
+  assert.deepEqual(await 读取(ref), { ok: true, value: a });
+  凭据(项);
+  assert.ok(宿主.核实结单(项));
+  assert.equal(协调.读锁(会话键).状态, "好");
+  assert.equal(协调.读锁(工作树键).状态, "不存在");
+  assert.ok((await 派工(ref, 投递)).ok);
+  assert.equal(宿主.核实结单(项), false);
+  assert.equal(次数, 2);
+});
+
+test("D11 工作树竞争不执行处理器，清锁失败不解除保护，复核后可重试", async t => {
+  const { 派工, 批准, 宿主, m, owner, 检查, 凭据, 工作树键, 协调 } = await 派工环境(t);
+  const ref = await 批准();
+  const 锁 = 协调.尝试取锁(工作树键, { 编号: "other" });
+  let 次数 = 0;
+  const 投递 = () => ++次数;
+  assert.equal((await 派工(ref, 投递)).ok, false);
+  assert.equal(次数, 0);
+  assert.deepEqual(宿主.待核查执行(), []);
+  assert.ok(协调.释放锁(工作树键, 锁.令牌));
+  assert.ok((await 派工(ref, 投递)).ok);
+  assert.equal(次数, 1);
+  const [项] = 宿主.待核查执行();
+  凭据(项);
+  assert.ok(m.撤销(owner, ref));
+  const 故障 = t.mock.method(协调, "释放锁", () => false);
+  try {
+    assert.equal(宿主.核实结单(项), false);
+    assert.equal(宿主.释放(ref), false);
+    assert.match(检查().reason, /待确认事项/);
+  } finally { 故障.mock.restore(); }
+  assert.ok(宿主.核实结单(项));
+  assert.ok(宿主.释放(ref));
+  assert.equal(检查(), undefined);
+});
+
+test("D11 撤权后投递仍在途，即使已有同号凭据也不得放行", async t => {
+  const { 派工, 批准, 宿主, m, owner, 检查, 凭据 } = await 派工环境(t);
+  const ref = await 批准();
+  const 进入 = Promise.withResolvers(), 退出 = Promise.withResolvers();
+  const 在途 = 派工(ref, () => { 进入.resolve(); return 退出.promise; });
+  await 进入.promise;
+  const [项] = 宿主.待核查执行();
+  凭据(项);
+  try {
+    assert.ok(m.撤销(owner, ref));
+    assert.deepEqual(await 在途, { ok: false });
+    assert.equal(宿主.核实结单(项), false);
+    assert.equal(宿主.释放(ref), false);
+    assert.match(检查().reason, /待确认事项/);
+  } finally { 退出.resolve(); }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(宿主.核实结单(项));
+  assert.ok(宿主.释放(ref));
+});
+
+test("D11 投递抛错后重开只恢复待核查记录，旧授权和宽松回调均不能放行", async t => {
+  const { 派工, 批准, 宿主, 打开, 检查, 凭据, 协调, 工作树键, 会话键 } = await 派工环境(t);
+  const ref = await 批准();
+  assert.deepEqual(await 派工(ref, () => { throw new Error("回执丢失"); }), { ok: false });
+  const [项] = 宿主.待核查执行();
+  assert.ok(项.executionId);
+  await 宿主.关闭();
+  const 新 = await 打开();
+  assert.deepEqual(新.宿主.待核查执行(), [项]);
+  assert.equal(新.宿主.释放(ref), false);
+  assert.equal(新.宿主.核实结单(项), false);
+  assert.deepEqual(await 新.读取(ref), { ok: false });
+  assert.match(检查().reason, /待确认事项/);
+  凭据(项);
+  assert.ok(新.宿主.核实结单(项));
+  assert.ok(新.宿主.释放(ref));
+  assert.equal(检查(), undefined);
+  for (const key of [会话键, 工作树键]) assert.equal(协调.读锁(key).状态, "不存在");
+});
+
+test("D11 消费者令牌被替换后长等待自行中止，不删除新持有者的锁", async t => {
+  const { 批准, 读取, 会话键, 协调, 宿主, 检查 } = await 派工环境(t);
+  const ref = await 批准();
+  const 进入 = Promise.withResolvers(), 退出 = Promise.withResolvers();
+  const 在途 = 读取(ref, (_, signal) => { 进入.resolve(signal); return 退出.promise; });
+  const signal = await 进入.promise;
+  const 旧 = 协调.读锁(会话键).值;
+  try {
+    assert.ok(协调.释放锁(会话键, 旧.令牌));
+    const 新 = 协调.尝试取锁(会话键, { 编号: 旧.编号 });
+    assert.ok(新.ok);
+    let 限时;
+    const 超时 = new Promise(resolve => { 限时 = setTimeout(resolve, 8000, null); });
+    try { assert.deepEqual(await Promise.race([在途, 超时]), { ok: false }); }
+    finally { clearTimeout(限时); }
+    assert.ok(signal.aborted);
+    assert.match(检查().reason, /待确认事项/);
+    assert.equal(协调.读锁(会话键).值.令牌, 新.令牌);
+  } finally { 退出.resolve(); }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(宿主.释放(ref), false);
+});
+
+test("D11 工作树锁在收尾前丢失或被替换，不能仅凭收尾依据清锁放行", async t => {
+  const { 批准, 派工, 宿主, m, owner, 协调, 工作树键, 凭据 } = await 派工环境(t);
+  const ref = await 批准();
+  assert.ok((await 派工(ref, () => "sent")).ok);
+  const [项] = 宿主.待核查执行();
+  凭据(项);
+  assert.ok(m.撤销(owner, ref));
+  assert.ok(协调.释放锁(工作树键, 协调.读锁(工作树键).值.令牌));
+  assert.equal(宿主.核实结单(项), false);
+  const 锁 = 协调.尝试取锁(工作树键, { 编号: 项.executionId });
+  assert.equal(宿主.核实结单(项), false);
+  assert.equal(宿主.释放(ref), false);
+  assert.equal(协调.读锁(工作树键).值.令牌, 锁.令牌);
+});
+
+function 注入占位故障(t) {
+  const 原准备 = DatabaseSync.prototype.prepare;
+  let 剩余 = 0, 丢回执 = false;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (sql) {
+    const 语句 = 原准备.call(this, sql);
+    if (!sql.startsWith("UPDATE reservations SET")) return 语句;
+    return { run(...参数) {
+      if (!剩余 || --剩余) return 语句.run(...参数);
+      if (丢回执) 语句.run(...参数);
+      throw new Error("模拟占位写入故障");
+    } };
+  });
+  return (第几次, 提交后 = false) => { 剩余 = 第几次; 丢回执 = 提交后; };
+}
+
+test("D11 投递前持久登记失败不触发处理器，确认没写入才撤回新锁，丢回执则保留待核查", async t => {
+  const 故障 = 注入占位故障(t);
+  for (const 提交后 of [false, true]) {
+    const { 批准, 派工, 宿主, 打开, 工作树键, 协调 } = await 派工环境(t);
+    const ref = await 批准();
+    let 次数 = 0;
+    故障(1, 提交后);
+    assert.deepEqual(await 派工(ref, () => 次数++), { ok: false });
+    assert.equal(次数, 0);
+    assert.equal(宿主.待核查执行(), null);
+    const 新 = await 打开();
+    assert.equal(新.宿主.待核查执行().length, 提交后 ? 1 : 0);
+    assert.equal(协调.读锁(工作树键).状态, 提交后 ? "好" : "不存在");
+    assert.equal(新.宿主.释放(ref), !提交后);
+  }
+});
+
+test("D11 清锁后更新占位失败，重开按持久清锁记录复核，不伪造完成", async t => {
+  const 故障 = 注入占位故障(t);
+  const { 批准, 派工, 宿主, 打开, 凭据, 结单, 协调, 会话键, 工作树键, 检查 } = await 派工环境(t);
+  const ref = await 批准();
+  assert.ok((await 派工(ref, () => "sent")).ok);
+  const [项] = 宿主.待核查执行();
+  凭据(项);
+  故障(2);
+  assert.equal(宿主.核实结单(项), false);
+  assert.equal(协调.读锁(工作树键).状态, "不存在");
+  const 二 = await 打开();
+  assert.deepEqual(二.宿主.待核查执行(), [项]);
+  结单.clear();
+  assert.equal(二.宿主.核实结单(项), false);
+  assert.equal(二.宿主.释放(ref), false);
+  凭据(项);
+  assert.ok(二.宿主.核实结单(项));
+  故障(2);
+  assert.equal(二.宿主.释放(ref), false);
+  assert.equal(协调.读锁(会话键).状态, "不存在");
+  assert.match(检查().reason, /待确认事项/);
+  const 三 = await 打开();
+  assert.ok(三.宿主.释放(ref));
+  assert.equal(检查(), undefined);
+});
+
+test("D11 遗留占位不能通过替换协调目录或跳过宿主收尾判断解除", async t => {
+  const { 批准, 宿主, 根, 打开, ctx, 检查, 协调, 会话键 } = await 派工环境(t);
+  const ref = await 批准();
+  await 宿主.关闭();
+  const 协调目录 = join(根, "other-coord");
+  mkdirSync(协调目录);
+  const 二 = await 打开(ctx, undefined, { 协调目录 });
+  assert.equal(二.宿主.释放(ref), false);
+  assert.match(检查().reason, /待确认事项/);
+  assert.equal(协调.读锁(会话键).状态, "好");
+  await 二.宿主.关闭();
+  let 通过 = false;
+  const 三 = await 打开(ctx, undefined, { 核实遗留收尾: () => 通过 });
+  assert.equal(三.宿主.释放(ref), false);
+  通过 = true;
+  assert.ok(三.宿主.释放(ref));
   assert.equal(检查(), undefined);
 });
