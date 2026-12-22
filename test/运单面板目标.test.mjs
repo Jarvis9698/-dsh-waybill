@@ -1756,3 +1756,269 @@ test("D14 列项目不读会话或探测未选仓库，改名使待确认页失�
   assert.equal((await 读取(ref)).ok, false);
   assert.deepEqual((await m.列出(owner)).items, []);
 });
+
+async function 管理站环境(t) {
+  const e = await 规则环境(t);
+  const { ctx, 打开 } = e;
+  await e.宿主.关闭();
+  const { 创建项目管理入口 } = await import("../lib/panel.js");
+  const { WebServer } = await 加载("dsh-host-webserver");
+  const web = ctx.plugin(WebServer, { host: "127.0.0.1", port: 0 });
+  ctx.plugin(await 加载("dsh-client-connection"), { trustedHosts: [] });
+  const hub = ctx.plugin((await 加载("dsh-device-hub")).default, {});
+  for (const 名 of ["webServer", "deviceHub", "connection.authentication"]) {
+    for (let i = 0; i < 300 && !ctx.get(名); i++) await 等待(10);
+    assert.ok(ctx.get(名), 名);
+  }
+  const 设备 = ctx.get("deviceHub");
+  const 连接 = (kind = "owner", interactions = "answer") =>
+    ctx.get("connection").createPeer({ principal: { kind }, interactions });
+  const 登入 = (peer = 连接()) => {
+    设备.bindLogin(peer, { id: crypto.randomUUID(), kind: "browser", secure: false, loginAt: Date.now() });
+    return peer;
+  };
+  const owner = 登入();
+  let 当前 = owner;
+  // 用临时认证提供者代替真实 Cookie 签发。WebServer、Peer、DeviceHub 与管理路由均走宿主实现。
+  ctx.get("connection.authentication").register({ authenticate: () => 当前 });
+  const 入口 = 创建项目管理入口(ctx);
+  const 端 = await 打开(ctx, undefined, { 当前管理入口: 入口.当前管理入口 });
+  const 挂载 = (管理 = 端.m) => 入口.挂载({ 管理, 宿主: 端.宿主 });
+  const 撤 = 挂载();
+  const origin = ctx.get("webServer").getOrigin();
+  const 路径 = origin + "/api/waybill/v1/projects/";
+  const headers = { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "same-origin", "X-Waybill-Panel": "1" };
+  async function 请求(path, body = {}, options = {}) {
+    const r = await fetch(路径 + path, { method: "POST", headers, body: JSON.stringify(body), ...options, signal: AbortSignal.timeout(8000) });
+    const text = await r.text();
+    return { status: r.status, headers: r.headers, text, data: text.startsWith("{") ? JSON.parse(text) : null };
+  }
+  const 列表 = async () => {
+    const r = await 请求("list");
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.headers.get("cache-control"), "no-store");
+    return r.data.items.find(x => x.cwd === e.cwd);
+  };
+  const 预览 = async (mode = "dispatch") => {
+    const { choiceId } = await 列表();
+    const r = await 请求("preview", { choiceId, mode, ...mode !== "remove" && { hours: 1 } });
+    assert.equal(r.status, 200, r.text);
+    return r.data;
+  };
+  const 决定 = (reviewId, decision = "approve") => 请求("decide", { reviewId, decision });
+  return { ...e, ...端, web, hub, 设备, 入口, 挂载, 撤, owner, 连接, 登入, 切换: x => 当前 = x,
+    origin, headers, 路径, 请求, 列表, 预览, 决定 };
+}
+
+test("D15 本机浏览器管理项目，明确确认后可缩减、拒绝和移除，仍无对话绑定", async t => {
+  const { 列表, 预览, 决定, worktree, 宿主, git } = await 管理站环境(t);
+  assert.equal((await 列表()).rule, null);
+  const 页 = await 预览();
+  assert.equal(页.rule.worktree, worktree);
+  assert.equal(页.rule.branch, "develop");
+  assert.deepEqual((await 决定(页.reviewId)).data, { ok: true, applied: true });
+  assert.equal((await 决定(页.reviewId)).status, 409);
+  assert.deepEqual((await 列表()).rule.actions, ["dispatch", "status"]);
+  assert.equal(宿主.占用目标().size, 0);
+  const 缩减 = await 预览("status");
+  assert.deepEqual(缩减.previous.actions, ["dispatch", "status"]);
+  assert.equal((await 决定(缩减.reviewId)).data.applied, true);
+  assert.deepEqual((await 列表()).rule.actions, ["status"]);
+  git("switch", "-c", "different");
+  assert.equal((await 决定((await 预览("remove")).reviewId, "reject")).data.applied, false);
+  assert.ok((await 列表()).rule);
+  assert.equal((await 决定((await 预览("remove")).reviewId)).data.applied, true);
+  assert.equal((await 列表()).rule, null);
+});
+
+test("D15 WebServer 强制认证，拒绝 API owner、非交互登录、设备提供者和外部身份", async t => {
+  const { 请求, 切换, owner, 连接, 登入, 设备, cwd, 列表, 预览, 决定 } = await 管理站环境(t);
+  切换(undefined);
+  assert.equal((await 请求("list")).status, 401);
+  const 普通设备 = 连接();
+  设备.bind(普通设备, { id: crypto.randomUUID(), kind: "browser", secure: false });
+  切换(owner);
+  const 页 = await 预览();
+  for (const 非浏览器 of [连接(), 普通设备, 登入(连接("owner", "none")), 登入(连接("waybill-client"))]) {
+    切换(非浏览器);
+    for (const r of [await 请求("list"), await 决定(页.reviewId)]) {
+      assert.equal(r.status, 403);
+      assert.equal(r.headers.get("cache-control"), "no-store");
+      assert.ok(!r.text.includes(cwd) && !r.text.includes(页.reviewId));
+    }
+  }
+  await owner.dispose();
+  切换(登入());
+  assert.equal((await 决定(页.reviewId)).status, 409);
+  assert.equal((await 列表()).rule, null);
+});
+
+test("D15 只接受本机同源 JSON 请求，跨站、缺头、表单和非精确地址不能改变待审页", async t => {
+  const { 请求, headers, 预览, 决定 } = await 管理站环境(t);
+  const 页 = await 预览();
+  for (const [名, 值] of [["Origin", null], ["Origin", "null"], ["Origin", "http://127.0.0.1:1"],
+    ["Sec-Fetch-Site", null], ["Sec-Fetch-Site", "cross-site"], ["Sec-Fetch-Site", "same-site"],
+    ["X-Waybill-Panel", null], ["X-Waybill-Panel", "2"]]) {
+    const 新头 = { ...headers, [名]: 值 };
+    if (值 === null) delete 新头[名];
+    const r = await 请求("list", {}, { headers: 新头 });
+    assert.equal(r.status, 403, 名 + "=" + 值);
+    assert.equal(r.headers.get("cache-control"), "no-store");
+  }
+  for (const 变化 of [{ "Content-Type": "text/plain" }, { "Content-Type": "application/x-www-form-urlencoded" },
+    { "Content-Encoding": "gzip" }]) {
+    assert.equal((await 请求("list", {}, { headers: { ...headers, ...变化 } })).status, 400);
+  }
+  for (const path of ["list?extra=1", "list/", "%6cist", "decide%23"]) {
+    assert.equal((await 请求(path)).status, 400);
+  }
+  const r = await 请求("list", {}, { method: "GET", body: undefined });
+  assert.equal(r.status, 405);
+  assert.equal(r.headers.get("allow"), "POST");
+  assert.equal((await 决定(页.reviewId)).data.applied, true);
+});
+
+test("D15 严格限定请求字段、编号和大小，拒绝重复键、额外目录与自报动作", async t => {
+  const { 请求, 列表, 决定, worktree } = await 管理站环境(t);
+  const { choiceId } = await 列表();
+  const x = { choiceId, mode: "status", hours: 1 };
+  for (const 变化 of [{ cwd: worktree }, { actions: ["dispatch"] }, { expiresAt: 1 }, { hours: 10 },
+    { hours: "1" }, { mode: "remove" }, { mode: "admin" }, { choiceId: [choiceId] }, { choiceId: "bad" }]) {
+    assert.equal((await 请求("preview", { ...x, ...变化 })).status, 400);
+  }
+  const r = await 请求("preview", x);
+  assert.equal(r.status, 200);
+  const { reviewId } = r.data;
+  for (const body of ["", "null", "[]", "{", '{"__proto__":{}}', " ".repeat(1024) + "{}",
+    '{"reviewId":"' + reviewId + '","decision":"reject","decision":"approve"}',
+    '{"reviewId":"' + reviewId + '","deci\\u0073ion":"approve"}',
+    JSON.stringify({ reviewId, decision: "approve", owner: true })]) {
+    const 拒绝 = await 请求("decide", {}, { body });
+    assert.equal(拒绝.status, 400, 拒绝.text);
+    assert.ok(!拒绝.text.includes(reviewId));
+  }
+  assert.equal((await 决定(reviewId, "reject")).data.applied, false);
+  assert.equal((await 列表()).rule, null);
+});
+
+test("D15 同一登录的新标签页替换旧预览，另一个登录不能代批，并发确认仅生效一次", async t => {
+  const { 预览, 决定, 切换, owner, 登入, 列表 } = await 管理站环境(t);
+  const 旧 = await 预览(), 新 = await 预览("status");
+  assert.equal((await 决定(旧.reviewId)).status, 409);
+  const 乙 = 登入();
+  切换(乙);
+  assert.equal((await 决定(新.reviewId)).status, 409);
+  const 他 = await 预览();
+  切换(owner);
+  const 两次 = await Promise.all([决定(新.reviewId), 决定(新.reviewId)]);
+  assert.deepEqual(两次.map(x => x.status).sort(), [200, 409]);
+  切换(乙);
+  assert.equal((await 决定(他.reviewId)).status, 409);
+  assert.deepEqual((await 列表()).rule.actions, ["status"]);
+});
+
+test("D15 管理站交接后旧页失效，已登记规则保留，旧版只读总览和握手独立", async t => {
+  const { 挂载, 撤, origin, 预览, 决定, 列表, 宿主 } = await 管理站环境(t);
+  const 总览 = origin + "/api/waybill/v1/overview";
+  const 握手 = origin + "/api/waybill/handshake";
+  assert.equal((await (await fetch(总览)).json()).readOnly, true);
+  assert.equal((await fetch(总览, { method: "POST" })).status, 405);
+  assert.deepEqual(await (await fetch(握手)).json(), { service: "dsh-waybill", protocol: 1 });
+  assert.equal((await 决定((await 预览()).reviewId)).data.applied, true);
+  const 旧 = await 预览("remove");
+  const 退出 = 挂载();
+  撤();
+  assert.equal((await 决定(旧.reviewId)).status, 409);
+  assert.ok((await 列表()).rule);
+  assert.equal((await 决定((await 预览("remove")).reviewId)).data.applied, true);
+  await 宿主.关闭();
+  assert.notEqual((await fetch(总览)).status, 200);
+  退出();
+});
+
+for (const 场景 of ["登录释放", "管理站交接", "设备服务卸载"]) {
+  test("D15 确认在途时" + 场景 + "，迟到的答复不能授权", async t => {
+    const { 挂载, 撤, owner, 切换, 登入, m, hub, 预览, 决定, 列表, 入口, ctx } = await 管理站环境(t);
+    const 开始 = Promise.withResolvers(), 放行 = Promise.withResolvers();
+    const 退出 = 挂载({
+      ...m, async 答复项目规则(...args) {
+        开始.resolve();
+        await 放行.promise;
+        return m.答复项目规则(...args);
+      },
+    });
+    撤();
+    const 页 = await 预览();
+    const 旧入口 = 入口.当前管理入口(owner);
+    const 结果 = 决定(页.reviewId);
+    try {
+      await Promise.race([开始.promise, 结果.then(() => assert.fail("未到达确认入口"))]);
+      if (场景 === "登录释放") {
+        await owner.dispose();
+        切换(登入());
+      } else if (场景 === "管理站交接") {
+        挂载();
+        退出();
+      } else {
+        await hub.dispose();
+      }
+      assert.equal(旧入口.aborted, true);
+      assert.equal(入口.当前管理入口(owner), undefined);
+    } finally { 放行.resolve(); }
+    const r = await 结果;
+    assert.equal(r.status, 403, r.text);
+    assert.equal(r.headers.get("cache-control"), "no-store");
+    if (场景 === "设备服务卸载") {
+      assert.equal(ctx.get("deviceHub"), undefined);
+      ctx.plugin((await 加载("dsh-device-hub")).default, {});
+      for (let i = 0; i < 150 && !ctx.get("deviceHub"); i++) await 等待(10);
+      ctx.get("deviceHub").bindLogin(owner, { id: crypto.randomUUID(), kind: "browser", secure: false });
+      挂载();
+    }
+    assert.equal((await 列表()).rule, null);
+    assert.equal((await 决定(页.reviewId)).status, 409);
+  });
+}
+
+test("D15 服务端复核分支变化，拒绝的确认不随分支恢复而复活", async t => {
+  const { 预览, 决定, 列表, git } = await 管理站环境(t);
+  const 页 = await 预览();
+  git("switch", "-c", "moved");
+  const r = await 决定(页.reviewId);
+  assert.equal(r.status, 409);
+  assert.equal(r.data.reason, "branch");
+  git("switch", "develop");
+  assert.equal((await 决定(页.reviewId)).status, 409);
+  assert.equal((await 列表()).rule, null);
+});
+
+test("D15 读取未完成的确认正文时交接入口，中止旧请求且新入口不能复用旧页", async t => {
+  const { request } = await import("node:http");
+  const { 预览, 决定, 路径, headers, 入口, owner, 挂载, 撤, 列表, 设备 } = await 管理站环境(t);
+  const { reviewId } = await 预览();
+  const 原 = 入口.当前管理入口(owner);
+  const 已核验 = Promise.withResolvers();
+  const 原型 = Object.getPrototypeOf(设备), 查 = 原型.lookup;
+  const 监听 = t.mock.method(原型, "lookup", function (peer) {
+    if (peer === owner) 已核验.resolve();
+    return 查.call(this, peer);
+  });
+  const 数据 = JSON.stringify({ reviewId, decision: "approve" });
+  const 结束 = Promise.withResolvers();
+  const req = request(路径 + "decide", {
+    method: "POST", headers: { ...headers, "Content-Length": Buffer.byteLength(数据) },
+    signal: AbortSignal.timeout(8000),
+  }, res => { res.resume(); 结束.resolve(res.statusCode); });
+  req.on("error", e => 结束.resolve(e.code));
+  try {
+    req.write(数据.slice(0, -1));
+    await Promise.race([已核验.promise, 结束.promise.then(() => assert.fail("提前结束"))]);
+    监听.mock.restore();
+    挂载();
+    撤();
+    assert.ok(原.aborted);
+    assert.equal(await 结束.promise, "ECONNRESET");
+    assert.equal((await 决定(reviewId)).status, 409);
+    assert.equal((await 列表()).rule, null);
+  } finally { req.destroy(); }
+});
