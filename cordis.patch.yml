@@ -1,14 +1,11 @@
-# dsh-waybill —— 这是【模板】，不含任何实例配置。
+# dsh-waybill —— bundle patch（随包自动加载）。
 #
-# 实例配置（队列目录 / 目标会话）含本机绝对路径和真实 sessionId，不该进仓库。
-# 正确做法：把下面这段 insert 复制到你自己的 profile patch 里，填好参数：
+# 这里只声明一个固定 ID 的管理入口（设置页「Waybill 运单」的只读接口）：
+#   - 管理模式是严格配置 { mode: 'panel' }，仅此一个字段，不得混入消费者字段；
+#   - 管理入口不创建队列、锁、统计、定时扫描或工具拦截，零绑定时也能启动；
+#   - 消费者（绑定）实例仍由 profile 自己的 cordis.patch.yml 配置，与管理条目分离。
 #
-#     $DSH_HOME/profiles/web/cordis.patch.yml
-#
-# 那里可以放多个实例 —— 同一份包插多次，各自独立的队列目录、目标会话和锁，
-# 锁的粒度因此是「项目」：不同工作区的任务可以并行，同一项目内仍然串行。
-#
-# 示例（去掉注释直接用）：
+# 消费者实例配置模板 / 示例（复制到 $DSH_HOME/profiles/web/cordis.patch.yml 使用；不要写进本文件）：
 #
 # - insert:
 #     - id: waybill-proj-a
@@ -30,4 +27,8 @@
 #         # convergeWaitMs: 30000     # 等收敛的核查点，不放锁
 #         # coordDir: <跨实例共享的锁目录，默认 os.tmpdir()/dsh-waybill-coordinator>
 #         # instanceId: <实例标识>
-[]
+- insert:
+    - id: waybill-panel
+      name: 'dsh-waybill'
+      config:
+        mode: panel

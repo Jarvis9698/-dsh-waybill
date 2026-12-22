@@ -1,0 +1,1611 @@
+// 面板客户端真实浏览器回归（无头 Chromium/Edge + CDP；真实 DSH React 19 / 主题 CSS / 真实只读接口处理器）。
+// 覆盖 A 批整改（P0-1 权限失效与旧数据残留、P0-2 身份寻址、P1-3 异常响应）与 B 批 V4 页面。
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { 记临时目录 } from "./helpers.mjs";
+
+const 此处 = dirname(fileURLToPath(import.meta.url));
+const 仓库根 = join(此处, "..");
+const 包版本 = JSON.parse(readFileSync(join(仓库根, "package.json"), "utf8")).version;
+const 运行时 = (() => {
+  for (const p of [process.env.DSH_RUNTIME_NODE_MODULES, process.env.DSH_NODE_MODULES,
+    join(dirname(process.execPath), "..", "dsh", "node_modules")].filter(Boolean)) {
+    if (existsSync(join(p, "@deepseek-ai", "cordis"))) return p;
+  }
+  throw new Error("找不到 DSH 运行时 node_modules（可用 DSH_RUNTIME_NODE_MODULES 指定）");
+})();
+const uiReact目录 = join(运行时, "@deepseek-ai", "dsh-client-ui-react", "lib");
+const 主题目录 = join(运行时, "@deepseek-ai", "dsh-client-ui-theme", "src", "styles");
+const 面板 = await import("../lib/panel.js");
+const 宿主 = await import("../lib/panel-host.js");
+
+const 所有者 = { principal: { kind: "owner" } };
+const 非所有者 = { principal: { kind: "member" } };
+const 根目录 = 记临时目录(mkdtempSync(join(tmpdir(), "wb-browser-data-")));
+function 配置(名, 额外 = {}) {
+  const q = join(根目录, "queue-" + 名);
+  const wt = join(根目录, "wt-" + 名);
+  mkdirSync(q, { recursive: true });
+  mkdirSync(wt, { recursive: true });
+  return Object.assign({ queueDir: q, sessionId: "session-" + 名 + "-0000", worktree: wt, expectedBranch: "main", pollMs: 3000, enable: true }, 额外);
+}
+function 条目(id, cfg, 额外 = {}) { return { options: { id, name: "dsh-waybill", config: cfg }, disabled: 额外.disabled === true, fiber: { state: 额外.fiberState === undefined ? 2 : 额外.fiberState } }; }
+
+const 甲配置 = 配置("jia");
+const 乙配置 = 配置("yi");
+const 状态 = {
+  总览模式: "normal",
+  详情模式: "normal",
+  条目们: [条目("waybill-a", 甲配置), 条目("waybill-b", 乙配置)],
+  标题: { [甲配置.sessionId]: "运单插件开发", [乙配置.sessionId]: "文档校对" },
+  计数: { overview: 0, detail: 0 },
+  延迟下一次总览: 0,
+  详情延迟: Object.create(null),
+  详情中止: 0,
+  标题查询: [],
+  列表调用: 0,
+};
+const 额外详情延迟毫秒 = Number(process.env.WB_DETAIL_DELAY_MS || 0);
+const 假ctx = {
+  logger: { warn() {}, info() {}, error() {} },
+  get(name) {
+    if (name === "configEditor") return { entries() { return 状态.条目们; } };
+    if (name === "sessionQuery") return {
+      async readTitleSnapshots(ids) {
+        状态.标题查询.push([...ids]);
+        return ids.map((id) => ({ sessionId: id, status: "fulfilled", value: { session: { id }, ...(状态.标题[id] ? { title: { title: 状态.标题[id] } } : {}) } }));
+      },
+      listSessions() { 状态.列表调用 += 1; throw new Error("不应调用 listSessions"); },
+    };
+    return null;
+  },
+};
+const 处理器 = 面板.建面板处理器({ ctx: 假ctx, 包名: "dsh-waybill", 版本: 包版本 });
+
+function 捕获调用(req) {
+  return new Promise((resolve) => {
+    const 头 = {};
+    let 正文 = "";
+    const 假res = { statusCode: 0, headersSent: false, setHeader(k, v) { 头[String(k).toLowerCase()] = v; }, end(t) { 正文 = t === undefined ? "" : String(t); this.headersSent = true; } };
+    Promise.resolve(处理器({ method: req.method, url: req.url, headers: req.headers || {} }, 假res, 所有者)).then(() => resolve({ status: 假res.statusCode || 200, headers: 头, body: 正文 }));
+  });
+}
+function 写捕获(res, 捕获) {
+  if (res.writableEnded || res.destroyed) return;
+  res.statusCode = 捕获.status;
+  for (const k of Object.keys(捕获.headers)) res.setHeader(k, 捕获.headers[k]);
+  res.end(捕获.body);
+}
+function 发截断响应(res, 状态码) {
+  try {
+    res.writeHead(状态码, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "content-length": "400" });
+    res.write('{"error":{"code":"partial","message":"cut');
+    setTimeout(function () { try { res.destroy(); } catch (e) {} }, 40);
+  } catch (e) { try { res.destroy(); } catch (e2) {} }
+}
+const 挂起响应们 = new Set();
+
+const 页面 = [
+"<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>",
+"<title>Waybill 面板浏览器验证</title>",
+"<link rel='stylesheet' href='/theme/design-platform.css'><link rel='stylesheet' href='/theme/base.css'><link rel='stylesheet' href='/theme/focus.css'>",
+"<style>html,body{margin:0;padding:0} body{background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary)} #app{padding:12px} #app:has(.wb-root){min-height:100vh}</style>",
+"</head><body><div id='app'></div>",
+"<script>",
+"(function(){",
+  "  window.__unhandled=[]; window.addEventListener('unhandledrejection', function(e){ window.__unhandled.push(String((e.reason && (e.reason.stack || e.reason.message)) || e.reason)); });",
+  "  var 定义=new Map(), 提供者=new Map(), 实例=new Map();",
+"  function 取require(pkgId){ return function(spec){",
+"    if(spec.indexOf('./')===0){",
+"      var chunk=spec.slice(2); var key=pkgId+'::'+chunk;",
+"      if(实例.has(key)) return 实例.get(key);",
+"      var reg=定义.get(key); if(!reg) throw new Error('missing chunk '+key);",
+"      var val=reg.factory(取require(pkgId)); 实例.set(key,val); return val;",
+"    }",
+"    var p=提供者.get(spec);",
+"    if(p){ if(实例.has(spec)) return 实例.get(spec); var val=p.fn(取require(p.pkgId)); 实例.set(spec,val); return val; }",
+"    throw new Error('module not found: '+spec);",
+"  }; }",
+"  window.__ModuleLoader__={ load:function(reg){",
+"    if(!reg||!reg.id) throw new Error('bad registration');",
+"    var chunk=reg.chunk||'client.js'; 定义.set(reg.id+'::'+chunk,reg);",
+"    if(reg.provides) Object.keys(reg.provides).forEach(function(name){ if(!提供者.has(name)) 提供者.set(name,{pkgId:reg.id,fn:reg.provides[name]}); });",
+"  }};",
+"  window.__harness={",
+"    materialize:function(id){ var key=id+'::client.js'; if(实例.has(key)) return 实例.get(key); var reg=定义.get(key); if(!reg) throw new Error('no main '+id); var val=reg.factory(取require(id)); 实例.set(key,val); return val; },",
+"    取模块:function(name){ var p=提供者.get(name); if(!p) return undefined; if(!实例.has(name)) 实例.set(name,p.fn(取require(p.pkgId))); return 实例.get(name); },",
+"    boot:function(){",
+"      var mod=this.materialize('dsh-waybill');",
+"      var React=this.取模块('react'); if(!React.createElement) React=React.default;",
+"      var ReactDOM=this.取模块('react-dom/client'); if(!ReactDOM.createRoot) ReactDOM=ReactDOM.default;",
+"      this.React=React; this.ReactDOM=ReactDOM; this.mod=mod;",
+"      var 槽注册=[]; var 注入=[]; var self=this;",
+"      var ctx={ slots:{ inject:function(name,cb){ 注入.push(name); return cb(); }, register:function(options,Component){ 槽注册.push({options,Component}); return function(){}; } } };",
+"      this.注入=注入; this.注册=槽注册;",
+"      mod.apply(ctx);",
+"      this.项=槽注册[0]; this.标签=typeof this.项.options.label==='function'?this.项.options.label():this.项.options.label;",
+"      this.挂载=function(){ var r=ReactDOM.createRoot(document.getElementById('app')); self.根=r; r.render(React.createElement(self.项.Component)); };",
+"      this.卸载=function(){ try{ self.根.unmount(); }catch(e){} };",
+"      this.挂载();",
+"      return true;",
+"    }",
+"  };",
+"  window.__h={",
+"    找弹窗:function(片段){ var ds=Array.from(document.querySelectorAll('dialog.wb-dialog')).filter(function(d){ if(!d.open) return false; var h=d.querySelector('h2'); return !!h && h.textContent.indexOf(片段)>=0; }); return ds[ds.length-1]||null; },",
+"    行:function(id){ return Array.from(document.querySelectorAll('tr[data-waybill-id]')).find(function(t){ return t.getAttribute('data-waybill-id')===id; })||null; },",
+"    活动文本:function(){ return document.activeElement ? (document.activeElement.textContent||'').trim() : ''; }",
+"  };",
+"})();",
+"</script>",
+"<script src='/dsh-ui-react/client.rolldown-runtime.js'></script>",
+"<script src='/dsh-ui-react/client.react.js'></script>",
+"<script src='/dsh-ui-react/client.react-jsx-runtime.js'></script>",
+"<script src='/dsh-ui-react/client.react-dom.js'></script>",
+"<script src='/dsh-ui-react/client.react-dom-client.js'></script>",
+"<script src='/dsh-ui-react/client.js'></script>",
+"<script src='/plugin/client.js'></script>",
+"<script>try{ window.__harness.boot(); }catch(e){ window.__bootErr=String(e&&e.stack||e); }</script>",
+"</body></html>",
+].join("\n");
+
+const 服务器 = createServer(async (req, res) => {
+  const u = new URL(req.url || "/", "http://x");
+  const 是总览 = u.pathname === "/api/waybill/v1/overview";
+  const 是详情 = u.pathname.indexOf("/api/waybill/v1/bindings/") === 0;
+  try {
+    if (u.pathname === "/") { res.setHeader("content-type", "text/html; charset=utf-8"); res.end(页面); return; }
+    if (u.pathname === "/plugin/client.js") { res.setHeader("content-type", "text/javascript; charset=utf-8"); res.end(readFileSync(join(仓库根, "lib", "client.js"), "utf8")); return; }
+    if (u.pathname.indexOf("/dsh-ui-react/") === 0) { res.setHeader("content-type", "text/javascript; charset=utf-8"); res.end(readFileSync(join(uiReact目录, u.pathname.slice("/dsh-ui-react/".length)), "utf8")); return; }
+    if (u.pathname.indexOf("/theme/") === 0) { res.setHeader("content-type", "text/css; charset=utf-8"); res.end(readFileSync(join(主题目录, u.pathname.slice("/theme/".length)), "utf8")); return; }
+    if (!是总览 && !是详情) { res.statusCode = 404; res.end("not found"); return; }
+    if (是总览) 状态.计数.overview += 1;
+    if (是详情) 状态.计数.detail += 1;
+    const 模式 = 是总览 ? 状态.总览模式 : 状态.详情模式;
+    const 截断映射 = { trunc401: 401, trunc403: 403, trunc200: 200, trunc503: 503 };
+    if (Object.prototype.hasOwnProperty.call(截断映射, 模式)) { 发截断响应(res, 截断映射[模式]); return; }
+    if (模式 === "stall") {
+      挂起响应们.add(res);
+      res.on("close", function () { 挂起响应们.delete(res); });
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+      res.write('{"apiVersion":1,"pluginVersion":' + JSON.stringify(包版本));
+      return;
+    }
+    if (模式 === "nonowner") { await 处理器(req, res, 非所有者); return; }
+    if (模式 === "notfound") { res.statusCode = 404; res.setHeader("content-type", "text/plain"); res.end("not found"); return; }
+    if (模式 === "server500") { res.statusCode = 500; res.setHeader("content-type", "text/plain"); res.end("boom"); return; }
+    if (模式 === "badjson") { res.statusCode = 200; res.setHeader("content-type", "text/html"); res.end("<html>not json</html>"); return; }
+    if (模式 === "network") { try { req.socket.destroy(); } catch (e) {} return; }
+    if (模式 === "malformed-empty") { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ apiVersion: 1 })); return; }
+    if (模式 === "malformed-bindings") { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ apiVersion: 1, pluginVersion: 包版本, readOnly: true, bindingCount: 0, bindings: {} })); return; }
+    if (模式 === "malformed-row") { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ apiVersion: 1, pluginVersion: 包版本, readOnly: true, bindingCount: 1, bindings: [{ id: 123 }] })); return; }
+    if (模式 === "malformed-detail-id") { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ apiVersion: 1, pluginVersion: 包版本, binding: { id: "someone-else" } })); return; }
+    if (模式 === "malformed-detail-missing") {
+      let id = "";
+      try { id = decodeURIComponent(u.pathname.slice("/api/waybill/v1/bindings/".length)); } catch (e) {}
+      const 命中 = 状态.条目们.find(function(x){ return x.options.id === id; });
+      const rev = 命中 ? 宿主.配置修订(命中.options.config) : "rev";
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ apiVersion: 1, pluginVersion: 包版本, binding: { id, revision: rev, legacy: true, bindingStatus: "legacy-queue", title: null, sessionId: "s", sessionShort: "s", worktree: "", expectedBranch: "", queueDir: 123, dynamicQuestions: "restricted", config: {}, runtime: null, diagnostic: null, state: "unknown", reasonCode: null } }));
+      return;
+    }
+    if (是总览 && 状态.延迟下一次总览 > 0) {
+      const 毫秒 = 状态.延迟下一次总览;
+      状态.延迟下一次总览 = 0;
+      const 捕获 = await 捕获调用(req);
+      setTimeout(function () { 写捕获(res, 捕获); }, 毫秒);
+      return;
+    }
+    const 详情延迟毫秒 = 是详情 ? (状态.详情延迟 && 状态.详情延迟[u.pathname] !== undefined ? 状态.详情延迟[u.pathname] : 额外详情延迟毫秒) : 0;
+    if (是详情 && 详情延迟毫秒 > 0) {
+      const 毫秒 = 详情延迟毫秒;
+      const 捕获 = await 捕获调用(req);
+      res.on("close", function () { if (!res.writableFinished) 状态.详情中止 += 1; });
+      setTimeout(function () { 写捕获(res, 捕获); }, 毫秒);
+      return;
+    }
+    await 处理器(req, res, 所有者);
+  } catch (e) {
+    try { if (!res.headersSent) { res.statusCode = 500; res.end("server error"); } } catch (e2) {}
+  }
+});
+
+await new Promise((r) => 服务器.listen(0, "127.0.0.1", () => r()));
+const 端口 = 服务器.address().port;
+const 起源 = "http://127.0.0.1:" + 端口;
+
+// ── 浏览器查找与启动（Edge 失败时自动回退到 Chrome，并输出诊断） ──
+function 候选浏览器() {
+  const 环境 = [];
+  if (process.env.DSH_TEST_BROWSER) 环境.push(process.env.DSH_TEST_BROWSER);
+  const 程序目录 = [process.env["ProgramFiles"], process.env["ProgramFiles(x86)"], process.env["ProgramFiles(x86)"]].filter(Boolean);
+  const 本地 = process.env.LOCALAPPDATA || "";
+  const 列 = [
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    ...(本地 ? [join(本地, "Google", "Chrome", "Application", "chrome.exe"), join(本地, "Microsoft", "Edge", "Application", "msedge.exe")] : []),
+  ];
+  for (const p of [...环境, ...列]) if (p && existsSync(p) && !环境.includes(p)) 环境.push(p);
+  return [...new Set(环境)];
+}
+function 尝试启动浏览器(路径) {
+  return new Promise((resolve, reject) => {
+    const 用户目录 = 记临时目录(mkdtempSync(join(tmpdir(), "wb-edge-profile-")));
+    const 子 = spawn(路径, ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--hide-scrollbars", "--remote-debugging-port=0", "--user-data-dir=" + 用户目录, "about:blank"]);
+    let 输出 = "";
+    let 已结束 = false;
+    const 收尾 = () => { try { 子.kill(); } catch (e) {} try { rmSync(用户目录, { recursive: true, force: true }); } catch (e) {} };
+    const 限 = setTimeout(() => {
+      if (已结束) return;
+      已结束 = true;
+      收尾();
+      reject(new Error("启动超时（未出现 DevTools 监听）：" + 输出.slice(-300)));
+    }, 15000);
+    const 处理输出 = (d) => {
+      if (已结束) return;
+      输出 += String(d);
+      const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(输出);
+      if (m) {
+        已结束 = true;
+        clearTimeout(限);
+        resolve({ 路径, 子, 用户目录, wsUrl: m[1] });
+      }
+    };
+    子.stderr.on("data", 处理输出);
+    子.stdout.on("data", 处理输出);
+    子.on("error", (e) => { if (已结束) return; 已结束 = true; clearTimeout(限); 收尾(); reject(new Error("spawn 失败：" + String(e.message || e))); });
+    子.on("exit", (code, signal) => {
+      if (已结束) return;
+      已结束 = true;
+      clearTimeout(限);
+      收尾();
+      reject(new Error("浏览器提前退出 code=" + code + " signal=" + signal + "；输出：" + 输出.slice(-300)));
+    });
+  });
+}
+async function 启动浏览器() {
+  const 候选们 = 候选浏览器();
+  if (!候选们.length) throw new Error("找不到可用的 Chromium/Edge 浏览器（可用 DSH_TEST_BROWSER 指定）");
+  const 失败 = [];
+  for (const p of 候选们) {
+    try { return await 尝试启动浏览器(p); } catch (e) { 失败.push(p + " → " + String(e.message || e).slice(0, 240)); }
+  }
+  throw new Error("所有浏览器启动失败：" + 失败.join(" | "));
+}
+const 浏览器信息 = await 启动浏览器();
+const 浏览器 = 浏览器信息.子;
+const 用户目录 = 浏览器信息.用户目录;
+let ws = new WebSocket(浏览器信息.wsUrl);
+await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
+let 序号 = 0;
+const 待 = new Map();
+let 异常们 = [];
+ws.onmessage = (ev) => {
+  const msg = JSON.parse(String(ev.data));
+  if (msg.id) {
+    const p = 待.get(String(msg.id));
+    if (p) { 待.delete(String(msg.id)); if (msg.error) p.reject(new Error("CDP " + JSON.stringify(msg.error))); else p.resolve(msg.result); }
+  } else if (msg.method === "Runtime.exceptionThrown") 异常们.push(msg.params);
+};
+function 发(method, params, sessionId) {
+  const id = ++序号;
+  return new Promise((resolve, reject) => {
+    待.set(String(id), { resolve, reject });
+    ws.send(JSON.stringify({ id, method, params: params || {}, ...(sessionId ? { sessionId } : {}) }));
+  });
+}
+const 目标 = await 发("Target.createTarget", { url: "about:blank" });
+const 附 = await 发("Target.attachToTarget", { targetId: 目标.targetId, flatten: true });
+const sid = 附.sessionId;
+await 发("Page.enable", {}, sid);
+await 发("Runtime.enable", {}, sid);
+try { await 发("Browser.grantPermissions", { origin: 起源, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] }); } catch (e) {}
+
+async function 求值(表达式, 选项 = {}) {
+  const r = await 发("Runtime.evaluate", { expression: 表达式, returnByValue: true, awaitPromise: true, userGesture: 选项.userGesture === true }, sid);
+  if (r.exceptionDetails) throw new Error("页面求值异常：" + JSON.stringify(r.exceptionDetails).slice(0, 700));
+  return r.result ? r.result.value : undefined;
+}
+async function 等待条件(表达式, 超时 = 5000, 说明 = "") {
+  const 起 = Date.now();
+  while (Date.now() - 起 < 超时) {
+    if (await 求值("Boolean(" + 表达式 + ")")) return true;
+    await 睡(40);
+  }
+  const 正文 = await 求值("document.querySelector('.wb-root') ? document.querySelector('.wb-root').innerText.slice(0,800) : (document.body.innerText||'').slice(0,800)");
+  const 错 = await 求值("window.__bootErr || null");
+  throw new Error("等待超时 " + 说明 + "：" + 表达式 + " | bootErr=" + 错 + " | 页面=" + 正文);
+}
+const 睡 = (ms) => new Promise((r) => setTimeout(r, ms));
+async function 页面文本() { return String(await 求值("document.querySelector('.wb-root') ? document.querySelector('.wb-root').innerText : ''")); }
+async function 点按钮(文本, 范围表达式 = "document") {
+  const ok = await 求值("(function(){var root=" + 范围表达式 + "; if(!root) return false; var bs=Array.from(root.querySelectorAll('button')); var b=bs.find(function(x){return x.textContent.trim()===" + JSON.stringify(文本) + "}); if(!b) return false; b.click(); return true;})()", { userGesture: true });
+  assert.equal(ok, true, "找不到按钮：" + 文本 + "（范围 " + 范围表达式 + "）");
+}
+async function 等待详情按钮(文本, 超时 = 6000) {
+  await 等待条件("(function(){var d=window.__h.找弹窗('绑定详情'); if(!d) return false; var bs=Array.from(d.querySelectorAll('button')); var b=bs.find(function(x){return x.textContent.trim()===" + JSON.stringify(文本) + "}); return !!b && !b.disabled;})()", 超时, "详情按钮出现且可用：" + 文本);
+}
+async function 等待说明按钮(文本, 超时 = 4000) {
+  await 等待条件("(function(){var d=window.__h.找弹窗('使用说明'); if(!d) return false; var bs=Array.from(d.querySelectorAll('button')); var b=bs.find(function(x){return x.textContent.trim()===" + JSON.stringify(文本) + "}); return !!b && !b.disabled;})()", 超时, "说明按钮出现且可用：" + 文本);
+}
+async function 打开使用说明() {
+  await 点按钮("使用说明", "document.querySelector('.wb-root')");
+  await 等待条件("!!window.__h.找弹窗('使用说明')", 3000, "使用说明弹窗");
+  await 等待说明按钮("复制握手指令");
+}
+async function 求值JSON(表达式) { return JSON.parse(String(await 求值(表达式))); }
+async function 点行标题(id) {
+  const ok = await 求值("(function(){var tr=window.__h.行(" + JSON.stringify(id) + "); if(!tr) return false; var b=tr.querySelector('button.wb-title-btn') || tr.querySelector('button'); if(!b || b.disabled) return false; b.click(); return true;})()", { userGesture: true });
+  assert.equal(ok, true, "找不到可点的绑定行：" + id);
+}
+async function 读剪贴板() { return String(await 求值("navigator.clipboard.readText()", { userGesture: true })).replace(/\r\n/g, "\n"); }
+async function 安装模拟剪贴板() {
+  const 成 = await 求值("(function(){ window.__clip={ writes:[], resolves:[], rejects:[], execs:[] }; Object.defineProperty(navigator, 'clipboard', { configurable:true, value:{ writeText:function(t){ window.__clip.writes.push(String(t)); return new Promise(function(resolve,reject){ window.__clip.resolves.push(resolve); window.__clip.rejects.push(reject); }); } } }); document.execCommand=function(cmd){ window.__clip.execs.push(String(cmd)); return false; }; return true; })()");
+  assert.equal(成, true);
+}
+async function 截图(名) {
+  const r = await 发("Page.captureScreenshot", { format: "png" }, sid);
+  const buf = Buffer.from(r.data, "base64");
+  assert.ok(buf.length > 3000, "截图字节过小：" + 名);
+  assert.equal(buf.slice(1, 4).toString("ascii"), "PNG");
+  const 文件 = join(截图目录, 名);
+  writeFileSync(文件, buf);
+  return 文件;
+}
+const 截图目录 = (() => { const d = join(tmpdir(), "wb-panel-shots-" + Date.now()); mkdirSync(d, { recursive: true }); return d; })();
+console.log("SCREENSHOT_DIR=" + 截图目录);
+
+test.after(async () => {
+  try { ws.close(); } catch (e) {}
+  try { 浏览器.kill(); } catch (e) {}
+  await 睡(150);
+  for (const res of 挂起响应们) { try { res.destroy(); } catch (e) {} }
+  挂起响应们.clear();
+  try { if (typeof 服务器.closeAllConnections === "function") 服务器.closeAllConnections(); } catch (e) {}
+  try { 服务器.close(); } catch (e) {}
+  try { rmSync(用户目录, { recursive: true, force: true }); } catch (e) {}
+});
+
+function 重置状态(选项 = {}) {
+  状态.总览模式 = 选项.总览模式 || "normal";
+  状态.详情模式 = 选项.详情模式 || "normal";
+  状态.条目们 = 选项.条目们 === undefined ? [条目("waybill-a", 甲配置), 条目("waybill-b", 乙配置)] : 选项.条目们;
+  状态.标题 = 选项.标题 === undefined ? { [甲配置.sessionId]: "运单插件开发", [乙配置.sessionId]: "文档校对" } : 选项.标题;
+  状态.计数.overview = 0; 状态.计数.detail = 0;
+  状态.延迟下一次总览 = 0;
+  状态.详情延迟 = Object.create(null);
+  状态.详情中止 = 0;
+  状态.标题查询 = [];
+  状态.列表调用 = 0;
+}
+let 导航号 = 0;
+async function 打开页(选项 = {}) {
+  重置状态(选项);
+  异常们 = [];
+  await 发("Page.navigate", { url: 起源 + "/?n=" + (++导航号) }, sid);
+  await 等待条件("!!window.__harness && !!document.querySelector('.wb-root')", 8000, "页面挂载");
+  const 错 = await 求值("window.__bootErr || null");
+  assert.equal(错, null, "页面启动不应抛错");
+  await 等待条件("document.querySelector('.wb-root') !== null", 3000);
+}
+async function 等待列表() { await 等待条件("document.querySelectorAll('tr[data-waybill-id]').length === " + (状态.条目们.length || 0), 5000, "列表行数"); }
+
+test("C1 V4 精简列表：表头/旧版队列标记/标题/外部智能体/调用次数/操作，无旧字段或虚构数据", async () => {
+  await 打开页();
+  await 等待列表();
+  const 文本 = await 页面文本();
+  assert.match(文本, /共 2 个绑定/);
+  assert.ok(文本.includes("插件版本 v" + 包版本), "应显示包自身版本");
+  assert.ok(!文本.includes("离线原型") && !文本.includes("虚构数据") && !文本.includes("模拟"));
+  const 表头 = await 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('table.wb-table thead th')).map(function(x){return x.textContent.trim()}))");
+  assert.deepEqual(表头, ["DSH 对话", "绑定状态", "外部智能体", "调用次数", "操作"]);
+  const 文本2 = await 求值("document.querySelector('table.wb-table').innerText");
+  assert.ok(文本2.includes("运单插件开发") && 文本2.includes("文档校对"));
+  assert.ok(文本2.includes("旧版文件队列"));
+  assert.ok(文本2.includes("未验证（旧版）"));
+  assert.ok(文本2.includes("—"));
+  assert.ok(文本2.includes("查看详情"));
+  for (const 禁 of ["显示名", "备注", "最近运单", "任务明细", "接单状态", "暂停", "运行中", "被动", "统计看板"]) {
+    assert.ok(!文本.includes(禁), "V4 列表不应出现：" + 禁);
+  }
+  const 旧横幅 = await 求值("document.querySelector('.wb-root').innerText.includes('旧版文件队列实例')");
+  assert.equal(旧横幅, true);
+  const 第一行 = await 求值JSON("JSON.stringify((function(){var tr=window.__h.行('waybill-a');return {id:tr.getAttribute('data-waybill-id'), status:tr.getAttribute('data-binding-status'), addressable:tr.getAttribute('data-addressable'), text:tr.innerText};})())");
+  assert.equal(第一行.id, "waybill-a");
+  assert.equal(第一行.status, "legacy-queue");
+  assert.equal(第一行.addressable, "true");
+  assert.ok(第一行.text.includes("运单插件开发"));
+  assert.ok(第一行.text.includes("qt-jia / main") || 第一行.text.includes("wt-jia / main"));
+  // 无自定义显示名输入/备注输入
+  assert.equal(await 求值("document.querySelectorAll('input, textarea').length"), 0);
+  assert.equal(状态.列表调用, 0, "客户端/接口不得使用 listSessions 全量扫描");
+  assert.equal(异常们.length, 0);
+});
+
+test("C2 标题：刷新更新、重名追加短标识、无标题回退、仅按绑定会话查询", async () => {
+  await 打开页();
+  await 等待列表();
+  assert.deepEqual(状态.标题查询[0].slice().sort(), [甲配置.sessionId, 乙配置.sessionId].sort());
+  assert.equal(状态.列表调用, 0);
+  // 标题变化 + 重名 + 无标题
+  状态.标题[甲配置.sessionId] = "同名对话";
+  状态.标题[乙配置.sessionId] = "同名对话";
+  await 点按钮("刷新");
+  await 等待条件("document.querySelector('table.wb-table').innerText.includes('同名对话')", 5000);
+  const 重名文本 = await 求值("document.querySelector('table.wb-table').innerText");
+  const 短甲 = 甲配置.sessionId.startsWith("session-") ? 甲配置.sessionId.slice(8, 16) : 甲配置.sessionId.slice(0, 8);
+  const 短乙 = 乙配置.sessionId.startsWith("session-") ? 乙配置.sessionId.slice(8, 16) : 乙配置.sessionId.slice(0, 8);
+  assert.ok(重名文本.includes(短甲), "重名时应显示会话短标识");
+  assert.ok(重名文本.includes(短乙), "重名时应显示会话短标识");
+  delete 状态.标题[甲配置.sessionId];
+  状态.标题[乙配置.sessionId] = "唯一标题";
+  await 点按钮("刷新");
+  await 等待条件("document.querySelector('table.wb-table').innerText.includes('唯一标题')", 5000);
+  const 文本 = await 求值("document.querySelector('table.wb-table').innerText");
+  assert.ok(文本.includes(短甲), "无标题时用会话短标识作为标题");
+  assert.equal(异常们.length, 0);
+});
+
+const 公开握手文案 = "请只检查 Waybill，使用已核准的本机 Python 和 PowerShell。仅当 DSH_WAYBILL_CLIENT 已指向可信的配套脚本绝对路径时，才执行以下检查。\n先运行 python -I -B \"$env:DSH_WAYBILL_CLIENT\" help --json\n仅当帮助成功且 handshakeAvailable 为 true 时，再运行一次 python -I -B \"$env:DSH_WAYBILL_CLIENT\" handshake --json\n入口缺失、版本不支持或检查失败就停止。不要搜索安装、读取项目或对话、使用授权、申请绑定、派单、安装软件或修改配置。\n简短说明客户端是否可用、插件是否可达、协议是否兼容及下一步。未知项请标明未知，不要输出路径、端口或凭据。";
+
+test("C3 使用说明：教程文案、握手指令与文档一致、复制不发起握手、返回列表保留状态", async () => {
+  await 打开页();
+  await 等待列表();
+  // 先切到「已绑定」筛选验证返回列表不改状态
+  await 求值("Array.from(document.querySelectorAll('.wb-tabs button')).find(function(b){return b.textContent.indexOf('已绑定')>=0}).click(); true");
+  await 等待条件("document.querySelector('.wb-blank') && document.querySelector('.wb-blank').innerText.includes('暂无已绑定对话')", 3000);
+  await 点按钮("使用说明", "document.querySelector('.wb-root')");
+  await 等待条件("!!window.__h.找弹窗('使用说明')", 3000, "使用说明弹窗");
+  const 说明 = await 求值("window.__h.找弹窗('使用说明').innerText");
+  for (const 词 of ["握手", "绑定", "派单", "解绑", "换绑", "待确认事项", "始终禁止动态提问", "旧版文件队列", "规划中", "暂不可用", "权限审批"]) {
+    assert.ok(说明.includes(词), "教程应包含：" + 词);
+  }
+  const 文案 = await 求值("window.__h.找弹窗('使用说明').querySelector('textarea').value");
+  const 预期 = 公开握手文案;
+  assert.equal(文案.replace(/\r\n/g, "\n"), 预期);
+  // 若仓库文档存在，校对第一段文本框文案一致（解包环境无 docs 时跳过文档比对）
+  const 文档路径 = join(仓库根, "docs", "运单使用说明.md");
+  if (existsSync(文档路径)) {
+    const 文档 = readFileSync(文档路径, "utf8").replace(/\r\n/g, "\n");
+    const m = /\x60{3}text\n([\s\S]*?)\n\x60{3}/.exec(文档);
+    assert.ok(m, "使用说明应包含 text 代码块");
+    assert.equal(文案.replace(/\r\n/g, "\n"), m[1].replace(/\r\n/g, "\n"), "握手指令必须与使用说明第一段文本框一致");
+  }
+  assert.ok(!文案.includes(甲配置.queueDir) && !文案.includes(甲配置.sessionId) && !文案.includes(根目录) && !文案.includes("绑定码：") && !文案.includes("密码") && !文案.includes("登录凭据"), "公开握手指令不得夹带目标/队列/凭据/绑定码");
+  const 前 = 状态.计数.overview;
+  await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
+  await 等待条件("window.__h.找弹窗('使用说明').innerText.includes('已复制握手指令')", 3000, "握手复制反馈");
+  assert.equal(await 读剪贴板(), 预期);
+  assert.ok(状态.计数.overview <= 前 + 1, "复制只写剪贴板，不发起握手或新接口");
+  // Esc 关闭并焦点归还
+  await 发("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 }, sid);
+  await 发("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 }, sid);
+  await 等待条件("window.__h.找弹窗('使用说明') === null", 3000, "Esc 关闭说明");
+  await 睡(80);
+  assert.equal(await 求值("window.__h.活动文本()"), "使用说明");
+  // 返回列表不破坏筛选状态
+  assert.ok((await 页面文本()).includes("暂无已绑定对话"), "返回列表后保留原筛选状态");
+  assert.equal(异常们.length, 0);
+});
+
+test("C4 使用说明可离线：管理数据失败/无权限/零绑定时仍可打开", async () => {
+  for (const 场景 of [
+    { 总览模式: "server500", 应含: "加载失败" },
+    { 总览模式: "nonowner", 应含: "权限不足" },
+    { 总览模式: "notfound", 应含: "宿主不可用" },
+    { 条目们: [], 应含: "暂无绑定对话" },
+  ]) {
+    await 打开页({ 总览模式: 场景.总览模式, 条目们: 场景.条目们 });
+    await 等待条件("document.querySelector('.wb-root').innerText.includes(" + JSON.stringify(场景.应含) + ")", 5000, "页面状态 " + 场景.应含);
+    await 点按钮("打开使用说明", "document.querySelector('.wb-root')").catch(async () => { await 点按钮("使用说明", "document.querySelector('.wb-root')"); });
+    await 等待条件("!!window.__h.找弹窗('使用说明')", 3000, "离线说明");
+    const 说明 = await 求值("window.__h.找弹窗('使用说明').innerText");
+    assert.ok(说明.includes("握手"));
+    const 文案 = await 求值("window.__h.找弹窗('使用说明').querySelector('textarea').value");
+    assert.ok(文案.includes("handshake --json"));
+    await 点按钮("返回列表", "window.__h.找弹窗('使用说明')");
+    await 等待条件("window.__h.找弹窗('使用说明') === null", 3000);
+    assert.ok((await 页面文本()).includes(场景.应含), "关闭教程后保留原页面状态");
+  }
+  assert.equal(异常们.length, 0);
+});
+
+test("C5 旧版详情、配置查看、复制接入信息、旧版说明与新增绑定入口", async () => {
+  await 打开页();
+  await 等待列表();
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情') && window.__h.找弹窗('绑定详情').innerText.includes('绑定 ID')", 5000, "详情弹窗");
+  const 详情文本 = await 求值("window.__h.找弹窗('绑定详情').innerText");
+  for (const 词 of ["旧版文件队列", "未验证", "调用次数", "动态提问", "已限制", "配置来源", "旧版静态配置", "查看配置（只读）", "复制队列路径", "复制接入信息", "复制不会派单", "规划", "后续版本"]) {
+    assert.ok(详情文本.includes(词), "详情应包含：" + 词);
+  }
+  assert.ok(详情文本.includes(甲配置.queueDir));
+  assert.ok(详情文本.includes(甲配置.worktree));
+  assert.ok(详情文本.includes("waybill-a"));
+  assert.ok(!详情文本.includes("显示名"));
+  // 展开配置查看
+  await 求值("(function(){var d=window.__h.找弹窗('绑定详情'); var s=d.querySelector('details'); if(s) s.open=true; return true;})()");
+  const 配置文本 = await 求值("window.__h.找弹窗('绑定详情').querySelector('details').innerText");
+  assert.ok(配置文本.includes("pollMs") && 配置文本.includes("3000 ms"));
+  assert.ok(!配置文本.includes("secretToken") && !配置文本.includes("故障注入"));
+  // 复制队列路径
+  await 等待详情按钮("复制队列路径");
+  await 点按钮("复制队列路径", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("window.__h.找弹窗('绑定详情').innerText.includes('已复制队列路径')", 3000, "复制队列反馈");
+  assert.equal(await 读剪贴板(), 甲配置.queueDir);
+  // 复制接入信息（弹窗）
+  await 等待详情按钮("复制接入信息");
+  await 点按钮("复制接入信息", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("!!window.__h.找弹窗('复制接入信息')", 3000, "复制接入信息弹窗");
+  const 预览 = String(await 求值("window.__h.找弹窗('复制接入信息').querySelector('textarea').value")).replace(/\r\n/g, "\n");
+  assert.equal(预览, ["绑定 ID：waybill-a", "队列：" + 甲配置.queueDir, "工作树：" + 甲配置.worktree, "分支：main"].join("\n"));
+  assert.ok(!预览.includes(甲配置.sessionId));
+  await 点按钮("复制", "window.__h.找弹窗('复制接入信息')");
+  await 等待条件("window.__h.找弹窗('复制接入信息').innerText.includes('已复制接入信息')", 3000);
+  assert.equal(await 读剪贴板(), 预览);
+  // Esc 关闭复制弹窗，焦点归还详情中的按钮；再 Esc 关闭详情
+  await 发("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 }, sid);
+  await 发("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 }, sid);
+  await 等待条件("window.__h.找弹窗('复制接入信息') === null", 3000);
+  await 睡(80);
+  assert.equal(await 求值("window.__h.活动文本()"), "复制接入信息");
+  await 发("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 }, sid);
+  await 发("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 }, sid);
+  await 等待条件("window.__h.找弹窗('绑定详情') === null", 3000);
+  await 睡(80);
+  const 归焦文本 = String(await 求值("window.__h.活动文本()"));
+  assert.ok(归焦文本.indexOf("运单插件开发") === 0, "关闭详情后焦点应回到标题按钮，实际：" + 归焦文本.slice(0, 40));
+  // 旧版说明弹窗
+  await 点按钮("了解旧版队列", "document.querySelector('.wb-root')");
+  await 等待条件("!!window.__h.找弹窗('旧版文件队列')", 3000);
+  const 旧说明 = await 求值("window.__h.找弹窗('旧版文件队列').innerText");
+  assert.ok(旧说明.includes("无法核实谁有写入权限") && 旧说明.includes("不会自动迁移"));
+  await 点按钮("知道了", "window.__h.找弹窗('旧版文件队列')");
+  await 等待条件("window.__h.找弹窗('旧版文件队列') === null", 3000);
+  // 新增绑定入口明确提示暂不可用
+  await 点按钮("＋ 新增绑定", "document.querySelector('.wb-root')");
+  await 等待条件("!!window.__h.找弹窗('新增绑定')", 3000);
+  const 新增文本 = await 求值("window.__h.找弹窗('新增绑定').innerText");
+  assert.ok(新增文本.includes("暂不可用") && 新增文本.includes("后续版本"));
+  assert.equal(await 求值("window.__h.找弹窗('新增绑定').querySelectorAll('input, select, textarea').length"), 0, "不得提供看似可用的假表单");
+  await 点按钮("知道了", "window.__h.找弹窗('新增绑定')");
+  await 等待条件("window.__h.找弹窗('新增绑定') === null", 3000);
+  assert.equal(异常们.length, 0);
+});
+
+test("C6 P0-1 权限失效/绑定消失/同 ID 换目标：立即清除总览、详情、复制弹窗与复制文本", async () => {
+  // 场景 1：详情 + 复制弹窗打开时总览返回 403
+  await 打开页();
+  await 等待列表();
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 4000);
+  await 等待详情按钮("复制接入信息");
+  await 点按钮("复制接入信息", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("!!window.__h.找弹窗('复制接入信息')", 3000);
+  状态.总览模式 = "nonowner";
+  await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+  await 等待条件("document.querySelector('.wb-root').innerText.includes('权限不足')", 5000, "权限失效状态");
+  assert.equal(await 求值("Array.from(document.querySelectorAll('dialog.wb-dialog')).filter(function(d){return d.open}).length"), 0, "权限失效后所有受保护弹窗必须关闭");
+  const 文本 = await 页面文本();
+  assert.ok(!文本.includes(甲配置.queueDir) && !文本.includes("waybill-a") && !文本.includes("运单插件开发"), "权限失效后不得保留旧数据");
+  assert.equal(异常们.length, 0);
+
+  // 场景 2：弹窗打开后服务端移除绑定，刷新成功后旧内容销毁
+  await 打开页();
+  await 等待列表();
+  await 点行标题("waybill-b");
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 4000);
+  await 等待详情按钮("复制接入信息");
+  await 点按钮("复制接入信息", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("!!window.__h.找弹窗('复制接入信息')", 3000);
+  状态.条目们 = [条目("waybill-a", 甲配置)];
+  await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+  await 等待条件("document.querySelectorAll('tr[data-waybill-id]').length === 1", 5000);
+  await 等待条件("Array.from(document.querySelectorAll('dialog.wb-dialog')).filter(function(d){return d.open}).length === 0", 3000, "绑定消失后关闭弹窗");
+  const 文本2 = await 页面文本();
+  assert.ok(!文本2.includes(乙配置.queueDir) && !文本2.includes("文档校对"), "绑定消失后旧详情/复制内容不得保留");
+  assert.ok(文本2.includes("已关闭旧详情") || 文本2.includes("配置已变化"), "应提示详情已失效");
+
+  // 场景 3：同 ID 更换目标（queue/worktree 变化）→ 旧详情与复制内容销毁
+  await 打开页();
+  await 等待列表();
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 4000);
+  await 等待详情按钮("复制接入信息");
+  await 点按钮("复制接入信息", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("!!window.__h.找弹窗('复制接入信息')", 3000);
+  const 新配置 = 配置("jia-new");
+  状态.条目们 = [条目("waybill-a", 新配置), 条目("waybill-b", 乙配置)];
+  状态.标题[新配置.sessionId] = "运单插件开发";
+  await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+  await 等待条件("document.querySelectorAll('tr[data-waybill-id]').length === 2", 5000);
+  await 等待条件("Array.from(document.querySelectorAll('dialog.wb-dialog')).filter(function(d){return d.open}).length === 0", 3000, "同 ID 换目标后关闭弹窗");
+  const 文本3 = await 页面文本();
+  assert.ok(!文本3.includes(甲配置.queueDir), "旧队列不得残留");
+  assert.ok(文本3.includes("配置已变化"), "应提示绑定配置已变化");
+  // 再次打开详情看到新队列
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情') && window.__h.找弹窗('绑定详情').innerText.includes(" + JSON.stringify(新配置.queueDir) + ")", 5000);
+  assert.equal(异常们.length, 0);
+});
+
+test("C7 P0-1 慢总览迟到成功不得恢复权限失效数据；连续刷新、切换绑定、详情失权", async () => {
+  await 打开页();
+  await 等待列表();
+  // 场景 4：总览先发出并延迟成功；详情先返回 403 → 清空；迟到总览不得恢复列表
+  状态.延迟下一次总览 = 900;
+  await 点按钮("刷新", "document.querySelector('.wb-root')");
+  await 睡(80);
+  状态.详情模式 = "nonowner";
+  await 点行标题("waybill-a");
+  await 等待条件("document.querySelector('.wb-root').innerText.includes('权限不足')", 5000, "详情失权");
+  assert.equal(await 求值("Array.from(document.querySelectorAll('dialog.wb-dialog')).filter(function(d){return d.open}).length"), 0);
+  await 睡(1200);
+  const 文本 = await 页面文本();
+  assert.ok(文本.includes("权限不足"), "迟到的总览成功响应不得覆盖权限失效状态");
+  assert.ok(!文本.includes("运单插件开发") && !文本.includes("waybill-a"), "迟到响应不得恢复绑定列表");
+  // 恢复后重试正常
+  状态.详情模式 = "normal";
+  状态.总览模式 = "normal";
+  await 点按钮("重试", "document.querySelector('.wb-root')");
+  await 等待列表();
+  // 连续刷新：慢的旧数据不得覆盖新数据
+  状态.延迟下一次总览 = 900;
+  await 点按钮("刷新", "document.querySelector('.wb-root')");
+  await 睡(80);
+  状态.标题[甲配置.sessionId] = "新数据标题";
+  await 点按钮("刷新", "document.querySelector('.wb-root')");
+  await 等待条件("document.querySelector('table.wb-table') && document.querySelector('table.wb-table').innerText.includes('新数据标题')", 5000);
+  await 睡(1100);
+  const 文本2 = await 求值("document.querySelector('table.wb-table').innerText");
+  assert.ok(文本2.includes("新数据标题"), "慢的旧总览不得覆盖新状态");
+  // 切换绑定：A 详情延迟，关闭后打开 B，A 迟到响应不得覆盖 B
+  状态.详情延迟["/api/waybill/v1/bindings/waybill-a"] = 900;
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情') && window.__h.找弹窗('绑定详情').innerText.includes('正在加载详情')", 4000);
+  await 点按钮("关闭", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("window.__h.找弹窗('绑定详情') === null", 3000);
+  await 点行标题("waybill-b");
+  await 等待条件("!!window.__h.找弹窗('绑定详情') && window.__h.找弹窗('绑定详情').innerText.includes(" + JSON.stringify(乙配置.queueDir) + ")", 5000);
+  await 睡(1100);
+  const 详情现在 = await 求值("window.__h.找弹窗('绑定详情').innerText");
+  assert.ok(详情现在.includes(乙配置.queueDir) && 详情现在.includes("文档校对"), "A 的迟到详情不得覆盖 B");
+  assert.ok(!详情现在.includes(甲配置.queueDir));
+  assert.equal(异常们.length, 0);
+});
+
+test("C8 P0-2 浏览器身份寻址：128/129 字符、首尾空格、斜杠、中文、特殊属性名各自独立详情与复制", async () => {
+  const ids = ["a".repeat(128), "a".repeat(129), "alpha", " alpha ", "普通ID", "with/slash", "__proto__", "constructor", "toString"];
+  const 条目们 = ids.map((id, i) => {
+    const cfg = 配置("id-" + i, { expectedBranch: "branch-" + i });
+    return 条目(id, cfg);
+  });
+  const 标题 = {};
+  for (let i = 0; i < ids.length; i++) 标题[条目们[i].options.config.sessionId] = "标题" + i;
+  await 打开页({ 条目们, 标题 });
+  await 等待列表();
+  const 得IDs = await 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('tr[data-waybill-id]')).map(function(t){return t.getAttribute('data-waybill-id')}))");
+  assert.deepEqual(得IDs.slice().sort(), ids.slice().sort());
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    await 点行标题(id);
+    await 等待条件("!!window.__h.找弹窗('绑定详情') && window.__h.找弹窗('绑定详情').innerText.includes('标题" + i + "')", 5000, "详情 " + i);
+    const 详情 = await 求值("window.__h.找弹窗('绑定详情').innerText");
+    const cfg = 条目们[i].options.config;
+    assert.ok(详情.includes(cfg.queueDir), "详情队列应属于当前条目 " + i);
+    assert.ok(详情.includes(cfg.worktree), "详情工作树应属于当前条目 " + i);
+    assert.ok(详情.includes("branch-" + i));
+    // 复制接入信息预览必须包含该条目原始 ID 与字段
+    await 等待详情按钮("复制接入信息");
+  await 点按钮("复制接入信息", "window.__h.找弹窗('绑定详情')");
+    await 等待条件("!!window.__h.找弹窗('复制接入信息')", 3000);
+    const 预览 = String(await 求值("window.__h.找弹窗('复制接入信息').querySelector('textarea').value")).replace(/\r\n/g, "\n");
+    assert.ok(预览.includes("绑定 ID：" + id + "\n"), "预览应无损包含原始 ID：" + id.slice(0, 20));
+    assert.ok(预览.includes("队列：" + cfg.queueDir));
+    assert.ok(预览.includes("工作树：" + cfg.worktree));
+    await 点按钮("关闭", "window.__h.找弹窗('复制接入信息')");
+    await 等待条件("window.__h.找弹窗('复制接入信息') === null", 3000);
+    await 点按钮("关闭", "window.__h.找弹窗('绑定详情')");
+    await 等待条件("window.__h.找弹窗('绑定详情') === null", 3000);
+  }
+  assert.equal(异常们.length, 0);
+});
+
+test("C9 P1-3 异常响应不得误报零绑定；详情 ID 不符/缺字段报错；过期数据禁用操作", async () => {
+  for (const 模式 of ["malformed-empty", "malformed-bindings", "malformed-row", "badjson"]) {
+    await 打开页({ 总览模式: 模式 });
+    await 等待条件("document.querySelector('.wb-root').innerText.includes('返回格式异常')", 5000, "格式异常状态 " + 模式);
+    const 文本 = await 页面文本();
+    assert.ok(!文本.includes("暂无绑定对话"), "异常响应不得渲染为零绑定：" + 模式);
+    assert.ok(文本.includes("重试"));
+    await 点按钮("打开使用说明", "document.querySelector('.wb-root')");
+    await 等待条件("!!window.__h.找弹窗('使用说明')", 3000);
+    await 点按钮("返回列表", "window.__h.找弹窗('使用说明')");
+    await 等待条件("window.__h.找弹窗('使用说明') === null", 3000);
+  }
+  // 合法空列表仍为零绑定
+  await 打开页({ 条目们: [] });
+  await 等待条件("document.querySelector('.wb-root').innerText.includes('暂无绑定对话')", 5000);
+  // 详情格式异常（id 不符）
+  await 打开页({ 详情模式: "malformed-detail-id" });
+  await 等待列表();
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情') && window.__h.找弹窗('绑定详情').innerText.includes('详情加载失败')", 5000, "详情 id 不符");
+  assert.ok((await 求值("window.__h.找弹窗('绑定详情').innerText")).includes("数据格式异常"));
+  await 点按钮("关闭", "window.__h.找弹窗('绑定详情')");
+  // 详情缺必要字段
+  await 打开页({ 详情模式: "malformed-detail-missing" });
+  await 等待列表();
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情') && window.__h.找弹窗('绑定详情').innerText.includes('详情加载失败')", 5000, "详情缺字段");
+  // 刷新拿到异常响应：保留旧数据但标过期，禁用详情/复制
+  await 打开页();
+  await 等待列表();
+  状态.总览模式 = "malformed-empty";
+  await 点按钮("刷新", "document.querySelector('.wb-root')");
+  await 等待条件("document.querySelector('.wb-root').innerText.includes('刷新失败') && document.querySelector('.wb-root').innerText.includes('格式异常')", 5000, "过期横幅");
+  const 禁用 = await 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('tr[data-waybill-id] button')).map(function(b){return b.disabled}))");
+  assert.ok(禁用.length >= 2 && 禁用.every(Boolean), "数据过期时依赖数据的操作必须禁用");
+  await 点行标题("waybill-a").then(() => { throw new Error("过期数据不应能打开详情"); }).catch(() => {});
+  // 标题按钮已不是可点击按钮；改用 查看详情 禁用检查
+  状态.总览模式 = "normal";
+  await 点按钮("刷新", "document.querySelector('.wb-root')");
+  await 等待条件("!document.querySelector('.wb-root').innerText.includes('刷新失败')", 5000);
+  assert.equal(异常们.length, 0);
+});
+
+test("C10 复制失败时手动选择文本遵守相同边界；权限失效清除回退文本", async () => {
+  await 打开页();
+  await 等待列表();
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 4000);
+  // 模拟剪贴板与 execCommand 都失败
+  await 求值("Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: function(){ return Promise.reject(new Error('denied')); } } }); document.execCommand = function(){ return false; }; true");
+  await 等待详情按钮("复制队列路径");
+  await 点按钮("复制队列路径", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("!!window.__h.找弹窗('复制队列路径')", 3000, "回退复制弹窗");
+  await 睡(80);
+  const 弹窗文本 = await 求值("window.__h.找弹窗('复制队列路径').innerText");
+  assert.ok(弹窗文本.includes("复制失败，请手动复制选中文字"));
+  assert.equal(String(await 求值("window.__h.找弹窗('复制队列路径').querySelector('textarea').value")), 甲配置.queueDir);
+  const 选中 = await 求值("(function(){var d=window.__h.找弹窗('复制队列路径'); var ta=d.querySelector('textarea'); return document.activeElement===ta && ta.selectionStart===0 && ta.selectionEnd===ta.value.length;})()");
+  assert.equal(选中, true, "复制失败后应聚焦并全选手动选择文本");
+  // 详情内复制接入信息弹窗同样处理
+  await 点按钮("关闭", "window.__h.找弹窗('复制队列路径')");
+  await 等待条件("window.__h.找弹窗('复制队列路径') === null", 3000);
+  await 等待详情按钮("复制接入信息");
+  await 点按钮("复制接入信息", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("!!window.__h.找弹窗('复制接入信息')", 3000);
+  await 点按钮("复制", "window.__h.找弹窗('复制接入信息')");
+  await 等待条件("window.__h.找弹窗('复制接入信息').innerText.includes('复制失败')", 3000);
+  const 弹窗2 = await 求值("window.__h.找弹窗('复制接入信息').innerText");
+  assert.ok(弹窗2.includes("请在上方文本框内全选后手动复制"));
+  // 权限失效 → 手动选择文本同样清除
+  状态.总览模式 = "nonowner";
+  await 点按钮("刷新", "document.querySelector('.wb-root')").catch(() => {});
+  // 详情弹窗是模态，无法点主页面刷新按钮；改用触发轮询/直接通过 visibilitychange 触发刷新
+  await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+  await 等待条件("document.querySelector('.wb-root').innerText.includes('权限不足')", 5000, "复制失败回退后权限失效");
+  assert.equal(await 求值("Array.from(document.querySelectorAll('dialog.wb-dialog')).filter(function(d){return d.open}).length"), 0);
+  assert.equal(await 求值("document.querySelectorAll('textarea').length"), 0, "权限失效后手动选择文本区也必须清除");
+  assert.equal(异常们.length, 0);
+});
+
+test("C11 错误状态、重试恢复、刷新失败保留上次数据并标过期、指南可用", async () => {
+  for (const [模式, 标题] of [["nonowner", "权限不足"], ["notfound", "宿主不可用"], ["network", "宿主不可用"], ["server500", "加载失败"]]) {
+    await 打开页({ 总览模式: 模式 });
+    await 等待条件("document.querySelector('.wb-root').innerText.includes(" + JSON.stringify(标题) + ")", 6000, "错误状态 " + 模式);
+    const 文本 = await 页面文本();
+    assert.ok(!文本.includes("暂无绑定对话"), "错误不得渲染为空列表");
+    assert.ok(文本.includes("重试"));
+    状态.总览模式 = "normal";
+    await 点按钮("重试", "document.querySelector('.wb-root')");
+    await 等待列表();
+  }
+  // 刷新失败保留上次数据、标过期并禁止详情
+  状态.总览模式 = "server500";
+  await 点按钮("刷新", "document.querySelector('.wb-root')");
+  await 等待条件("document.querySelector('.wb-root').innerText.includes('刷新失败，显示的是上次成功数据')", 5000);
+  const 禁用 = await 求值("Array.from(document.querySelectorAll('tr[data-waybill-id] button')).every(function(b){return b.disabled})");
+  assert.equal(禁用, true);
+  状态.总览模式 = "normal";
+  await 点按钮("刷新", "document.querySelector('.wb-root')");
+  await 等待条件("!document.querySelector('.wb-root').innerText.includes('刷新失败')", 5000);
+  assert.equal(异常们.length, 0);
+});
+
+test("C12 手动刷新、可见时轮询、隐藏停止、恢复可见立即刷新、慢响应不覆盖新状态", async () => {
+  await 打开页();
+  await 等待列表();
+  // 手动刷新看到服务端变化
+  状态.标题[甲配置.sessionId] = "刷新后的标题";
+  await 点按钮("刷新", "document.querySelector('.wb-root')");
+  await 等待条件("document.querySelector('table.wb-table').innerText.includes('刷新后的标题')", 5000);
+  // 隐藏不轮询
+  await 求值("Object.defineProperty(document, 'visibilityState', { configurable: true, get: function(){ return 'hidden'; } }); document.dispatchEvent(new Event('visibilitychange')); true");
+  const 隐前 = 状态.计数.overview;
+  await 睡(5300);
+  assert.equal(状态.计数.overview, 隐前, "隐藏期间不应轮询");
+  // 恢复可见立即刷新 + 轮询
+  await 求值("Object.defineProperty(document, 'visibilityState', { configurable: true, get: function(){ return 'visible'; } }); document.dispatchEvent(new Event('visibilitychange')); true");
+  await 睡(300);
+  assert.ok(状态.计数.overview >= 隐前 + 1, "恢复可见应立即刷新");
+  const 后 = 状态.计数.overview;
+  await 睡(5300);
+  assert.ok(状态.计数.overview >= 后 + 1, "可见时定时轮询应触发");
+  // 慢响应不覆盖新状态
+  状态.延迟下一次总览 = 900;
+  await 点按钮("刷新", "document.querySelector('.wb-root')");
+  await 睡(80);
+  状态.标题[甲配置.sessionId] = "新响应标题";
+  await 点按钮("刷新", "document.querySelector('.wb-root')");
+  await 等待条件("document.querySelector('table.wb-table').innerText.includes('新响应标题')", 5000);
+  状态.标题[甲配置.sessionId] = "慢响应标题";
+  await 睡(900);
+  const 文本 = await 求值("document.querySelector('table.wb-table') ? document.querySelector('table.wb-table').innerText : ''");
+  assert.ok(文本.includes("新响应标题"), "慢的旧响应不得覆盖新状态");
+  assert.equal(异常们.length, 0);
+});
+
+test("C13 窄屏单列/表格行布局、深浅主题、截图证据", async () => {
+  await 打开页();
+  await 等待列表();
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 4000);
+  await 点按钮("关闭", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("window.__h.找弹窗('绑定详情') === null", 3000);
+  const 浅色 = await 求值JSON("JSON.stringify({ 文本: getComputedStyle(document.querySelector('.wb-root')).color, 卡: getComputedStyle(document.querySelector('.wb-box')).backgroundColor })");
+  const 浅色文件 = await 截图("01-light.png");
+  await 求值("document.body.setAttribute('data-ds-dark-theme','1'); true");
+  await 睡(120);
+  const 深色 = await 求值JSON("JSON.stringify({ 文本: getComputedStyle(document.querySelector('.wb-root')).color, 卡: getComputedStyle(document.querySelector('.wb-box')).backgroundColor })");
+  const 深色文件 = await 截图("02-dark.png");
+  assert.notEqual(浅色.卡, 深色.卡, "深色主题应改变表面颜色");
+  await 求值("document.body.removeAttribute('data-ds-dark-theme'); true");
+  await 发("Emulation.setDeviceMetricsOverride", { width: 480, height: 900, deviceScaleFactor: 1, mobile: false }, sid);
+  await 睡(220);
+  const 布局 = await 求值JSON("JSON.stringify((function(){var tr=window.__h.行('waybill-a');var rect=tr.getBoundingClientRect();return { 宽: window.innerWidth, 行宽: rect.width, 横向溢出: document.documentElement.scrollWidth > window.innerWidth + 1 };})())");
+  assert.equal(布局.宽, 480);
+  assert.equal(布局.横向溢出, false);
+  assert.ok(布局.行宽 <= 480);
+  const 窄屏文件 = await 截图("03-narrow.png");
+  // 窄屏打开使用说明
+  await 点按钮("使用说明", "document.querySelector('.wb-root')");
+  await 等待条件("!!window.__h.找弹窗('使用说明')", 3000);
+  const 说明溢出 = await 求值("document.documentElement.scrollWidth > window.innerWidth + 1");
+  assert.equal(说明溢出, false);
+  await 点按钮("返回列表", "window.__h.找弹窗('使用说明')");
+  await 发("Emulation.clearDeviceMetricsOverride", {}, sid);
+  console.log("SCREENSHOTS=" + JSON.stringify({ 浅色文件, 深色文件, 窄屏文件 }));
+  assert.equal(异常们.length, 0);
+});
+
+test("C14 卸载中止在途请求、停止轮询、重新挂载；切换绑定不串数据；无未捕获异常", async () => {
+  await 打开页();
+  await 等待列表();
+  状态.详情延迟["/api/waybill/v1/bindings/waybill-a"] = 900;
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 4000);
+  await 睡(120);
+  const 总览前 = 状态.计数.overview;
+  await 求值("window.__harness.卸载(); true");
+  await 等待条件("document.querySelector('.wb-root') === null", 3000, "卸载后 DOM 移除");
+  await 睡(300);
+  assert.ok(状态.详情中止 >= 1, "卸载应中止在途详情请求");
+  await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+  await 睡(5300);
+  assert.equal(状态.计数.overview, 总览前, "卸载后不应继续轮询");
+  // 重新挂载
+  await 求值("window.__harness.挂载(); true");
+  await 等待列表();
+  assert.ok(状态.计数.overview >= 总览前 + 1);
+  // 模拟 slots 缺失不抛错
+  const 不抛 = await 求值("(function(){try{ window.__harness.mod.apply({}); return true; }catch(e){ return false; }})()");
+  assert.equal(不抛, true);
+  await 求值("window.__harness.卸载(); true");
+  await 睡(100);
+  assert.equal(异常们.length, 0);
+});
+
+test("C15 剪贴板异步写入挂起期间失权：不尝试备用复制、不恢复旧弹窗（模拟剪贴板验证实际调用）", async () => {
+  await 打开页();
+  await 等待列表();
+  await 安装模拟剪贴板();
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 4000);
+  await 等待详情按钮("复制队列路径");
+  await 点按钮("复制队列路径", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("window.__clip && window.__clip.writes.length === 1", 3000, "模拟剪贴板收到队列路径写入");
+  assert.equal(String(await 求值("window.__clip.writes[0]")), 甲配置.queueDir);
+  await 求值("window.__clip.resolves[0](); true");
+  await 等待条件("window.__h.找弹窗('绑定详情').innerText.includes('已复制队列路径')", 3000);
+  assert.equal(await 求值("window.__clip.execs.length"), 0, "正常写入不应走备用复制");
+
+  await 等待详情按钮("复制接入信息");
+  await 点按钮("复制接入信息", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("!!window.__h.找弹窗('复制接入信息')", 3000);
+  const 预期预览 = ["绑定 ID：waybill-a", "队列：" + 甲配置.queueDir, "工作树：" + 甲配置.worktree, "分支：main"].join("\n");
+  await 点按钮("复制", "window.__h.找弹窗('复制接入信息')");
+  await 等待条件("window.__clip.writes.length === 2", 3000, "接入信息写入挂起");
+  assert.equal(String(await 求值("window.__clip.writes[1]")).replace(/\r\n/g, "\n"), 预期预览);
+  状态.总览模式 = "trunc403";
+  await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+  await 等待条件("document.querySelector('.wb-root').innerText.includes('权限不足')", 4000, "剪贴板挂起期间 403 头断流失权");
+  assert.equal(await 求值("Array.from(document.querySelectorAll('dialog.wb-dialog')).filter(function(d){return d.open}).length"), 0, "失权后关系详情与复制弹窗");
+  assert.equal(await 求值("window.__clip.writes.length"), 2, "失权后不得再发起剪贴板写入");
+  assert.equal(await 求值("window.__clip.execs.length"), 0, "失权后不得尝试备用复制");
+  await 求值("window.__clip.rejects[1](new Error('denied')); true");
+  await 睡(180);
+  assert.equal(await 求值("window.__clip.execs.length"), 0, "挂起写入在失权后失败时不得回退到 execCommand");
+  assert.equal(await 求值("window.__clip.writes.length"), 2, "挂起写入失败后不得再次发起旧内容复制");
+  assert.equal(await 求值("document.querySelectorAll('textarea').length"), 0, "失权后不得恢复手动复制文本区或旧弹窗");
+  const 失权后文本 = await 页面文本();
+  assert.ok(!失权后文本.includes(甲配置.queueDir) && !失权后文本.includes("运单插件开发") && !失权后文本.includes("waybill-a"));
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), [], "不应产生未处理异常");
+  assert.equal(异常们.length, 0);
+
+  // 详情内直接复制队列路径：同样是挂起写入 + 失权后失败，不得备用复制或打开旧弹窗
+  await 打开页();
+  await 等待列表();
+  await 安装模拟剪贴板();
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 4000);
+  await 等待详情按钮("复制队列路径");
+  await 点按钮("复制队列路径", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("window.__clip.writes.length === 1", 3000);
+  assert.equal(String(await 求值("window.__clip.writes[0]")), 甲配置.queueDir);
+  状态.总览模式 = "trunc401";
+  await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+  await 等待条件("document.querySelector('.wb-root').innerText.includes('权限不足')", 4000, "直接复制挂起期间 401 失权");
+  assert.equal(await 求值("window.__clip.execs.length"), 0);
+  await 求值("window.__clip.rejects[0](new Error('denied')); true");
+  await 睡(180);
+  assert.equal(await 求值("window.__clip.execs.length"), 0, "失权后直接复制失败不得备用复制");
+  assert.equal(await 求值("window.__clip.writes.length"), 1);
+  assert.equal(await 求值("window.__h.找弹窗('复制队列路径') === null"), true, "失权后不得打开旧内容手动复制弹窗");
+  assert.equal(await 求值("document.querySelectorAll('textarea').length"), 0);
+  assert.ok(!(await 页面文本()).includes(甲配置.queueDir));
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+  assert.equal(异常们.length, 0);
+});
+
+
+test("C24 使用说明同步可选拆单技巧：文案、离线可读与握手指令复制不变", async () => {
+  const 预期握手 = 公开握手文案;
+  const 关键词们 = [
+    "派单技巧（可选）",
+    "让外部智能体分步派单",
+    "建议每次只派一个可以独立验收的目标",
+    "紧密相关的修改和测试可以同单交付",
+    "比如先修复解绑后仍显示旧信息的问题，连同回归测试一起验收，再调整列表布局",
+    "需要一起改才能验证的内容也可以合在一单",
+    "这只是可选技巧，不增加强制限制",
+    "请先拆分任务，这次只派第一项。验收后告诉我结果，等我确认再继续。",
+  ];
+  const 校验说明文字 = async () => {
+    const 说明 = await 求值("window.__h.找弹窗('使用说明').innerText");
+    const 第三节 = await 求值("(function(){var t=window.__h.找弹窗('使用说明').innerText;var a=t.indexOf('3　回到外部智能体派单');var b=t.indexOf('4　解绑和换绑');return a>=0 && b>a ? t.slice(a,b) : '';})()");
+    assert.ok(第三节.includes("派单技巧（可选）"), "拆单技巧应位于第 3 节");
+    for (const 词 of 关键词们) assert.ok(说明.includes(词), "教程应包含新增文案：" + 词);
+    const 文案 = await 求值("window.__h.找弹窗('使用说明').querySelector('textarea').value");
+    assert.equal(文案.replace(/\r\n/g, "\n"), 预期握手, "握手指令必须保持原文不变");
+  };
+
+  // 正常页面：新增文案 + 原有复制行为与请求边界
+  await 打开页();
+  await 等待列表();
+  await 打开使用说明();
+  await 校验说明文字();
+  const 前总览 = 状态.计数.overview;
+  const 前详情 = 状态.计数.detail;
+  const 前标题查询 = 状态.标题查询.length;
+  await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
+  await 等待条件("window.__h.找弹窗('使用说明').innerText.includes('已复制握手指令')", 3000, "握手指令复制反馈");
+  assert.equal(await 读剪贴板(), 预期握手, "复制内容必须保持原握手指令");
+  assert.equal(状态.计数.overview, 前总览, "复制握手指令不得发起总览请求");
+  assert.equal(状态.计数.detail, 前详情, "复制握手指令不得发起详情请求");
+  assert.equal(状态.标题查询.length, 前标题查询, "复制握手指令不得发起标题或握手请求");
+  assert.equal(异常们.length, 0);
+
+  // 离线/无权限/零绑定：仍可阅读新增文案并复制同一握手指令
+  for (const 场景 of [
+    { 选项: { 总览模式: "server500" }, 等待文本: "加载失败" },
+    { 选项: { 总览模式: "nonowner" }, 等待文本: "权限不足" },
+    { 选项: { 总览模式: "notfound" }, 等待文本: "宿主不可用" },
+    { 选项: { 条目们: [] }, 等待文本: "暂无绑定对话" },
+  ]) {
+    await 打开页(场景.选项);
+    await 等待条件("document.querySelector('.wb-root').innerText.includes(" + JSON.stringify(场景.等待文本) + ")", 5000, "离线状态 " + 场景.等待文本);
+    await 打开使用说明();
+    await 校验说明文字();
+    const 前总览离线 = 状态.计数.overview;
+    const 前详情离线 = 状态.计数.detail;
+    await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
+    await 等待条件("window.__h.找弹窗('使用说明').innerText.includes('已复制握手指令')", 3000, "离线握手指令复制反馈");
+    assert.equal(await 读剪贴板(), 预期握手, "离线复制内容必须保持原握手指令");
+    assert.equal(状态.计数.overview, 前总览离线, "离线复制不得发起总览请求");
+    assert.equal(状态.计数.detail, 前详情离线, "离线复制不得发起详情请求");
+    await 点按钮("返回列表", "window.__h.找弹窗('使用说明')");
+    await 等待条件("window.__h.找弹窗('使用说明') === null", 3000);
+    assert.ok((await 页面文本()).includes(场景.等待文本), "关闭教程后保留原页面状态");
+  }
+  assert.equal(异常们.length, 0);
+});
+
+
+test("C23 标题按钮边界与焦点框：五种宽度、长短标题换行、点击与键盘打开详情", async () => {
+  const 原标题 = { 甲: 状态.标题[甲配置.sessionId], 乙: 状态.标题[乙配置.sessionId] };
+  status: {
+    const 长标题 = {
+      [甲配置.sessionId]: "超长中文标题".repeat(18),
+      [乙配置.sessionId]: "VeryLongUnbrokenEnglishTitleWord".repeat(8),
+    };
+    try {
+      await 打开页({ 标题: 长标题 });
+      await 等待列表();
+      await 等待条件("document.querySelector('.wb-table').innerText.includes('超长中文标题') && document.querySelector('.wb-table').innerText.includes('VeryLongUnbrokenEnglishTitleWord')", 4000, "长标题渲染");
+
+      // 键盘聚焦到第一个标题按钮，后续多宽度复测同一焦点有效性
+      await 求值("document.activeElement && document.activeElement.blur ? document.activeElement.blur() : true; true");
+      let 已聚焦 = false;
+      for (let 次 = 0; 次 < 30; 次++) {
+        await 发("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 }, sid);
+        await 发("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 }, sid);
+        if (await 求值("!!(document.activeElement && document.activeElement.classList && document.activeElement.classList.contains('wb-title-btn'))")) { 已聚焦 = true; break; }
+      }
+      assert.equal(已聚焦, true, "Tab 应可聚焦到绑定标题按钮");
+
+      const 宽度们 = [360, 480, 810, 811, 1180];
+      for (const 宽 of 宽度们) {
+        await 发("Emulation.setDeviceMetricsOverride", { width: 宽, height: 900, deviceScaleFactor: 1, mobile: false }, sid);
+        await 等待条件("window.innerWidth === " + 宽, 2000, "视口宽度 " + 宽);
+        await 求值("new Promise(function(r){requestAnimationFrame(function(){requestAnimationFrame(function(){r(true);});});})");
+        const 测量 = await 求值JSON("JSON.stringify((function(){var 行A=window.__h.行('waybill-a'),行B=window.__h.行('waybill-b');function 量(tr){var tds=Array.from(tr.querySelectorAll('td'));var td=tds[0];var btn=td.querySelector('button.wb-title-btn');var text=btn.querySelector('.wb-title-text');var br=btn.getBoundingClientRect(),cr=td.getBoundingClientRect(),rr=tr.getBoundingClientRect();var others=tds.slice(1).map(function(x){return x.getBoundingClientRect();});var overlaps=others.some(function(o){return !(br.right<=o.left+0.5||br.left>=o.right-0.5||br.bottom<=o.top+0.5||br.top>=o.bottom-0.5);});var cs=getComputedStyle(btn);var trRect=text.getBoundingClientRect();return {btn:{left:br.left,right:br.right,top:br.top,bottom:br.bottom,width:br.width,height:br.height},td:{left:cr.left,right:cr.right,top:cr.top,bottom:cr.bottom,width:cr.width,height:cr.height},row:{left:rr.left,right:rr.right,top:rr.top,bottom:rr.bottom},btnScrollWidth:btn.scrollWidth,btnClientWidth:btn.clientWidth,textScrollWidth:text.scrollWidth,textClientWidth:text.clientWidth,textRect:{left:trRect.left,right:trRect.right,width:trRect.width,height:trRect.height},boxSizing:cs.boxSizing,paddingLeft:parseFloat(cs.paddingLeft)||0,paddingRight:parseFloat(cs.paddingRight)||0,borderLeftWidth:parseFloat(cs.borderLeftWidth)||0,borderRightWidth:parseFloat(cs.borderRightWidth)||0,outlineStyle:cs.outlineStyle,outlineWidth:parseFloat(cs.outlineWidth)||0,outlineOffset:parseFloat(cs.outlineOffset)||0,focusVisible:btn.matches(':focus-visible'),active:document.activeElement===btn,overlapsOthers:overlaps};}var box=document.querySelector('.wb-box').getBoundingClientRect();var head=document.querySelector('.wb-table thead');return {width:window.innerWidth,overflow:document.documentElement.scrollWidth>window.innerWidth+1,box:{left:box.left,right:box.right,top:box.top,bottom:box.bottom},theadDisplay:head?getComputedStyle(head).display:'',a:量(行A),b:量(行B)};})())");
+        assert.equal(测量.width, 宽);
+        assert.equal(测量.overflow, false, "页面不应出现水平溢出：" + 宽);
+        if (宽 <= 810) assert.equal(测量.theadDisplay, "none", "窄屏应进入卡片布局：" + 宽);
+        else assert.notEqual(测量.theadDisplay, "none", "桌面宽度应保留表头布局：" + 宽);
+
+        for (const [名, 项] of [["waybill-a", 测量.a], ["waybill-b", 测量.b]]) {
+          assert.ok(项.btn.left >= 项.td.left - 0.5, 宽 + " " + 名 + " 按钮左边界超出单元格");
+          assert.ok(项.btn.right <= 项.td.right + 0.5, 宽 + " " + 名 + " 按钮右边界超出单元格");
+          assert.ok(项.btn.top >= 项.td.top - 0.5 && 项.btn.bottom <= 项.td.bottom + 0.5, 宽 + " " + 名 + " 按钮垂直超出单元格");
+          assert.ok(项.btn.left >= 测量.box.left && 项.btn.right <= 测量.box.right, 宽 + " " + 名 + " 按钮超出卡片");
+          assert.equal(项.boxSizing, "border-box", 宽 + " " + 名 + " 按钮应为 border-box");
+          assert.equal(项.paddingLeft, 0, 宽 + " " + 名 + " 标题按钮不应叠加通用左内边距");
+          assert.equal(项.paddingRight, 0, 宽 + " " + 名 + " 标题按钮不应叠加通用右内边距");
+          assert.equal(项.borderLeftWidth, 0, 宽 + " " + 名 + " 标题按钮不应叠加通用边框");
+          assert.equal(项.borderRightWidth, 0, 宽 + " " + 名 + " 标题按钮不应叠加通用边框");
+          assert.ok(项.btnScrollWidth <= 项.btnClientWidth + 1, 宽 + " " + 名 + " 标题按钮内部横向溢出");
+          assert.ok(项.textScrollWidth <= 项.textClientWidth + 1, 宽 + " " + 名 + " 标题文本横向溢出");
+          assert.ok(项.textRect.right <= 项.btn.right + 0.5, 宽 + " " + 名 + " 标题文本超出按钮");
+          assert.ok(项.btn.height > 48, 宽 + " " + 名 + " 长标题应正常换行并撑开高度：" + 项.btn.height);
+          assert.equal(项.overlapsOthers, false, 宽 + " " + 名 + " 标题内容不应遮挡其他单元格");
+        }
+
+        assert.equal(测量.a.focusVisible, true, 宽 + " 片段焦点应匹配 :focus-visible");
+        assert.equal(测量.a.active, true, 宽 + " 应保持标题按钮键盘焦点");
+        assert.notEqual(测量.a.outlineStyle, "none", 宽 + " 应显示焦点框");
+        assert.equal(测量.a.outlineWidth, 3, 宽 + " 焦点框宽度");
+        assert.equal(测量.a.outlineOffset, 2, 宽 + " 焦点框偏移");
+        const 焦点外扩 = 测量.a.outlineWidth + 测量.a.outlineOffset;
+        assert.ok(测量.a.btn.left - 焦点外扩 >= 测量.box.left - 0.5, 宽 + " 焦点框左侧被裁切");
+        assert.ok(测量.a.btn.right + 焦点外扩 <= 测量.box.right + 0.5, 宽 + " 焦点框右侧被裁切");
+        assert.ok(测量.a.btn.top - 焦点外扩 >= 测量.box.top - 0.5, 宽 + " 焦点框顶部被裁切");
+        assert.ok(测量.a.btn.bottom + 焦点外扩 <= 测量.box.bottom + 0.5, 宽 + " 焦点框底部被裁切");
+      }
+
+      // 键盘 Enter 打开详情
+      await 发("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", text: "\r", unmodifiedText: "\r", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }, sid);
+      await 发("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }, sid);
+      await 等待条件("!!window.__h.找弹窗('绑定详情')", 4000, "键盘打开详情");
+      await 点按钮("关闭", "window.__h.找弹窗('绑定详情')");
+      await 等待条件("window.__h.找弹窗('绑定详情') === null", 3000);
+
+      // 鼠标点击打开另一行详情
+      await 点行标题("waybill-b");
+      await 等待条件("!!window.__h.找弹窗('绑定详情') && window.__h.找弹窗('绑定详情').innerText.includes('绑定 ID')", 4000, "点击打开详情");
+      await 点按钮("关闭", "window.__h.找弹窗('绑定详情')");
+      await 等待条件("window.__h.找弹窗('绑定详情') === null", 3000);
+      assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+      assert.equal(异常们.length, 0);
+    } finally {
+      状态.标题[甲配置.sessionId] = 原标题.甲;
+      状态.标题[乙配置.sessionId] = 原标题.乙;
+      try { await 发("Emulation.clearDeviceMetricsOverride", {}, sid); } catch (e) {}
+      求值("Array.from(document.querySelectorAll('dialog.wb-dialog')).forEach(function(d){ if(d.open) d.close(); }); true").catch(function(){});
+      await 睡(120);
+    }
+  }
+});
+
+
+test("C22 说明页公开握手指令复制不被后台刷新失败取消", async () => {
+  const 场景们 = [
+    { 模式: "nonowner", 等待说明: "权限不足" },
+    { 模式: "server500", 等待说明: "刷新失败" },
+    { 模式: "network", 等待说明: "无法连接宿主管理服务" },
+  ];
+  for (const 场景 of 场景们) {
+    const 刷新条件 = 场景.模式 === "nonowner"
+      ? "document.querySelector('.wb-root').innerText.includes('权限不足')"
+      : 场景.模式 === "network"
+        ? "document.querySelector('.wb-root').innerText.includes('刷新失败') && document.querySelector('.wb-root').innerText.includes('无法连接宿主管理服务')"
+        : "document.querySelector('.wb-root').innerText.includes('刷新失败')";
+
+    // 当前公开复制写入成功：后台刷新失败不得阻止成功反馈
+    await 打开页();
+    await 等待列表();
+    await 安装模拟剪贴板();
+    await 打开使用说明();
+    await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
+    await 等待条件("window.__clip.writes.length === 1", 3000, "握手指令写入挂起");
+    const 前计数 = 状态.计数.overview;
+    状态.总览模式 = 场景.模式;
+    await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+    await 等待条件(刷新条件, 5000, "后台刷新失败已处理：" + 场景.模式);
+    assert.ok(状态.计数.overview > 前计数);
+    assert.equal(await 求值("!!window.__h.找弹窗('使用说明')"), true, "后台失败不得关闭使用说明");
+    await 求值("window.__clip.resolves[0](); true");
+    await 等待条件("window.__h.找弹窗('使用说明').innerText.includes('已复制握手指令')", 3000, "后台失败后公开复制仍显示成功");
+    await 睡(120);
+    assert.equal(await 求值("window.__clip.execs.length"), 0);
+    assert.equal(await 求值("window.__clip.writes.length"), 1);
+    assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+    assert.equal(异常们.length, 0);
+
+    // 首次公开复制成功，第二次挂起；后台刷新失败后第二次写入失败仍应触发备用复制与失败提示
+    await 打开页();
+    await 等待列表();
+    await 安装模拟剪贴板();
+    await 打开使用说明();
+    await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
+    await 等待条件("window.__clip.writes.length === 1", 3000);
+    await 求值("window.__clip.resolves[0](); true");
+    await 等待条件("window.__h.找弹窗('使用说明').innerText.includes('已复制握手指令')", 3000, "首次公开复制成功");
+    await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
+    await 等待条件("window.__clip.writes.length === 2", 3000, "第二次公开复制挂起");
+    const 前计数2 = 状态.计数.overview;
+    状态.总览模式 = 场景.模式;
+    await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+    await 等待条件(刷新条件, 5000, "后台刷新失败已处理：" + 场景.模式);
+    assert.ok(状态.计数.overview > 前计数2);
+    assert.equal(await 求值("!!window.__h.找弹窗('使用说明')"), true);
+    await 求值("window.__clip.rejects[1](new Error('second denied')); true");
+    await 等待条件("window.__h.找弹窗('使用说明').innerText.includes('请手动复制选中文字')", 3000, "后台失败后当前公开复制失败仍回退手动提示");
+    await 睡(120);
+    const 说明文本 = await 求值("window.__h.找弹窗('使用说明').innerText");
+    assert.ok(!说明文本.includes("已复制握手指令"), "失败回退应替换上次成功提示");
+    assert.equal(await 求值("window.__clip.execs.length"), 1, "后台失败不得阻止当前公开复制失败触发一次备用复制");
+    assert.equal(await 求值("window.__clip.writes.length"), 2);
+    assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+    assert.equal(异常们.length, 0);
+  }
+});
+
+
+test("C20 使用说明握手指令复制纳入操作失效：连续/关闭重开/切换详情/卸载", async () => {
+  // 1) 连续复制：新复制成功后，旧写入迟到失败不得改回手动提示或触发备用复制
+  await 打开页();
+  await 安装模拟剪贴板();
+  await 打开使用说明();
+  const 握手文本 = String(await 求值("window.__h.找弹窗('使用说明').querySelector('textarea').value"));
+  await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
+  await 等待条件("window.__clip.writes.length === 1", 3000, "首次握手指令写入挂起");
+  assert.equal(String(await 求值("window.__clip.writes[0]")).replace(/\r\n/g, "\n"), 握手文本.replace(/\r\n/g, "\n"));
+  await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
+  await 等待条件("window.__clip.writes.length === 2", 3000, "第二次握手指令写入挂起");
+  await 求值("window.__clip.resolves[1](); true");
+  await 等待条件("window.__h.找弹窗('使用说明').innerText.includes('已复制握手指令')", 3000, "新握手指令复制成功");
+  await 求值("window.__clip.rejects[0](new Error('old denied')); true");
+  await 睡(180);
+  assert.equal(await 求值("window.__clip.execs.length"), 0, "旧握手指令失败不得触发备用复制");
+  assert.equal(await 求值("window.__clip.writes.length"), 2);
+  const 说明1 = await 求值("window.__h.找弹窗('使用说明').innerText");
+  assert.ok(说明1.includes("已复制握手指令") && !说明1.includes("请手动复制选中文字"), "旧失败不得覆盖新成功提示");
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+  assert.equal(异常们.length, 0);
+
+  // 2) 连续复制反向顺序：新失败后，旧成功不得把手动提示改成成功
+  await 打开页();
+  await 安装模拟剪贴板();
+  await 打开使用说明();
+  await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
+  await 等待条件("window.__clip.writes.length === 1", 3000);
+  await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
+  await 等待条件("window.__clip.writes.length === 2", 3000);
+  await 求值("window.__clip.rejects[1](new Error('new denied')); true");
+  await 等待条件("window.__h.找弹窗('使用说明').innerText.includes('请手动复制选中文字')", 3000, "新握手指令失败回退");
+  assert.equal(await 求值("window.__clip.execs.length"), 1, "当前有效握手指令失败应尝试一次备用复制");
+  await 求值("window.__clip.resolves[0](); true");
+  await 睡(180);
+  const 说明2 = await 求值("window.__h.找弹窗('使用说明').innerText");
+  assert.ok(说明2.includes("请手动复制选中文字") && !说明2.includes("已复制握手指令"), "旧成功不得覆盖新失败提示");
+  assert.equal(await 求值("window.__clip.execs.length"), 1);
+  assert.equal(await 求值("window.__clip.writes.length"), 2);
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+  assert.equal(异常们.length, 0);
+
+  // 3) 关闭说明后重新打开：旧失败不得触发备用复制或更新提示
+  await 打开页();
+  await 安装模拟剪贴板();
+  await 打开使用说明();
+  await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
+  await 等待条件("window.__clip.writes.length === 1", 3000);
+  await 点按钮("返回列表", "window.__h.找弹窗('使用说明')");
+  await 等待条件("window.__h.找弹窗('使用说明') === null", 3000);
+  await 打开使用说明();
+  await 求值("window.__clip.rejects[0](new Error('old denied')); true");
+  await 睡(180);
+  assert.equal(await 求值("window.__clip.execs.length"), 0, "关闭重开后旧握手指令失败不得备用复制");
+  const 说明3 = await 求值("window.__h.找弹窗('使用说明').innerText");
+  assert.ok(!说明3.includes("请手动复制选中文字") && !说明3.includes("已复制握手指令"));
+  assert.equal(await 求值("window.__clip.writes.length"), 1);
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+  assert.equal(异常们.length, 0);
+
+  // 4) 关闭说明后重新打开：旧成功不得更新提示
+  await 打开页();
+  await 安装模拟剪贴板();
+  await 打开使用说明();
+  await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
+  await 等待条件("window.__clip.writes.length === 1", 3000);
+  await 点按钮("返回列表", "window.__h.找弹窗('使用说明')");
+  await 等待条件("window.__h.找弹窗('使用说明') === null", 3000);
+  await 打开使用说明();
+  await 求值("window.__clip.resolves[0](); true");
+  await 睡(180);
+  assert.equal(await 求值("window.__clip.execs.length"), 0);
+  const 说明4 = await 求值("window.__h.找弹窗('使用说明').innerText");
+  assert.ok(!说明4.includes("已复制握手指令") && !说明4.includes("请手动复制选中文字"));
+  assert.equal(await 求值("window.__clip.writes.length"), 1);
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+  assert.equal(异常们.length, 0);
+
+  // 5) 从说明切换到详情复制：旧握手写入迟到失败不得干扰详情复制结果
+  await 打开页();
+  await 等待列表();
+  await 安装模拟剪贴板();
+  await 打开使用说明();
+  await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
+  await 等待条件("window.__clip.writes.length === 1", 3000);
+  await 点按钮("返回列表", "window.__h.找弹窗('使用说明')");
+  await 等待条件("window.__h.找弹窗('使用说明') === null", 3000);
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 4000);
+  await 等待详情按钮("复制队列路径");
+  await 点按钮("复制队列路径", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("window.__clip.writes.length === 2", 3000, "详情队列路径写入");
+  await 求值("window.__clip.resolves[1](); true");
+  await 等待条件("window.__h.找弹窗('绑定详情').innerText.includes('已复制队列路径')", 3000, "详情队列路径复制成功");
+  await 求值("window.__clip.rejects[0](new Error('old handshake denied')); true");
+  await 睡(180);
+  assert.equal(await 求值("window.__clip.execs.length"), 0, "切换详情后旧握手失败不得备用复制");
+  assert.equal(await 求值("window.__clip.writes.length"), 2);
+  assert.ok((await 求值("window.__h.找弹窗('绑定详情').innerText")).includes("已复制队列路径"));
+  assert.equal(await 求值("window.__h.找弹窗('复制队列路径') === null"), true);
+  assert.equal(await 求值("window.__h.找弹窗('使用说明') === null"), true);
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+  assert.equal(异常们.length, 0);
+
+  // 6) 组件卸载后旧握手指令成功/失败回调均不得触发备用复制或报错
+  await 打开页();
+  await 安装模拟剪贴板();
+  await 打开使用说明();
+  await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
+  await 等待条件("window.__clip.writes.length === 1", 3000);
+  await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
+  await 等待条件("window.__clip.writes.length === 2", 3000);
+  await 求值("window.__harness.卸载(); true");
+  await 等待条件("document.querySelector('.wb-root') === null", 3000);
+  await 求值("window.__clip.resolves[1](); true");
+  await 求值("window.__clip.rejects[0](new Error('old denied')); true");
+  await 睡(180);
+  assert.equal(await 求值("window.__clip.execs.length"), 0, "卸载后旧握手指令回调不得备用复制");
+  assert.equal(await 求值("window.__clip.writes.length"), 2);
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+  assert.equal(异常们.length, 0);
+});
+
+test("C21 使用说明握手指令复制：无权限、离线、零绑定均可正常使用", async () => {
+  const 场景们 = [
+    { 选项: { 总览模式: "nonowner" }, 等待文本: "权限不足" },
+    { 选项: { 总览模式: "server500" }, 等待文本: "加载失败" },
+    { 选项: { 条目们: [] }, 等待文本: "暂无绑定对话" },
+  ];
+  for (const 场景 of 场景们) {
+    await 打开页(场景.选项);
+    await 等待条件("document.querySelector('.wb-root').innerText.includes(" + JSON.stringify(场景.等待文本) + ")", 5000, "页面状态 " + 场景.等待文本);
+    await 安装模拟剪贴板();
+    await 打开使用说明();
+    const 文案 = String(await 求值("window.__h.找弹窗('使用说明').querySelector('textarea').value"));
+    await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
+    await 等待条件("window.__clip.writes.length === 1", 3000, "离线教程握手指令写入");
+    assert.equal(String(await 求值("window.__clip.writes[0]")).replace(/\r\n/g, "\n"), 文案.replace(/\r\n/g, "\n"));
+    await 求值("window.__clip.resolves[0](); true");
+    await 等待条件("window.__h.找弹窗('使用说明').innerText.includes('已复制握手指令')", 3000, "握手指令复制反馈");
+    assert.equal(await 求值("window.__clip.execs.length"), 0);
+    assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+    assert.equal(异常们.length, 0);
+  }
+});
+
+test("C16 响应头后正文断流：401/403 立即清空，200/503 无未处理异常并恢复自动刷新", async () => {
+  // 总览 403 断流：旧列表、详情、复制弹窗必须立即清空
+  await 打开页();
+  await 等待列表();
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 4000);
+  await 等待详情按钮("复制接入信息");
+  await 点按钮("复制接入信息", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("!!window.__h.找弹窗('复制接入信息')", 3000);
+  状态.总览模式 = "trunc403";
+  await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+  await 等待条件("document.querySelector('.wb-root').innerText.includes('权限不足')", 4000, "总览 403 头断流立即失权");
+  assert.equal(await 求值("Array.from(document.querySelectorAll('dialog.wb-dialog')).filter(function(d){return d.open}).length"), 0);
+  const 总览失权文本 = await 页面文本();
+  assert.ok(!总览失权文本.includes(甲配置.queueDir) && !总览失权文本.includes("运单插件开发") && !总览失权文本.includes("waybill-a"));
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+
+  // 总览 401 断流
+  await 打开页();
+  await 等待列表();
+  状态.总览模式 = "trunc401";
+  await 点按钮("刷新", "document.querySelector('.wb-root')");
+  await 等待条件("document.querySelector('.wb-root').innerText.includes('权限不足')", 4000, "总览 401 头断流");
+  assert.ok(!(await 页面文本()).includes("运单插件开发"));
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+
+  // 详情 403 / 401 断流：立即统一失权，不得卡在加载
+  for (const 模式 of ["trunc403", "trunc401"]) {
+    await 打开页();
+    await 等待列表();
+    状态.详情模式 = 模式;
+    await 点行标题("waybill-a");
+    await 等待条件("document.querySelector('.wb-root').innerText.includes('权限不足')", 4000, "详情 " + 模式 + " 失权");
+    assert.equal(await 求值("Array.from(document.querySelectorAll('dialog.wb-dialog')).filter(function(d){return d.open}).length"), 0);
+    const 文 = await 页面文本();
+    assert.ok(!文.includes("正在加载详情") && !文.includes(甲配置.queueDir) && !文.includes("运单插件开发"));
+    assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+    状态.总览模式 = "normal";
+    状态.详情模式 = "normal";
+    await 点按钮("重试", "document.querySelector('.wb-root')");
+    await 等待列表();
+  }
+
+  // 总览 200 断流：保留旧数据但标过期并禁用操作，恢复可见后自动刷新可恢复
+  await 打开页();
+  await 等待列表();
+  状态.总览模式 = "trunc200";
+  await 点按钮("刷新", "document.querySelector('.wb-root')");
+  await 等待条件("document.querySelector('.wb-root').innerText.includes('刷新失败') && document.querySelector('.wb-root').innerText.includes('读取宿主响应失败')", 4000, "总览 200 断流");
+  assert.equal(await 求值("Array.from(document.querySelectorAll('tr[data-waybill-id] button')).every(function(b){return b.disabled})"), true, "200 断流后必须禁用过期数据操作");
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), [], "200 断流不应产生未处理异常");
+  状态.总览模式 = "normal";
+  const 断流前计数 = 状态.计数.overview;
+  await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+  await 等待条件("!document.querySelector('.wb-root').innerText.includes('刷新失败')", 5000, "200 断流后恢复自动刷新");
+  assert.ok(状态.计数.overview > 断流前计数);
+
+  // 总览 503 断流：同样禁用过期操作、无未处理异常，随后自动刷新恢复
+  状态.总览模式 = "trunc503";
+  await 点按钮("刷新", "document.querySelector('.wb-root')");
+  await 等待条件("document.querySelector('.wb-root').innerText.includes('刷新失败') && document.querySelector('.wb-root').innerText.includes('宿主管理服务不可用')", 4000, "总览 503 断流");
+  assert.equal(await 求值("Array.from(document.querySelectorAll('tr[data-waybill-id] button')).every(function(b){return b.disabled})"), true, "503 断流后必须禁用过期数据操作");
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), [], "503 断流不应产生未处理异常");
+  状态.总览模式 = "normal";
+  await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+  await 等待条件("!document.querySelector('.wb-root').innerText.includes('刷新失败')", 5000, "503 断流后恢复自动刷新");
+
+  // 详情 200 / 503 断流：显示可重试错误，不卡在加载
+  for (const [模式, 关键词] of [["trunc200", "读取宿主响应失败"], ["trunc503", "宿主管理服务不可用"]]) {
+    await 打开页();
+    await 等待列表();
+    状态.详情模式 = 模式;
+    await 点行标题("waybill-a");
+    await 等待条件("!!window.__h.找弹窗('绑定详情') && window.__h.找弹窗('绑定详情').innerText.includes('详情加载失败')", 4000, "详情 " + 模式);
+    const 详情文本 = await 求值("window.__h.找弹窗('绑定详情').innerText");
+    assert.ok(详情文本.includes(关键词), "详情 " + 模式 + " 应显示原因，实际：" + 详情文本.slice(0, 160));
+    assert.ok(!详情文本.includes("正在加载详情"), "详情 " + 模式 + " 断流不得卡在加载");
+    assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+    await 点按钮("关闭", "window.__h.找弹窗('绑定详情')");
+    await 等待条件("window.__h.找弹窗('绑定详情') === null", 3000);
+    状态.详情模式 = "normal";
+    await 点行标题("waybill-a");
+    await 等待条件("!!window.__h.找弹窗('绑定详情') && window.__h.找弹窗('绑定详情').innerText.includes('绑定 ID')", 4000, "详情 " + 模式 + " 后重试恢复");
+    状态.详情模式 = "normal";
+    状态.总览模式 = "normal";
+  }
+  assert.equal(异常们.length, 0);
+});
+
+test("C17 响应超时：总览/详情超时后进入失败态并可恢复，无未处理异常", async () => {
+  await 打开页();
+  await 等待列表();
+  状态.总览模式 = "stall";
+  await 点按钮("刷新", "document.querySelector('.wb-root')");
+  await 等待条件("document.querySelector('.wb-root').innerText.includes('刷新失败') && document.querySelector('.wb-root').innerText.includes('请求超时')", 9000, "总览超时");
+  assert.equal(await 求值("Array.from(document.querySelectorAll('tr[data-waybill-id] button')).every(function(b){return b.disabled})"), true, "总览超时后必须禁用过期数据操作");
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), [], "总览超时不应产生未处理异常");
+  状态.总览模式 = "normal";
+  const 超时前计数 = 状态.计数.overview;
+  await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+  await 等待条件("!document.querySelector('.wb-root').innerText.includes('刷新失败')", 5000, "总览超时后恢复自动刷新");
+  assert.ok(状态.计数.overview > 超时前计数);
+
+  await 打开页();
+  await 等待列表();
+  状态.详情模式 = "stall";
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情') && window.__h.找弹窗('绑定详情').innerText.includes('详情加载失败') && window.__h.找弹窗('绑定详情').innerText.includes('请求超时')", 9000, "详情超时");
+  assert.ok(!(await 求值("window.__h.找弹窗('绑定详情').innerText")).includes("正在加载详情"), "详情超时不得卡在加载");
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), [], "详情超时不应产生未处理异常");
+  状态.详情模式 = "normal";
+  await 点按钮("重试", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("window.__h.找弹窗('绑定详情').innerText.includes('绑定 ID')", 4000, "详情超时后重试恢复");
+  assert.equal(异常们.length, 0);
+});
+
+
+test("C18 同一详情内连续复制：旧直接写入迟到失败/成功不干扰新复制操作", async () => {
+  // 场景 1：挂起直接复制队列路径，随后成功复制接入信息，旧写入迟到失败
+  await 打开页();
+  await 等待列表();
+  await 安装模拟剪贴板();
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 4000);
+  await 等待详情按钮("复制队列路径");
+  await 点按钮("复制队列路径", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("window.__clip.writes.length === 1", 3000, "旧队列路径写入挂起");
+  assert.equal(String(await 求值("window.__clip.writes[0]")), 甲配置.queueDir);
+  await 等待详情按钮("复制接入信息");
+  await 点按钮("复制接入信息", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("!!window.__h.找弹窗('复制接入信息')", 3000);
+  const 预期预览 = ["绑定 ID：waybill-a", "队列：" + 甲配置.queueDir, "工作树：" + 甲配置.worktree, "分支：main"].join("\n");
+  await 点按钮("复制", "window.__h.找弹窗('复制接入信息')");
+  await 等待条件("window.__clip.writes.length === 2", 3000, "接入信息写入挂起");
+  assert.equal(String(await 求值("window.__clip.writes[1]")).replace(/\r\n/g, "\n"), 预期预览);
+  await 求值("window.__clip.resolves[1](); true");
+  await 等待条件("window.__h.找弹窗('复制接入信息').innerText.includes('已复制接入信息')", 3000, "新接入信息复制成功");
+  // 旧写入迟到失败：不得调用备用复制，不得替换新弹窗或提示
+  await 求值("window.__clip.rejects[0](new Error('old denied')); true");
+  await 睡(180);
+  assert.equal(await 求值("window.__clip.execs.length"), 0, "旧写入迟到失败不得调用备用复制");
+  assert.equal(await 求值("window.__clip.writes.length"), 2, "旧回调不得发起新剪贴板写入");
+  assert.equal(await 求值("window.__h.找弹窗('复制队列路径') === null"), true, "旧操作不得打开队列路径弹窗");
+  const 新弹窗 = await 求值("window.__h.找弹窗('复制接入信息').innerText");
+  assert.ok(新弹窗.includes("已复制接入信息") && !新弹窗.includes("复制失败"));
+  assert.equal(String(await 求值("window.__h.找弹窗('复制接入信息').querySelector('textarea').value")).replace(/\r\n/g, "\n"), 预期预览);
+  assert.equal(await 求值("document.querySelectorAll('textarea').length"), 1, "只保留当前复制弹窗文本区");
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+  assert.equal(异常们.length, 0);
+
+  // 场景 2：旧写入迟到成功同样不得更新提示/打开弹窗
+  await 打开页();
+  await 等待列表();
+  await 安装模拟剪贴板();
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 4000);
+  await 等待详情按钮("复制队列路径");
+  await 点按钮("复制队列路径", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("window.__clip.writes.length === 1", 3000);
+  await 等待详情按钮("复制接入信息");
+  await 点按钮("复制接入信息", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("!!window.__h.找弹窗('复制接入信息')", 3000);
+  await 点按钮("复制", "window.__h.找弹窗('复制接入信息')");
+  await 等待条件("window.__clip.writes.length === 2", 3000);
+  await 求值("window.__clip.resolves[1](); true");
+  await 等待条件("window.__h.找弹窗('复制接入信息').innerText.includes('已复制接入信息')", 3000);
+  await 求值("window.__clip.resolves[0](); true");
+  await 睡(180);
+  assert.equal(await 求值("window.__clip.execs.length"), 0);
+  assert.equal(await 求值("window.__clip.writes.length"), 2);
+  assert.ok(!(await 求值("window.__h.找弹窗('绑定详情').innerText")).includes("已复制队列路径"), "旧写入迟到成功不得更新详情提示");
+  assert.ok((await 求值("window.__h.找弹窗('复制接入信息').innerText")).includes("已复制接入信息"), "新弹窗状态不得被旧成功覆盖");
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+  assert.equal(异常们.length, 0);
+
+  // 场景 3：同一详情内连续两次直接复制队列路径，旧写入失败不干扰新结果
+  await 打开页();
+  await 等待列表();
+  await 安装模拟剪贴板();
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 4000);
+  await 等待详情按钮("复制队列路径");
+  await 点按钮("复制队列路径", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("window.__clip.writes.length === 1", 3000);
+  await 等待详情按钮("复制队列路径");
+  await 点按钮("复制队列路径", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("window.__clip.writes.length === 2", 3000);
+  await 求值("window.__clip.resolves[1](); true");
+  await 等待条件("window.__h.找弹窗('绑定详情').innerText.includes('已复制队列路径')", 3000);
+  await 求值("window.__clip.rejects[0](new Error('old denied')); true");
+  await 睡(180);
+  assert.equal(await 求值("window.__clip.execs.length"), 0, "旧直接复制失败不得走备用复制");
+  assert.equal(await 求值("window.__clip.writes.length"), 2);
+  assert.equal(await 求值("window.__h.找弹窗('复制队列路径') === null"), true, "旧直接复制失败不得打开手动复制弹窗");
+  assert.ok((await 求值("window.__h.找弹窗('绑定详情').innerText")).includes("已复制队列路径"), "当前新操作提示应保留");
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+  assert.equal(异常们.length, 0);
+});
+
+test("C19 关闭详情重开与总览断流恢复后重开同一目标：旧复制回调不得生效", async () => {
+  // 场景 1：关闭详情后重新打开相同目标，旧写入迟到失败
+  await 打开页();
+  await 等待列表();
+  await 安装模拟剪贴板();
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 4000);
+  await 等待详情按钮("复制队列路径");
+  await 点按钮("复制队列路径", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("window.__clip.writes.length === 1", 3000);
+  await 点按钮("关闭", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("window.__h.找弹窗('绑定详情') === null", 3000);
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情') && window.__h.找弹窗('绑定详情').innerText.includes('绑定 ID')", 4000, "重开同一目标详情");
+  await 求值("window.__clip.rejects[0](new Error('old denied')); true");
+  await 睡(180);
+  assert.equal(await 求值("window.__clip.execs.length"), 0, "重开同目标后旧写入失败不得备用复制");
+  assert.equal(await 求值("window.__clip.writes.length"), 1);
+  assert.equal(await 求值("window.__h.找弹窗('复制队列路径') === null"), true, "重开同目标后旧写入失败不得打开旧弹窗");
+  const 重开详情文本 = await 求值("window.__h.找弹窗('绑定详情').innerText");
+  assert.ok(重开详情文本.includes("绑定 ID") && !重开详情文本.includes("复制失败") && !重开详情文本.includes("已复制队列路径"));
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+  assert.equal(异常们.length, 0);
+
+  // 场景 2：关闭详情后重新打开相同目标，旧写入迟到成功
+  await 打开页();
+  await 等待列表();
+  await 安装模拟剪贴板();
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 4000);
+  await 等待详情按钮("复制队列路径");
+  await 点按钮("复制队列路径", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("window.__clip.writes.length === 1", 3000);
+  await 点按钮("关闭", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("window.__h.找弹窗('绑定详情') === null", 3000);
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情') && window.__h.找弹窗('绑定详情').innerText.includes('绑定 ID')", 4000);
+  await 求值("window.__clip.resolves[0](); true");
+  await 睡(180);
+  assert.equal(await 求值("window.__clip.execs.length"), 0);
+  assert.ok(!(await 求值("window.__h.找弹窗('绑定详情').innerText")).includes("已复制队列路径"), "重开同目标后旧写入成功不得更新提示");
+  assert.equal(await 求值("window.__h.找弹窗('复制队列路径') === null"), true);
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+  assert.equal(异常们.length, 0);
+
+  // 场景 3：总览 200 断流恢复后重新打开相同目标，旧写入迟到失败
+  await 打开页();
+  await 等待列表();
+  await 安装模拟剪贴板();
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 4000);
+  await 等待详情按钮("复制队列路径");
+  await 点按钮("复制队列路径", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("window.__clip.writes.length === 1", 3000);
+  状态.总览模式 = "trunc200";
+  await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+  await 等待条件("document.querySelector('.wb-root').innerText.includes('刷新失败') && document.querySelector('.wb-root').innerText.includes('读取宿主响应失败')", 5000, "总览 200 断流进入过期状态");
+  assert.equal(await 求值("Array.from(document.querySelectorAll('dialog.wb-dialog')).filter(function(d){return d.open}).length"), 0);
+  状态.总览模式 = "normal";
+  await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+  await 等待条件("!document.querySelector('.wb-root').innerText.includes('刷新失败')", 5000, "总览断流恢复");
+  await 点行标题("waybill-a");
+  await 等待条件("!!window.__h.找弹窗('绑定详情') && window.__h.找弹窗('绑定详情').innerText.includes('绑定 ID')", 4000, "断流恢复后重开详情");
+  await 求值("window.__clip.rejects[0](new Error('old denied')); true");
+  await 睡(180);
+  assert.equal(await 求值("window.__clip.execs.length"), 0, "断流恢复重开后旧写入失败不得备用复制");
+  assert.equal(await 求值("window.__clip.writes.length"), 1);
+  assert.equal(await 求值("window.__h.找弹窗('复制队列路径') === null"), true, "断流恢复重开后旧写入失败不得打开旧弹窗");
+  const 恢复详情文本 = await 求值("window.__h.找弹窗('绑定详情').innerText");
+  assert.ok(恢复详情文本.includes("绑定 ID") && !恢复详情文本.includes("复制失败") && !恢复详情文本.includes("已复制队列路径"));
+  assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
+  assert.equal(异常们.length, 0);
+});

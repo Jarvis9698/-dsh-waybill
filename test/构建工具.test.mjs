@@ -14,7 +14,7 @@ import { 读tgz } from "../scripts/build-tar.mjs";
 const 此处 = dirname(fileURLToPath(import.meta.url));
 const 仓库根 = join(此处, "..");
 const 构建脚本 = join(仓库根, "scripts", "build.mjs");
-const 白名单 = ["LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/coordinator.js", "lib/index.js", "lib/trial-stats.js", "package.json"];
+const 白名单 = ["LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client.js", "lib/coordinator.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-targets.js", "lib/panel.js", "lib/trial-stats.js", "package.json"];
 const 试用采集器相对 = "trial/trial-stats.js";
 const 允许差异 = new Set(["package.json", "lib/trial-stats.js"]);
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
@@ -67,7 +67,7 @@ function 包内容(tgz路径) {
   }
   return 表;
 }
-const 文件们 = ["package.json", "LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/coordinator.js", "lib/index.js", "lib/trial-stats.js", "trial/trial-stats.js", "client/it_master.py", "scripts/build.mjs", "scripts/build-tar.mjs"];
+const 文件们 = ["package.json", "LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client.js", "lib/coordinator.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-targets.js", "lib/panel.js", "lib/trial-stats.js", "trial/trial-stats.js", "client/it_master.py", "scripts/build.mjs", "scripts/build-tar.mjs"];
 function 复制项目(目标, 选项 = {}) {
   for (const 相对 of 文件们) {
     if (选项.跳过?.includes(相对)) continue;
@@ -146,7 +146,7 @@ test("01 正常双版本构建：3 个产物、白名单、清单字段、实际
   assert.ok(!文本.includes("dsh-waybill-build-"), "清单含临时目录名");
   assert.ok(!文本.includes("?? "), "清单含原始 git 状态");
   assert.ok(!/[A-Za-z]:\\\\/.test(文本), "清单含盘符路径");
-  assert.equal(m.differences.filesCompared, 8);
+  assert.equal(m.differences.filesCompared, 17);
   assert.deepEqual(m.differences.differentFiles, ["package.json", "lib/trial-stats.js"]);
   assert.deepEqual(m.differences.statsModule, {
     path: "lib/trial-stats.js",
