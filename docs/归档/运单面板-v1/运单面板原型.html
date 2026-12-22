@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>已归档 · Waybill 运单 V1</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f8;color:#202633;font:14px/1.55 system-ui,'Microsoft YaHei',sans-serif}
+main{max-width:920px;padding:36px 24px;margin:auto}
+nav,header,.row,footer,.actions,.between{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+nav,header,.between{justify-content:space-between}nav{color:#525f72;margin-bottom:28px}header{margin-bottom:22px}
+h1,h2,h3,p{margin:0}h1{font-size:26px;letter-spacing:-.5px}h2{font-size:18px}h3{font-size:15px}small,.hint{color:#606b7c;font-size:13px}
+button,input,select,textarea{font:inherit;border:1px solid #d9dfe7;border-radius:8px;color:inherit;background:#fff;padding:8px 12px}
+button,summary{cursor:pointer;font-weight:500}button:hover{background:#f2f5fb}button:disabled{cursor:not-allowed;opacity:.5}
+button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid #88aff9}
+.primary{color:#fff;background:#315ed5;border-color:#315ed5}.primary:hover{background:#204cbe}
+.text{color:#315ac1;border:none;background:transparent;padding:4px 6px}.danger{color:#b83932}.chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:30px;font-size:12px;background:#e9eef7;color:#425886;font-weight:600}
+.ok{background:#e6f6ef;color:#137352}.warn{background:#fff1d8;color:#915408}.chip:before{content:'';width:7px;height:7px;border-radius:50%;background:currentColor}
+article,dialog,.blank{background:white;border:1px solid #dfe4ec;border-radius:14px;box-shadow:0 2px 3px #26345605}
+article{margin-bottom:14px}.top,.details{padding:20px 22px}.top{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.mark{display:grid;place-items:center;background:#eaf0ff;color:#395cb0;font-weight:650;border-radius:12px;width:44px;height:44px;font-size:18px}
+.grow{flex:1;min-width:185px;overflow-wrap:anywhere}.details{border-top:1px solid #e9ecf2}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:14px 0 18px}
+code,textarea{font:13px/1.6 ui-monospace,Consolas,monospace;overflow-wrap:anywhere;white-space:pre-wrap}small{display:block;margin-bottom:3px}
+.note{padding:11px 14px;border-radius:8px;margin:12px 0;background:#eef3ff;color:#355488;overflow-wrap:anywhere}.note.warn{background:#fff6e5;color:#89500b}
+.tasks{border-top:1px solid #e6eaf0;margin-top:18px;padding-top:16px}.task{display:grid;grid-template-columns:1fr 2fr auto;gap:8px;align-items:center;padding:10px 0;border-bottom:1px solid #eef1f5}
+.actions,footer{margin-top:18px}footer{justify-content:flex-end}.blank{padding:56px 20px;text-align:center}.blank p{margin:8px 0 18px}
+dialog{max-width:min(515px,94vw);width:100%;padding:24px;color:inherit;box-shadow:0 16px 60px #1d355631}dialog::backdrop{background:#13203e55}
+label,details{display:block;margin:16px 0}input:not([type=checkbox]),select,textarea{width:100%;margin-top:6px}textarea{resize:vertical}
+summary{color:#36589c}dialog p{margin-top:8px}#notice:empty{display:none}
+@media(max-width:600px){main{padding:20px 12px}.grid{grid-template-columns:1fr}.top,.details{padding:15px}.mark{display:none}.top .grow{flex-basis:100%}header .actions{margin:0}.task{font-size:12px}dialog{padding:18px}h1{font-size:23px}}
+</style>
+<main>
+<nav><span>已归档 · V1　<a href="../../运单面板原型.html">打开当前原型</a></span><div class="row"><span class="chip">离线原型 · 虚构数据</span><button class="text" data-do="reset">重置</button></div></nav>
+<header><div><h1>Waybill 运单</h1><p id="summary" class="hint"></p></div><div class="row"><button data-do="refresh">刷新</button><button class="primary" data-do="add">＋ 新增绑定</button></div></header>
+<div id="notice" role="status" class="note"></div><section id="list" aria-label="会话绑定"></section>
+<div class="between"><small>仅演示交互，关闭页面后还原。不会连接 DSH 或派单。</small><button class="text" data-do="empty">预览零绑定</button></div>
+</main>
+<dialog aria-labelledby="title"><div id="body"></div></dialog>
+<script>
+const $=s=>document.querySelector(s), modal=$('dialog')
+const esc=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
+const projects=[['商品中心','catalog','main'],['移动端联调','mobile','feature/ui'],['库存报表','reports','develop'],['订单同步','orders','main']]
+let rows,openId,draft,selected
+const make=i=>({i,name:projects[i][0],protect:true})
+function reset(empty=false){rows=empty?[]:[make(0),{...make(1),blocked:true}];rows.forEach(r=>{r.original=true;r.history=true});openId=empty?-1:0;render('')}
+function pair(k,v){return '<div><small>'+k+'</small><code>'+esc(v)+'</code></div>'}
+function values(r){const [title,id,branch]=projects[r.i];return {title,id,branch,tree:'D:/Demo/'+id,queue:'D:/Waybill/queues/'+id,session:'demo-session-'+(r.i+1)}}
+function btn(job,label,style='',disabled=false){return '<button data-do="'+job+'" class="'+style+'" '+(disabled?'disabled':'')+'>'+label+'</button>'}
+function info(r){const v=values(r);return '<div class="grid">'+pair('绑定会话',v.title+' · '+v.session)+pair('工作树',v.tree)+pair('队列目录',v.queue)+pair('期望分支',v.branch)+pair('绑定 ID','waybill-'+v.id)+pair('动态提问',r.protect?'已限制':'允许')+'</div>'}
+function render(message){
+ $('#notice').textContent=message
+ $('#summary').textContent=rows.length+' 个绑定　·　'+rows.filter(r=>r.blocked).length+' 个待核查　·　'+new Date().toLocaleTimeString('zh-CN',{hour12:false})+' 刷新'
+ $('#list').innerHTML=rows.map(r=>{
+ const v=values(r),show=r.i===openId
+ const tasks=r.blocked?[['WB-206','等待核查','15:14']]:r.history?[['WB-205','已完成 · 已结束','14:52'],['WB-204','已完成 · 已结束','14:31']]:[]
+ return '<article data-id="'+r.i+'"><div class="top"><div class="mark">'+esc(projects[r.i][0][0])+'</div><div class="grow"><h2>'+esc(r.name)+'</h2><span class="hint">'+v.id+'　/　'+v.branch+'　·　'+v.session+'</span></div><span class="chip '+(r.blocked?'warn">待核查':'ok">运行中')+'</span>'+btn('toggle',show?'收起 ↑':'查看详情 ↓','text')+'</div>'+
+ (!show?'':'<div class="details">'+(r.blocked?'<div class="note warn">尚未确认上一单已停止，暂时无法编辑或解除。请按人工核查流程处理。</div>':'')+
+ '<div class="between"><h3>接入信息</h3><span class="hint">'+(r.original?'已有配置':'面板新增')+'</span></div>'+info(r)+
+ '<div class="row">'+btn('copy','复制接入信息','primary')+btn('edit','编辑','',r.blocked)+btn('remove','解除绑定','danger',r.blocked)+'</div>'+
+ '<div class="tasks"><div class="between"><h3>最近运单</h3><span class="hint">排队 0　执行 0　待核查 '+Number(!!r.blocked)+'</span></div>'+
+ (tasks.map(t=>'<div class="task"><code>'+t[0]+'</code><span>'+t[1]+'</span><small>'+t[2]+'</small></div>').join('')||'<p class="hint">暂无运单</p>')+'</div></div>')+'</article>'}).join('')||
+ '<div class="blank"><h2>连接第一个开发会话</h2><p class="hint">选择会话　→　确认工作树和分支　→　保存并复制接入信息</p>'+btn('add','选择会话','primary')+'</div>'
+}
+function pop(title,content,actions){
+ $('#body').innerHTML='<div class="between"><h2 id="title">'+title+'</h2>'+btn('cancel','关闭','text')+'</div>'+content+'<footer>'+actions+'</footer>'
+ if(!modal.open)modal.showModal()
+ $('#body').querySelector('select,input,textarea,footer button')?.focus()
+}
+function form(){
+ const v=values(draft)
+ let picker=selected?'':'<label>绑定会话<select id="picker">'+projects.map(([t,id],i)=>rows.some(r=>r.i===i)?'':'<option value="'+i+'" '+(i===draft.i?'selected':'')+'>'+t+'　·　D:/Demo/'+id+'</option>').join('')+'</select></label>'
+ pop(selected?'编辑绑定':'新增绑定 · 1 / 2',picker+'<label>显示名<input id="name" maxlength="42" value="'+esc(draft.name)+'"></label><div class="grid">'+pair('工作树',v.tree)+pair('期望分支',v.branch)+'</div>'+pair('队列目录',v.queue)+'<details><summary>高级设置</summary><label><input type="checkbox" id="protect" '+(draft.protect?'checked':'')+'> 限制该会话的动态提问</label><small>示例仅展示一项。完整选项见实施方案。</small></details><p id="err" role="alert" class="danger"></p>',btn('cancel','取消')+btn('review','核对绑定','primary'))
+}
+document.addEventListener('change',e=>{if(e.target.id==='picker'){draft=make(+e.target.value);form()}})
+document.addEventListener('click',async e=>{
+ const b=e.target.closest('[data-do]');if(!b)return
+ const job=b.dataset.do,r=rows.find(a=>a.i===Number(b.closest('article')?.dataset.id))
+ if(job==='reset'||job==='empty'){reset(job==='empty');return}
+ if(job==='refresh')return render('已刷新示例数据。')
+ if(job==='toggle'){openId=openId===r.i?-1:r.i;render('');$('[data-id="'+r.i+'"] [data-do="toggle"]').focus();return}
+ if(job==='cancel')return modal.close()
+ if(job==='add'||job==='edit'){
+ selected=r
+ const i=projects.findIndex((_,i)=>!rows.some(r=>r.i===i))
+ if(!r&&i<0)return render('示例会话都已绑定。可解除一个空闲绑定后再试。')
+ draft=r?{...r}:make(i);return form()
+ }
+ if(job==='review'){
+ const name=$('#name').value.trim();if(!name){$('#err').textContent='请填写显示名';$('#name').focus();return}
+ draft.name=name;draft.protect=$('#protect').checked
+ return pop(selected?'确认修改':'确认新增 · 2 / 2','<p>'+esc(selected?selected.name+' → '+draft.name:draft.name)+'</p>'+info(draft)+'<div class="note">真实环境保存后可能立即开始监听队列。本页仅模拟。</div>',btn('back','返回修改')+btn('save','确认保存','primary'))
+ }
+ if(job==='back')return form()
+ if(job==='save'){if(selected)Object.assign(selected,draft);else rows.unshift(draft);openId=draft.i;modal.close();return render('模拟保存成功。可复制接入信息交给主控。')}
+ if(job==='remove'&&!r.blocked){selected=r;const v=values(r);return pop('解除「'+esc(r.name)+'」？','<p>停止此绑定，保留会话和所有历史数据。</p><div class="grid">'+pair('队列目录',v.queue)+pair('管理目录','D:/Waybill/admin-'+v.id)+'</div>',btn('cancel','取消')+btn('confirm','确认解除','danger'))}
+ if(job==='confirm'){rows=rows.filter(r=>r!==selected);openId=-1;modal.close();return render('已模拟解除绑定，历史数据保留。')}
+ if(job==='copy'){
+ const v=values(r)
+ pop('复制接入信息','<p>只含虚构示例。复制不会派单。</p><textarea readonly rows="6" aria-label="接入信息"></textarea><p id="hint" role="status"></p>',btn('cancel','完成')+btn('clip','复制','primary'))
+ $('textarea').value=['[原型示例，请勿用于真实派单]','绑定 ID　waybill-'+v.id,'队列　'+v.queue,'工作树　'+v.tree,'分支　'+v.branch].join('\n');return
+ }
+ if(job==='clip'){const el=$('textarea'),hint=$('#hint');el.select();try{await navigator.clipboard.writeText(el.value);hint.textContent='已复制示例信息'}catch{hint.textContent='请按 Ctrl+C 或使用系统菜单复制已选内容'}}
+})
+reset()
+</script>
+</html>

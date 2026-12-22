@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>Waybill 运单 · 对话绑定原型 v4</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f8;color:#192232;font:14px/1.55 system-ui,'Microsoft YaHei',sans-serif;--muted:#5d687a;--blue:#2557cd;--line:#e4e8ef}main{max-width:1040px;margin:auto;padding:28px 30px}
+h1,h2,h3,p{margin:0}h1{font-size:24px;letter-spacing:-.4px}h2{font-size:18px}h3{font-size:15px}svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none;vertical-align:middle}
+.flex,.split,button,nav,.tabs,header,footer,.head,.badge{display:flex;align-items:center;gap:8px}.split,nav,header,.head{justify-content:space-between;flex-wrap:wrap}
+nav{color:var(--muted);font-size:13px;margin-bottom:26px}nav .flex{background:#e9edf2;border-radius:9px;padding:3px;gap:1px}
+button,select,input{font:inherit;color:inherit;background:#fff;border:1px solid #d7dde6;border-radius:8px;padding:8px 13px}
+button{cursor:pointer;justify-content:center;font-weight:500;white-space:nowrap}button:hover{background:#f4f7fb}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #84a9ff;outline-offset:2px}
+.primary{background:var(--blue);border-color:var(--blue);color:white}.primary:hover{background:#1748b4}
+.text,nav button,.tabs button{border:0;background:transparent;padding:5px 9px;color:var(--muted);font-size:13px}.text{color:var(--blue)}nav [aria-pressed=true]{background:#fff;color:var(--blue);box-shadow:0 1px 3px #1825361a;border-radius:6px}
+small,.help{color:var(--muted);font-size:13px}header p{margin-top:5px}header{gap:16px;margin-bottom:24px}
+.box{border-radius:15px;border:1px solid var(--line);box-shadow:0 2px 4px #15243404;background:white;overflow:hidden}
+.head{padding:0 20px;gap:6px}.tabs{gap:16px}.tabs button{font-size:14px;border-radius:0;padding:16px 0 14px;border-bottom:2px solid transparent}.tabs [aria-pressed=true]{color:var(--blue);border-color:currentColor;font-weight:600}.count{font-size:12px;background:#eef1f6;padding:0 6px;border-radius:6px}
+table{width:100%;border-collapse:collapse;text-align:left}td,th{padding:18px 12px;border-top:1px solid #edf0f4}th{font-size:13px;font-weight:500;padding:11px 12px;background:#f8f9fb;color:var(--muted)}td:first-child,th:first-child{padding-left:21px;width:32%}td:last-child,th:last-child{padding-right:21px;text-align:right}tr:hover td{background:#fbfcfe}td:nth-child(4),th:nth-child(4){text-align:right}td:nth-child(4){font-variant-numeric:tabular-nums;font-weight:600}
+.title{font-size:14px;background:transparent;padding:0;border:none;white-space:normal;text-align:left;overflow-wrap:anywhere;justify-content:flex-start;gap:12px}.title:hover{background:none;color:var(--blue)}.title small{display:block;font-size:12px;margin-top:2px;font-weight:400}.icon{border-radius:10px;display:grid;place-items:center;width:35px;height:35px;flex:none;background:#edf3ff;color:#365ebe}.icon svg{width:19px;height:19px}
+.badge{display:inline-flex;font-size:12px;border-radius:20px;gap:6px;padding:4px 9px;font-weight:550;white-space:nowrap}.badge:before{content:'';width:6px;height:6px;background:currentColor;border-radius:50%}
+.ready{background:#e7f7f0;color:#127454}.busy{color:#2258be;background:#e9f1ff}.off{color:#5f697b;background:#eef1f4}
+.ops{justify-content:flex-end;gap:5px}.ops button{font-size:13px;padding:5px 8px}.muted{color:var(--muted)}.brand{font-weight:550}.hint{display:flex;gap:9px;align-items:flex-start;margin:16px 4px;color:var(--muted);font-size:13px}.hint svg{margin-top:2px}.notice{color:#1e509d;background:#eaf2ff;border-radius:9px;padding:10px 14px;margin-bottom:12px}.notice:empty{display:none}
+.empty{padding:52px 16px;text-align:center;border-top:1px solid var(--line)}.empty p{margin:6px auto 16px}.empty button{margin:auto}
+dialog{border:none;box-shadow:0 20px 80px #11244030;border-radius:16px;width:min(480px,94vw);padding:24px;color:inherit}dialog::backdrop{background:#18253955}
+dialog p{margin:12px 0;overflow-wrap:anywhere}label{display:block;margin:16px 0 6px}select,textarea{width:100%;font:inherit}textarea{border:1px solid var(--line);background:#f6f8fa;border-radius:9px;resize:vertical;padding:10px;font-size:13px}
+dl{display:grid;grid-template-columns:100px 1fr;gap:10px;margin:15px 0;padding:14px;background:#f6f8fa;border-radius:10px;font-size:13px}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
+footer{justify-content:flex-end;margin-top:22px}.risk{background:#b83836;border-color:#b83836;color:white}.risk:hover{background:#a22b29}.warning{color:#824611;background:#fff4df;padding:12px;border-radius:10px}
+@media(max-width:810px){main{padding:18px 14px}.head{padding:0 14px}.tabs{gap:10px}thead{display:none}table,tbody{display:block}tr{display:grid;grid-template-columns:1fr auto;align-items:center;border-top:1px solid var(--line);padding:16px 14px;gap:12px 8px}td,td:first-child,td:last-child{display:block;border:0;padding:0;width:auto}td:nth-child(1){min-width:0}td:nth-child(2){text-align:right}td:nth-child(3),td:nth-child(4){font-size:13px}td:nth-child(3):before{content:attr(data-label) '　';color:var(--muted)}td:nth-child(4):before{content:'调用次数　';font-weight:400;color:var(--muted)}td:last-child{grid-column:1/-1}.title{gap:8px}.ops{gap:8px}.ops button{padding:7px 11px}.head>small{display:none}header{margin-bottom:14px}nav{gap:9px;margin-bottom:18px}}
+.sub{display:block;font-size:12px;color:var(--muted);margin-top:3px;font-weight:400}.amber{color:#95530c;background:#fff2d8}.focus{color:#af4a1e}.chips{display:flex;gap:8px;flex-wrap:wrap}.ticket{text-align:center;letter-spacing:1px;font-size:21px;font-weight:650;background:#f0f5ff;color:#204caa;border-radius:9px;padding:14px 0;margin-top:14px}.demo{border-top:1px dashed var(--line);padding-top:14px;margin-top:16px}.demo button{display:inline-block}.actions{display:flex;flex-wrap:wrap;gap:9px;margin:12px 0}.note{margin-bottom:14px}.tabs button{white-space:nowrap}.ops{flex-wrap:wrap}.box td:nth-child(4){font-size:15px}.box td:first-child{width:29%}.title{font-weight:600}nav{gap:8px}.title small{word-break:break-word}
+@media(max-width:810px){.box td:first-child{width:auto}.box td:nth-child(4){font-size:13px}.box td:nth-child(3){display:flex;gap:2px;flex-wrap:wrap}.sub{margin:0}.ops{justify-content:flex-end}nav .flex{flex-wrap:wrap}.tabs{gap:12px}.tabs button{gap:4px;font-size:13px}}
+#guide h3{margin:19px 0 6px}#guide p{margin:6px 0}#guide textarea{font-size:13px;line-height:1.6}#guide summary{cursor:pointer;color:var(--blue);font-size:13px}
+dialog:has(#guide){width:min(580px,94vw);max-height:92vh}dialog:has(#guide) .split{position:sticky;top:-24px;background:white;padding:7px 0}
+.mode-link{display:inline-flex;padding:2px 5px;gap:4px}.mode-choices label{display:flex;align-items:flex-start;gap:12px;border:1px solid var(--line);padding:13px 14px;border-radius:10px;cursor:pointer;margin:12px 0}.mode-choices label:has(:checked){border-color:#658ee9;background:#f3f7ff}.mode-choices input{margin:5px 0 0;accent-color:var(--blue);flex:none}.mode-choices small{display:block;margin-top:4px}.mode-choices strong{font-size:15px}.mode-choices label:focus-within{outline:2px solid var(--blue);outline-offset:2px}#mode-tip{font-size:13px}#mode-tip:empty{display:none}button:disabled{opacity:.5;cursor:not-allowed}footer{flex-wrap:wrap}dialog{max-height:92vh;overflow:auto}
+</style>
+<main>
+<nav><span>离线原型 V4　·　虚构数据，所有操作仅供演示</span><div class="flex"><button data-action="normal">日常使用</button><button data-action="hold">换绑遇阻</button><button data-action="old">旧版队列</button></div></nav>
+<header><div><h1>对话绑定</h1><p class="help">接入模式<button class="text mode-link" id="mode" data-action="mode" aria-haspopup="dialog">个人可信</button></p></div><div class="flex"><button data-action="guide">使用说明</button><button data-action="add" class="primary">＋ 新增绑定</button></div></header>
+<div id="notice" class="notice" role="status"></div>
+<div id="warn"></div>
+<section class="box" aria-label="绑定列表"><div class="head"><div class="tabs" id="tabs"></div><small>单个对话仅授权给一个调用方</small></div><div id="rows"></div></section>
+<div class="hint" id="hint"></div>
+<div class="split"><small>对话标题取自 DSH。点击标题核对工作树和分支。</small><button data-action="reset" class="text">重置示例</button></div>
+</main>
+<dialog aria-labelledby="heading"><div id="modal"></div></dialog>
+<script>
+const $=s=>document.querySelector(s),dialog=$('dialog')
+const svg=p=>'<svg viewBox="0 0 24 24" aria-hidden="true">'+p+'</svg>'
+const chat=svg('<path d="M5 4h14a2 2 0 012 2v9a2 2 0 01-2 2h-8l-6 4v-4a2 2 0 01-2-2V6a2 2 0 012-2Z"/><path d="M8 9h8m-8 4h5"/>')
+const info=svg('<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.4"/>')
+
+const names=['运单插件开发','接口测试与修复','项目文档维护','前端样式调整','数据库迁移评审']
+const repos=['waybill','api-tests','docs','web','db']
+const branch=i=>i===0?'develop':'main'
+const callers=['外部客户端 · 21DA','外部客户端 · 73BC','外部客户端 · 49FE']
+const btn=(a,t,c='')=>'<button data-action="'+a+'" class="'+c+'">'+t+'</button>'
+const fields=arr=>'<dl>'+arr.map(([k,v])=>'<dt>'+k+'</dt><dd>'+v+'</dd>').join('')+'</dl>'
+function pop(t,body,foot){$('#modal').innerHTML='<div class="split"><h2 id="heading">'+t+'</h2>'+btn('cancel','关闭','text')+'</div>'+body+'<footer>'+foot+'</footer>';if(!dialog.open)dialog.showModal();$('#modal').querySelector('select,footer button')?.focus()}
+let rows,view,filter,chosen,counter=100,pendingCheck
+let strictMode=false
+const modeName=()=>strictMode?'严格隔离':'个人可信'
+function modeSettings(){
+ const blocked=pendingCheck||view==='hold'
+ pop('接入模式','<p class="help">所有模式都需要你逐个确认绑定，解绑后插件会拒绝原授权。</p>'+
+ '<div class="mode-choices" role="radiogroup" aria-label="接入模式">'+
+ '<label><input type="radio" name="access" value="personal" '+(!strictMode?'checked':'')+'><span><strong>个人可信</strong>　默认<small>适合自己使用，防止错发和串单。请只在信任本机其他程序时使用。同账号程序可能直接读取凭据或操作文件。</small></span></label>'+
+ '<label><input type="radio" name="access" value="strict" '+(strictMode?'checked':'')+'><span><strong>严格隔离</strong>　可选扩展<small>适合需要分开管理的客户端。需另外部署隔离环境。凭据、队列或占位库任一项无法核实时，停止相关接入。</small></span></label></div>'+
+ '<div id="mode-tip" role="status"></div>'+
+ '<p class="warning">'+(blocked?'仍有任务未收尾，暂时不能切换。':'切换后原授权和待绑定申请失效，需重新绑定。保留 DSH 对话和历史记录。')+'</p>',
+ btn('cancel','取消')+btn('switchMode','切换模式','primary'))
+ const update=()=>{
+   const requested=$('input[name=access]:checked').value==='strict'
+   const different=requested!==strictMode
+   const save=$('[data-action=switchMode]')
+   save.disabled=blocked||!different||requested
+   $('#mode-tip').innerHTML=blocked||!requested||!different?'':'<p>演示环境尚未验证隔离条件。</p>'+btn('verify','模拟验证通过')
+ }
+ $('.mode-choices').onchange=update
+ update()
+}
+const invite=i=>({i,token:'DEMO-'+(++counter),until:Date.now()+300000})
+function reset(mode='normal'){
+ strictMode=false;view=mode;filter='all';chosen=0;pendingCheck=false
+ rows=[{i:0,who:callers[0],count:12},{i:1,who:callers[2],count:4},invite(2)]
+ if(mode==='old')rows=[]
+ render()
+}
+function render(msg=''){
+ $('#notice').textContent=msg
+ for(const k of ['normal','hold','old'])$('[data-action='+k+']').setAttribute('aria-pressed',k===view)
+ $('#warn').innerHTML=view==='old'?'<div class="warning note"><b>旧版文件队列 · 运单插件开发</b><br>未验证外部身份。此对话尚未启用绑定码。'+btn('why','查看说明','text')+'</div>':pendingCheck?'<div class="warning note"><b>运单插件开发 · 旧授权已撤销</b><br>前一项任务尚未确认停止，暂时不能绑定给其他人。'+btn('finish','模拟收尾完成','text')+'</div>':view==='hold'?'<div class="warning note">演示场景　「运单插件开发」仍有任务在途。可以解除授权，重新绑定需要等任务安全结束。</div>':''
+ const match=(r,k)=>k==='all'||(r.who?'bound':'wait')===k
+ $('#tabs').innerHTML=[['all','全部'],['bound','已绑定'],['wait','待绑定']].map(([k,t])=>'<button data-action="'+k+'" aria-pressed="'+(k===filter)+'">'+t+' <span class="count">'+rows.filter(r=>match(r,k)).length+'</span></button>').join('')
+ const visible=rows.filter(r=>match(r,filter))
+ $('#rows').innerHTML=visible.length?'<table><thead><tr><th>DSH 对话</th><th>绑定状态</th><th>外部智能体</th><th>调用次数</th><th>操作</th></tr></thead><tbody>'+visible.map(r=>'<tr data-i="'+r.i+'"><td>'+btn('detail','<span class="icon">'+chat+'</span><span>'+names[r.i]+'<small>'+repos[r.i]+'  /  '+branch(r.i)+'</small></span>','title')+'</td><td>'+(r.who?'<span class="badge ready">已绑定</span>':'<span class="badge amber">待绑定</span>')+'</td><td data-label="外部智能体">'+(r.who||r.request||'<span class="muted">等待使用绑定码</span>')+'</td><td>'+(r.count??'—')+'</td><td><div class="flex ops">'+(r.who?btn('change','换绑','text')+btn('revoke','解绑'):btn(r.request?'check':'ticket',r.request?'确认申请':'管理绑定码',r.request?'primary':'text')+btn('drop','取消'))+'</div></td></tr>').join('')+'</tbody></table>':'<div class="empty"><h3>暂无'+(filter==='bound'?'已绑定':filter==='wait'?'待绑定':'')+'对话</h3><p class="help">选择对话后即可生成一次性绑定码。</p>'+btn('add','选择对话','primary')+'</div>'
+ $('#hint').innerHTML=info+'<span>调用次数只统计本次绑定下对话实际领取的外部任务。换绑后从零开始。</span>'
+}
+function context(i){return fields([['接入模式',modeName()],['DSH 对话',names[i]],['工作树','D:/Demo/'+repos[i]],['允许分支',branch(i)],['允许操作','派单、查询和签收本次绑定的任务'],['动态提问','绑定期间始终禁止，包括手动对话。权限审批保留。请在最终回复中查看待确认事项。']])}
+function add(i){
+ const ids=names.map((_,i)=>i).filter(i=>!rows.some(r=>r.i===i)&&!(i===0&&(pendingCheck||view==='old')))
+ if(!ids.length)return render('当前没有可绑定的示例对话。')
+ chosen=ids.includes(i)?i:ids[0]
+ pop('新增绑定','<label for="session">选择 DSH 对话</label><select id="session">'+ids.map(k=>'<option value="'+k+'" '+(k===chosen?'selected':'')+'>'+names[k]+'　·　'+repos[k]+'</option>').join('')+'</select><div id="preview">'+context(chosen)+'</div><p class="help">生成绑定码后，仍需你确认外部申请才会生效。</p>',btn('cancel','取消')+btn('new','生成绑定码','primary'))
+}
+function ticket(r){
+ pop('绑定「'+names[r.i]+'」','<p>将一次性绑定码交给目标智能体，收到申请后回到这里确认。</p><div class="ticket">'+r.token+'</div><p class="help">演示码，不能用于真实接入。剩余 <b id="ttl"></b></p><div class="actions">'+btn('copy','复制绑定指令（演示）','primary')+btn('renew','重新生成')+'</div><small id="copied"></small><div class="demo"><small>模拟另一端使用绑定码</small><select aria-label="模拟申请方" id="person">'+callers.map((x,i)=>'<option value="'+i+'" '+(i===1?'selected':'')+'>'+x+'</option>').join('')+'</select></div>',btn('cancel','稍后处理')+btn('apply','模拟提交申请','primary'))
+ tick()
+}
+function check(r){
+ pop('核对绑定申请',fields([['申请方',r.request],['身份来源','演示客户端，未连接真实服务']])+context(r.i)+'<p>确认后该智能体才能调用此对话。拒绝后本次申请和绑定码一起作废。</p>',btn('drop','拒绝')+btn('approve','确认绑定','primary'))
+}
+const greeting="请只检查 Waybill，使用已核准的本机 Python 和 PowerShell。仅当 DSH_WAYBILL_CLIENT 已指向可信的配套脚本绝对路径时，才执行以下检查。\n先运行 python -I -B \"$env:DSH_WAYBILL_CLIENT\" help --json\n仅当帮助成功且 handshakeAvailable 为 true 时，再运行一次 python -I -B \"$env:DSH_WAYBILL_CLIENT\" handshake --json\n入口缺失、版本不支持或检查失败就停止。不要搜索安装、读取项目或对话、使用授权、申请绑定、派单、安装软件或修改配置。\n简短说明客户端是否可用、插件是否可达、协议是否兼容及下一步。未知项请标明未知，不要输出路径、端口或凭据。"
+function guide(){
+ pop('使用说明','<div id="guide"><p class="help">开发版支持本机握手。动态绑定仍在规划中，RC.1 不支持握手。</p><h3>1　先试握手，无需选择对话</h3><p>把下面的指令发给外部智能体。它会先查看公开帮助，再检查插件是否可达。这个步骤不会授予对话权限。</p><textarea id="sample" rows="6" aria-label="握手指令" readonly></textarea><div class="actions">'+btn('handshake','复制握手指令','primary')+'<small role="status" id="result"></small></div><details><summary>找不到客户端或握手失败？</summary><p>只能读帮助时，先核对配套客户端、版本和 DSH 插件是否启用。不要发送绑定码、队列路径或账号凭据来排查。</p></details><h3>2　绑定指定的 DSH 对话</h3><p>默认采用个人可信模式，防止误操作。需要防止同账号程序冒用凭据时，先在「接入模式」中查看严格隔离的部署要求。点「新增绑定」，选择对话并核对工作树、分支和权限。生成一次性绑定码，仅向目标智能体发送绑定指令。收到申请后核对身份，再点「确认绑定」。</p><h3>3　回到外部智能体派单</h3><p>先试只读任务。在 DSH 看执行过程。绑定期间即使手动聊天也禁止动态提问。AI 将问题写在最终回复里，你可以下一条消息再答。权限审批照常保留。</p><p><b>派单技巧（可选）</b>　可以一次说清总目标，让智能体每次只派一件能单独验收的事。修复和对应测试可以放在同一单。</p><h3>4　解绑和换绑</h3><p>解绑会撤销原授权。换绑需先确认原任务已安全结束，再为新的智能体生成绑定码。换绑保留对话上下文。</p></div>',btn('cancel','返回列表'))
+ $('#sample').value=greeting
+ dialog.scrollTop=0
+}
+function tick(){
+ const before=rows.length
+ rows=rows.filter(r=>r.who||r.until>Date.now())
+ if(before>rows.length){if(dialog.open&&!rows.some(r=>r.i===chosen)&&($('#ttl')||$('#waiting')||$('[data-action=approve]')))dialog.close();render('过期的绑定码或申请已失效。')}
+ const r=rows.find(x=>x.i===chosen)
+ if(r?.until&&$('#ttl')){const t=Math.max(0,Math.ceil((r.until-Date.now())/1000));$('#ttl').textContent=Math.floor(t/60)+':'+String(t%60).padStart(2,'0')}
+}
+document.addEventListener('change',e=>{if(e.target.id==='session'){chosen=+e.target.value;$('#preview').innerHTML=context(chosen)}})
+document.addEventListener('click',async e=>{
+ const el=e.target.closest('button');if(!el)return
+ const a=el.dataset.action
+ const id=el.closest('tr')?.dataset.i;if(id!=null)chosen=Number(id)
+ const r=rows.find(x=>x.i===chosen)
+ if(a==='cancel')return dialog.close()
+ if(a==='mode')return modeSettings()
+ if(a==='verify'){
+   $('#mode-tip').textContent='模拟检查已通过，仅供演示。'
+   $('[data-action=switchMode]').disabled=false
+   return
+ }
+ if(a==='switchMode'){
+   if(el.disabled||pendingCheck||view==='hold')return
+   strictMode=$('input[name=access]:checked').value==='strict'
+   rows=[];filter='all';dialog.close()
+   return render('已模拟切换到'+modeName()+'模式。请重新绑定需要接入的对话。')
+ }
+ if(a==='guide')return guide()
+ if(a==='handshake'){
+ const t=$('#sample'),result=$('#result')
+ try{await navigator.clipboard.writeText(t.value);result.textContent='已复制握手指令。未发起握手。'}
+ catch{t.focus();t.select();result.textContent='请手动复制选中文字。'}return
+ }
+ if(['normal','hold','old','reset'].includes(a))return reset(a==='reset'?'normal':a)
+ if(['all','bound','wait'].includes(a)){filter=a;return render()}
+ if(a==='why')return pop('旧版队列','<p>文件队列仅指定目标对话，无法核实谁有写入权限。切换前应停用原入口、确认在途任务结束并核实访问权限。</p>',btn('cancel','知道了'))
+ if(a==='finish'){view='normal';pendingCheck=false;render();return add(0)}
+ if(a==='add')return add()
+ if(a==='new'){const n=invite(chosen);rows.unshift(n);filter='all';render();return ticket(n)}
+ if(!r)return
+ if(r.until&&r.until<=Date.now())return tick()
+ if(a==='detail')return pop('绑定详情',context(r.i)+'<small>授权只覆盖当前绑定，不授予跨项目访问权。</small>',btn('cancel','完成'))
+ if(a==='ticket')return pop('等待「'+names[r.i]+'」绑定','<p>原码仅在签发时可见。重新生成将使旧码失效。</p><div id="waiting" class="help">已发给对方？可模拟对方兑换并核对申请。</div>',btn('renew','重新生成')+btn('fake','模拟收到申请','primary'))
+ if(a==='fake'){r.request=callers[1];delete r.token;render();return check(r)}
+ if(a==='copy'){
+ const value='仅供演示，不能实际接入。一次性示例码 '+r.token,output=$('#copied')
+ try{await navigator.clipboard.writeText(value);output.textContent='已复制演示指令'}catch{output.textContent=value}return}
+ if(a==='renew'){Object.assign(r,invite(r.i));return ticket(r)}
+ if(a==='apply'){r.request=callers[+$('#person').value];delete r.token;render();return check(r)}
+ if(a==='check')return check(r)
+ if(a==='approve'){rows[rows.indexOf(r)]={i:r.i,who:r.request,count:0};dialog.close();filter='all';return render('已模拟授权给 '+r.request)}
+ if(a==='drop'){rows=rows.filter(x=>x!==r);dialog.close();return render('本次申请与绑定码已失效。')}
+ if(a==='change'||a==='revoke'){
+ const switchTo=a==='change'
+ return pop(switchTo?'换绑「'+names[r.i]+'」？':'解除授权？','<p>立即撤销 '+r.who+' 的权限，取消未投递的排队任务。保留原 DSH 对话和历史记录。</p><p class="warning">已投递的任务可能仍在执行。确认安全结束前不能签发新码。'+(switchTo?'新申请未完成时，原授权也不会恢复。':'')+'</p>',btn('cancel','取消')+btn(switchTo?'rotate':'remove',switchTo?'撤销并继续':'确认解绑','risk'))
+ }
+ if(a==='rotate'||a==='remove'){
+ rows=rows.filter(x=>x!==r);filter='all';dialog.close()
+ if(view==='hold'&&chosen===0){pendingCheck=true;return render()}
+ render('已模拟撤销原授权。')
+ if(a==='rotate')return add(chosen)
+ }
+})
+reset();setInterval(tick,1000)
+</script></html>
