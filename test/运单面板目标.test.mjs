@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { join, dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as 等待 } from "node:timers/promises";
@@ -12,11 +13,13 @@ import { 登记运行快照, 规范化路径 } from "../lib/panel-host.js";
 import { 初始化占位库 } from "../lib/panel-reservations.js";
 import { 取协调器 } from "../lib/coordinator.js";
 
-function 加载(名) {
+function 模块地址(名) {
   const 依赖 = [process.env.DSH_RUNTIME_NODE_MODULES, process.env.DSH_NODE_MODULES,
     join(dirname(process.execPath), "..", "dsh", "node_modules")].find(p => p && existsSync(join(p, "@deepseek-ai", "cordis")));
-  return import(pathToFileURL(join(依赖, "@deepseek-ai", 名, "lib", "index.js")).href);
+  return pathToFileURL(join(依赖, "@deepseek-ai", 名, "lib", "index.js")).href;
 }
+
+const 加载 = 名 => import(模块地址(名));
 
 async function 环境(t, 准备, 创建 = 创建目标接入端) {
   const 根 = realpathSync.native(mkdtempSync(join(tmpdir(), "wb-target-")));
@@ -54,7 +57,7 @@ async function 环境(t, 准备, 创建 = 创建目标接入端) {
       getProjections(live) { return { values: { title: live.title } }; },
     },
   };
-  const 宿主环境 = await 准备?.(t, { 服务, rows, cwd, worktree, 按项目: 创建 === 创建项目接入端 });
+  const 宿主环境 = await 准备?.(t, { 服务, rows, cwd, worktree, 按项目: 创建 !== 创建目标接入端 });
   const 第二管理者 = { ...owner, signal: new AbortController().signal };
   const ctx = 宿主环境?.ctx ?? { get: n => 服务[n] };
   const 协调目录 = join(根, "coord"), 结单 = new Map();
@@ -481,8 +484,8 @@ test("D08 查询发现目录服务失败时撤销，恢复服务也无法找回�
   assert.equal(源.核准(规则(a)), null);
 });
 
-async function 项目环境(t) {
-  const e = await 环境(t, 隔离宿主, 创建项目接入端);
+async function 项目环境(t, 创建 = 创建项目接入端) {
+  const e = await 环境(t, 隔离宿主, 创建);
   const { 归档, cwd, worktree, a, 宿主, m, owner } = e;
   const 项目 = await 归档.create(cwd);
   await 项目.attachSession(a);
@@ -681,8 +684,8 @@ test("D09 取标题时规则被撤销，迟到的列表不再返回标题和选�
   } finally { 方法.mock.restore(); }
 });
 
-async function 提问环境(t) {
-  const e = await 项目环境(t);
+async function 提问环境(t, 创建) {
+  const e = await 项目环境(t, 创建);
   const { ctx, m, owner, a, 配置, 申请, 发码 } = e;
   assert.ok(配置());
   const 检查 = (id = a, name = "ask_user_question", 其他 = {}) =>
@@ -841,8 +844,8 @@ test("D10 重建宿主按占位库恢复保护，不恢复凭据或绑定，不�
   assert.equal(检查(), undefined);
 });
 
-async function 派工环境(t) {
-  const e = await 提问环境(t);
+async function 派工环境(t, 创建) {
+  const e = await 提问环境(t, 创建);
   const 规则 = { ...e.规则, actions: ["dispatch", "status"] };
   assert.ok(e.配置(规则));
   const 协调 = 取协调器(e.协调目录);
@@ -1090,4 +1093,188 @@ test("D11 遗留占位不能通过替换协调目录或跳过宿主收尾判断�
   通过 = true;
   assert.ok(三.宿主.释放(ref));
   assert.equal(检查(), undefined);
+});
+
+async function 执行环境(t) {
+  const hook = registerHooks({
+    resolve: (名, ctx, next) => 名 === "@deepseek-ai/dsh-llm"
+      ? { shortCircuit: true, url: 模块地址("dsh-llm") } : next(名, ctx),
+  });
+  let 创建;
+  try { 创建 = (await import("../lib/index.js")).创建执行接入端; }
+  finally { hook.deregister(); }
+  const e = await 派工环境(t, 创建);
+  const { ctx, a, live, 宿主, 根, git, worktree } = e;
+  const 发 = (type, data, session = live) =>
+    session.append(type, data, type.endsWith("/message") ? { surfaceOp: "append" } : undefined);
+  const 文件 = join(worktree, "sample.txt");
+  writeFileSync(文件, "before\n");
+  git("add", ".");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "baseline");
+  const 已投 = Promise.withResolvers();
+  const 完成 = (消息, turn = 3) => {
+    发("turn/start", { turn });
+    发("user/message", { id: 消息.id });
+    writeFileSync(文件, "中文交付\n");
+    发("assistant/message", { turn, message: { content: [{ type: "text", text: "完成" }] } });
+    发("turn/end", { turn, reason: { kind: "completed" } });
+  };
+  const agent = {
+    session: live, whenIdle: async () => {},
+    followup(消息) { 已投.resolve(消息); 完成(消息); },
+  };
+  ctx.provide("sessionController", { resolveAgent: async id => id === a ? { agent } : { error: "wrong target" } });
+  ctx.on("session/flush", session => assert.equal(session, live));
+  const ref = await e.批准();
+  const 记录 = () => {
+    const [项] = 宿主.待核查执行();
+    const id = 项.executionId, 路径 = join(根, "db", id);
+    const 文件 = 后缀 => join(路径, id + "-" + 后缀);
+    const 读 = 后缀 => JSON.parse(readFileSync(文件(后缀), "utf8"));
+    return { 项, id, 路径, 文件, 读 };
+  };
+  return { ...e, agent, 已投, 完成, 发, ref, 记录, 执行: () => e.派工(ref, "仅修改 sample.txt") };
+}
+
+test("D12 单次执行经真实 Git 采集和终态复核，复用面板锁，不启动静态队列", async t => {
+  const { ref, 执行, 派工, 已投, 记录, 宿主, 协调, 工作树键, 会话键 } = await 执行环境(t);
+  assert.deepEqual(await 派工(ref, () => assert.fail()), { ok: false });
+  assert.deepEqual(宿主.待核查执行(), []);
+  const 结果 = await 执行();
+  const { 项, id, 路径, 文件, 读 } = 记录();
+  assert.deepEqual(结果, { ok: true, value: { executionId: id } }, readdirSync(路径).join(","));
+  assert.match((await 已投.promise).content[0].text, /禁止使用动态提问/);
+  assert.deepEqual(协调.列锁().map(x => x.键).sort(), [工作树键, 会话键].sort());
+  assert.equal(读("状态.json").状态, "已完成");
+  assert.equal(读("证据.json").执行ID, id);
+  assert.equal(读("证据凭证.json").采集代次, 1);
+  assert.match(readFileSync(文件("diff.txt"), "utf8"), /中文交付/);
+  assert.ok(!existsSync(文件("请求.json")));
+  assert.ok(宿主.核实结单(项));
+  assert.equal(协调.读锁(工作树键).状态, "不存在");
+  assert.equal(协调.读锁(会话键).状态, "好");
+});
+
+test("D12 重启后逐项重读证据，身份、代次、交付、停止和发布记录均不可缺", async t => {
+  const { 执行, 宿主, 记录, 打开, ref, 凭据, 协调, 工作树键, 检查 } = await 执行环境(t);
+  assert.ok((await 执行()).ok);
+  const { 项, 文件, 路径 } = 记录();
+  凭据(项);
+  await 宿主.关闭();
+  const 新 = await 打开();
+  const 核 = () => 新.宿主.核实结单(项);
+  assert.deepEqual(新.宿主.待核查执行(), [项]);
+  assert.equal(新.宿主.释放(ref), false);
+  const 管理 = join(路径, "admin");
+  const 账 = join(管理, "采集账本");
+  for (const [p, 修改] of [
+    [文件("恢复.json"), { sessionId: "other" }], [文件("恢复.json"), { revision: 2 }],
+    [文件("恢复.json"), { bindingId: "other" }], [文件("基线.json"), { 执行ID: "old" }],
+    [文件("状态.json"), { 阶段: "结单中" }], [文件("状态.json"), { 采集代次: 0 }],
+    [文件("状态.json"), { 需要人工核查: true }], [文件("证据.json"), { 证据完整: false }],
+    [文件("证据凭证.json"), { 采集代次: 2 }], [文件("证据凭证.json"), { 执行ID: "old" }],
+    [join(管理, "stop.json"), { 轮次: 4 }], [join(账, readdirSync(账)[0]), { 最近代次: 2 }],
+    [文件("diff.txt"), "new diff"], [文件("证据凭证.json")], [文件("证据.json")],
+    [join(管理, "stop.json")], [文件("状态.json")], [join(账, readdirSync(账)[0])],
+  ]) {
+    const 原始 = readFileSync(p);
+    try {
+      if (!修改) rmSync(p);
+      else writeFileSync(p, typeof 修改 === "string" ? 修改 : JSON.stringify({ ...JSON.parse(原始), ...修改 }));
+      assert.equal(核(), false, p);
+      assert.equal(协调.读锁(工作树键).状态, "好");
+      assert.equal(existsSync(p), !!修改);
+    } finally { writeFileSync(p, 原始); }
+  }
+  assert.ok(核());
+  assert.equal(协调.读锁(工作树键).状态, "不存在");
+  assert.match(检查().reason, /待确认事项/);
+  assert.ok(新.宿主.释放(ref));
+  assert.equal(检查(), undefined);
+});
+
+test("D12 收敛前撤权，中止等待但保留核实路径，原执行完成后才能释放", async t => {
+  const { 执行, 宿主, agent, 记录, ref, m, owner, 协调, 工作树键 } = await 执行环境(t);
+  const 进入 = Promise.withResolvers(), 继续 = Promise.withResolvers();
+  agent.whenIdle = () => { 进入.resolve(); return 继续.promise; };
+  const 结果 = 执行();
+  await 进入.promise;
+  const { 项, 读 } = 记录();
+  try {
+    assert.ok(m.撤销(owner, ref));
+    assert.deepEqual(await 结果, { ok: false });
+    assert.equal(宿主.核实结单(项), false);
+    assert.equal(宿主.释放(ref), false);
+    assert.equal(协调.读锁(工作树键).状态, "好");
+    assert.notEqual(读("状态.json").阶段, "已结束");
+  } finally { 继续.resolve(); }
+  for (let i = 0; i < 100 && 宿主.待核查执行().length; i++) {
+    await 等待(20);
+    宿主.核实结单(项);
+  }
+  assert.deepEqual(宿主.待核查执行(), []);
+  assert.ok(宿主.释放(ref));
+});
+
+test("D12 终态提前出现，不能冒充本执行完成发布", async t => {
+  const { 执行, 宿主, agent, 记录, 凭据 } = await 执行环境(t);
+  agent.whenIdle = async () => {
+    const { 文件, 读 } = 记录();
+    writeFileSync(文件("状态.json"), JSON.stringify({ ...读("状态.json"),
+      阶段: "已结束", 状态: "已完成", 收敛状态: "已收敛", 工作区可接单: true }));
+  };
+  assert.deepEqual(await 执行(), { ok: false });
+  const { 项 } = 记录();
+  凭据(项);
+  assert.equal(宿主.核实结单(项), false);
+});
+
+for (const 故障 of ["投递抛错", "flush 失败", "flush 无确认", "轮次冲突", "消息不符", "收敛异常", "收敛无承诺"]) {
+  test("D12 同步事件后" + 故障 + "保留占位，重启不重投也不采信宽松回调", async t => {
+    const { ctx, 记录, 执行, agent, 完成, 发, 宿主, 打开, 凭据, ref, 协调, 工作树键 } = await 执行环境(t);
+    let 次数 = 0;
+    agent.followup = 消息 => {
+      次数++;
+      完成(故障 === "消息不符" ? { id: "other" } : 消息);
+      if (故障 === "投递抛错") throw new Error("unknown");
+      if (故障 === "轮次冲突") 发("turn/start", { turn: 4 });
+    };
+    if (故障 === "收敛异常") agent.whenIdle = async () => { throw new Error("unknown"); };
+    if (故障 === "收敛无承诺") agent.whenIdle = () => undefined;
+    if (故障 === "flush 无确认") t.mock.method(Object.getPrototypeOf(ctx.get("sessions")), "flush", async () => false);
+    if (故障 === "flush 失败") t.mock.method(Object.getPrototypeOf(ctx.get("sessions")), "flush",
+      async () => { throw new Error("unknown"); });
+    assert.deepEqual(await 执行(), { ok: false });
+    const { 项, 文件 } = 记录();
+    assert.equal(existsSync(文件("证据.json")), false);
+    凭据(项);
+    assert.equal(宿主.核实结单(项), false);
+    await 宿主.关闭();
+    const 新 = await 打开();
+    assert.deepEqual(新.宿主.待核查执行(), [项]);
+    assert.equal(新.宿主.核实结单(项), false);
+    assert.equal(新.宿主.释放(ref), false);
+    assert.equal(协调.读锁(工作树键).状态, "好");
+    assert.equal(次数, 1);
+  });
+}
+
+test("D12 终态发布后保存摘要失败，重启按实际提交结果复核，不重投", async t => {
+  const 故障 = 注入占位故障(t);
+  for (const 提交后 of [false, true]) {
+    const { 根, 执行, 宿主, 打开, 凭据, ref, 协调, 工作树键, agent } = await 执行环境(t);
+    const 投递 = t.mock.method(agent, "followup");
+    故障(2, 提交后);
+    assert.deepEqual(await 执行(), { ok: false });
+    assert.equal(宿主.待核查执行(), null);
+    const 新 = await 打开();
+    const [项] = 新.宿主.待核查执行();
+    const 终态 = join(根, "db", 项.executionId, 项.executionId + "-状态.json");
+    assert.equal(JSON.parse(readFileSync(终态, "utf8")).状态, "已完成");
+    凭据(项);
+    assert.equal(新.宿主.核实结单(项), 提交后);
+    assert.equal(新.宿主.释放(ref), 提交后);
+    assert.equal(协调.读锁(工作树键).状态, 提交后 ? "不存在" : "好");
+    assert.equal(投递.mock.callCount(), 1);
+  }
 });
