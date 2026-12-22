@@ -6,11 +6,17 @@ import { join, dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as 等待 } from "node:timers/promises";
 import { tmpdir } from "node:os";
-import { 创建目标接入端 } from "../lib/panel-targets.js";
+import { 创建目标接入端, 创建目标许可源 } from "../lib/panel-targets.js";
 import { 登记运行快照 } from "../lib/panel-host.js";
 import { 初始化占位库 } from "../lib/panel-reservations.js";
 
-async function 环境(t) {
+function 加载(名) {
+  const 依赖 = [process.env.DSH_RUNTIME_NODE_MODULES, process.env.DSH_NODE_MODULES,
+    join(dirname(process.execPath), "..", "dsh", "node_modules")].find(p => p && existsSync(join(p, "@deepseek-ai", "cordis")));
+  return import(pathToFileURL(join(依赖, "@deepseek-ai", 名, "lib", "index.js")).href);
+}
+
+async function 环境(t, 准备) {
   const 根 = realpathSync.native(mkdtempSync(join(tmpdir(), "wb-target-")));
   const worktree = join(根, "工作 树"), cwd = join(worktree, "src");
   mkdirSync(cwd, { recursive: true });
@@ -46,14 +52,15 @@ async function 环境(t) {
       getProjections(live) { return { values: { title: live.title } }; },
     },
   };
-  const ctx = { get: n => 服务[n] };
+  const 宿主环境 = await 准备?.(t, { 服务, rows, cwd, worktree });
+  const ctx = 宿主环境?.ctx ?? { get: n => 服务[n] };
   const 策略 = {
     connection: { createPeer(opts) {
       const c = new AbortController();
       return { ...opts, signal: c.signal, dispose: () => c.abort() };
     } },
     当前管理入口: o => o === owner ? 路由.signal : null,
-    取目标许可: id => 权限.get(id),
+    取目标许可: 宿主环境?.源.取目标许可 ?? (id => 权限.get(id)),
     核验目标: () => true, 已安全收尾: () => true,
   };
   const 端们 = [];
@@ -81,7 +88,7 @@ async function 环境(t) {
     const 读取 = (ref, fn = s => s.sessionId) => 端.执行(来源, key, ref, "status", fn);
     return { m, 宿主: 端.宿主, 生成, 申请, 复核, 授权, 读取 };
   }
-  return { ...await 打开(), 打开, ctx, 服务, 控制, 路由, owner, 添加, rows, 权限, 活跃, 标题读取, entries,
+  return { ...宿主环境, ...await 打开(), 打开, ctx, 服务, 控制, 路由, owner, 添加, rows, 权限, 活跃, 标题读取, entries,
     根, worktree, cwd, git, a: rows[0].header.id, b: rows[1].header.id };
 }
 
@@ -269,9 +276,6 @@ test("D07 运行记录缺少静态会话身份时停止选择，旧配置在预�
 
 test("D07 真实 Cordis 查询代理可轮换，活跃和未加载会话均可选，服务换代拒绝旧结果", async t => {
   const { m, owner, 服务, rows, 活跃, a, b, 授权, 读取 } = await 环境(t);
-  const 依赖 = [process.env.DSH_RUNTIME_NODE_MODULES, process.env.DSH_NODE_MODULES,
-    join(dirname(process.execPath), "..", "dsh", "node_modules")].find(p => p && existsSync(join(p, "@deepseek-ai", "cordis")));
-  const 加载 = 名 => import(pathToFileURL(join(依赖, "@deepseek-ai", 名, "lib", "index.js")).href);
   const { Context } = await 加载("cordis");
   const { SessionQueryEngine } = await 加载("dsh-session-query");
   const 根 = new Context();
@@ -296,4 +300,164 @@ test("D07 真实 Cordis 查询代理可轮换，活跃和未加载会话均可�
   const 旧查询 = m.列出(owner);
   Object.defineProperty(服务, "sessionQuery", { value: { listSessions: async () => rows } });
   assert.equal((await 旧查询).ok, false);
+});
+
+// 临时 Cordis 加载真实会话、目录、归档与查询服务。底层数据只在内存中。
+async function 隔离宿主(t, { 服务, rows, cwd, worktree }) {
+  const { Context } = await 加载("cordis");
+  const { ArraySessionData, SessionDataService } = await 加载("dsh-session-data");
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  const 交接 = ctx.provide("configEditor", 服务.configEditor);
+  ctx.provide("fs", {});
+  ctx.provide("sessionPersistence", { list: async () => [] });
+  let state = { initialized: true, workspaceIds: [], archivedSessionIds: [], pinnedSessionIds: [] };
+  ctx.provide("storageDomain", { open: async () => ({
+    table: () => new Map(), global: { get: () => state, set: async s => { state = s; } }, close() {},
+  }) });
+  ctx.plugin(SessionDataService);
+  for (const 名 of ["session-store", "session-projection", "session-query", "working-directory", "workspace"]) {
+    ctx.plugin((await 加载("dsh-" + 名)).default, 名 === "working-directory" ? { defaultDirectory: worktree } : {});
+  }
+  for (const 名 of ["sessions", "sessionQuery", "workingDirectory", "workspaceRegistry"]) {
+    for (let i = 0; i < 150 && !ctx.get(名); i++) await 等待(10);
+    assert.ok(ctx.get(名), 名);
+  }
+  function 上线(header) {
+    const store = ctx.get("sessions");
+    const data = new ArraySessionData({ header, inheritedEventCount: 0, events: [] }, ctx.get("sessionData"));
+    const live = store.prepare(data, { mode: "create" });
+    const 离开 = store.enter(live);
+    store.announce(live);
+    return { live, 离开 };
+  }
+  const 源 = 创建目标许可源(ctx);
+  const 规则 = (sessionId, 变更) => ({ sessionId, createdAt: 100, cwd, worktree, branch: "develop",
+    actions: ["status"], expiresAt: Date.now() + 600000, ...变更 });
+  return { ctx, 交接, 源, 规则, 上线, ...上线(rows[0].header), 归档: ctx.get("workspaceRegistry") };
+}
+
+test("D08 只核准显式范围内的本机活跃对话，冻结动作，替换或缩权失败不恢复旧许可", async t => {
+  const { m, owner, 源, 规则, a, b, worktree, rows, 上线 } = await 环境(t, 隔离宿主);
+  assert.deepEqual((await m.列出(owner)).items, []);
+  assert.equal(源.核准(规则(b, { localVerified: true })), null);
+  上线(rows[1].header);
+  for (const 错误 of [{ actions: ["admin"] }, { cwd: worktree }, { createdAt: 99 }, { expiresAt: 1 }]) {
+    assert.equal(源.核准(规则(a, 错误)), null);
+  }
+  const 策略 = 规则(a);
+  const p = 源.核准(策略);
+  assert.ok(p);
+  策略.actions.push("dispatch");
+  assert.deepEqual((await m.列出(owner)).items.map(x => x.sessionId), [a]);
+  const 页 = await m.预览(owner, a);
+  assert.deepEqual(页.actions, ["status"]);
+  assert.equal(源.取目标许可(a), p);
+  const q = 源.核准(规则(a));
+  assert.ok(p.signal.aborted);
+  assert.equal((await m.生成(owner, 页.selectionId)).ok, false);
+  assert.equal(源.核准(规则(a, { actions: [] })), null);
+  assert.ok(q.signal.aborted);
+  assert.equal(源.取目标许可(a), undefined);
+});
+
+test("D08 真实目录事件和退出清除绑定码与待审，同 ID 重入和目录切回不复活", async t => {
+  const { ctx, owner, m, 生成, 申请, 复核, 源, 规则, live, 离开, 上线, a, b, rows, cwd, worktree } = await 环境(t, 隔离宿主);
+  上线(rows[1].header);
+  const 甲 = 源.核准(规则(a)), 乙 = 源.核准(规则(b));
+  const 码 = await 生成(a);
+  live.append("workspace-root/change", { cwd: worktree });
+  assert.ok(甲.signal.aborted);
+  assert.deepEqual(m.待绑定(owner), []);
+  assert.equal(源.核准(规则(a)), null);
+  live.append("workspace-root/change", { cwd, host: { id: "remote", cwd } });
+  assert.ok(ctx.get("workingDirectory").host(live));
+  assert.equal(源.核准(规则(a)), null);
+  live.append("workspace-root/change", { cwd });
+  assert.equal(源.取目标许可(a), undefined);
+  assert.equal(申请(码.code), null);
+  const 新 = 源.核准(规则(a));
+  const 页 = await 复核(a);
+  离开();
+  assert.ok(新.signal.aborted);
+  上线(rows[0].header);
+  assert.equal(源.取目标许可(a), undefined);
+  assert.ok(源.核准(规则(a)));
+  assert.equal(await m.答复(owner, 页.reviewId, "approve"), null);
+  assert.equal(源.取目标许可(b), 乙);
+});
+
+test("D08 归档无需等待其他停止服务即可中止在途访问，取消归档保留收尾占位", async t => {
+  const { a, ctx, 源, 规则, 授权, 读取, 归档, 宿主 } = await 环境(t, 隔离宿主);
+  const p = 源.核准(规则(a));
+  const ref = await 授权(a);
+  const 进入 = Promise.withResolvers(), 出口 = Promise.withResolvers();
+  const 停止 = Promise.withResolvers(), 放行 = Promise.withResolvers();
+  ctx.on("workspace/session-stop", () => { 停止.resolve(); return 放行.promise; });
+  const 在途 = 读取(ref, (_, signal) => { 进入.resolve(signal); return 出口.promise; });
+  const signal = await 进入.promise;
+  const 归档中 = 归档.archiveSession(a, { stopActivity: true });
+  try {
+    await 停止.promise;
+    assert.ok(p.signal.aborted && signal.aborted);
+    assert.equal(源.核准(规则(a)), null);
+    assert.deepEqual(await 在途, { ok: false });
+    assert.deepEqual(宿主.待收尾().map(x => x.sessionId), [a]);
+  } finally { 放行.resolve(); 出口.resolve("迟到"); }
+  await 归档中;
+  await 归档.unarchiveSession(a);
+  assert.equal(源.取目标许可(a), undefined);
+  assert.deepEqual(await 读取(ref), { ok: false });
+  const q = 源.核准(规则(a));
+  await 归档.archiveSession(a);
+  assert.ok(q.signal.aborted);
+});
+
+test("D08 服务交接作废全部许可及未用绑定码，不跟随替接服务恢复", async t => {
+  const { ctx, 交接, 服务, 源, 规则, a, b, 生成, 申请, 上线, rows } = await 环境(t, 隔离宿主);
+  上线(rows[1].header);
+  const p = 源.核准(规则(a)), q = 源.核准(规则(b));
+  const 码 = await 生成(a);
+  await 交接();
+  assert.ok(p.signal.aborted && q.signal.aborted);
+  ctx.provide("configEditor", 服务.configEditor);
+  assert.equal(源.核准(规则(a)), null);
+  assert.equal(申请(码.code), null);
+});
+
+test("D08 许可到期主动撤销，时钟回拨、旧定时器和普通会话事件不改变新许可", async t => {
+  const { 源, 规则, a, live } = await 环境(t, 隔离宿主);
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  try {
+    const p = 源.核准(规则(a, { expiresAt: now + 100 }));
+    t.mock.timers.tick(100);
+    assert.ok(p.signal.aborted);
+    t.mock.timers.setTime(now);
+    assert.equal(源.取目标许可(a), undefined);
+    const q = 源.核准(规则(a, { expiresAt: now + 100 }));
+    源.撤销(a);
+    assert.ok(q.signal.aborted);
+    const r = 源.核准(规则(a));
+    t.mock.timers.tick(200);
+    live.append("session/title", { title: "改名" });
+    assert.equal(源.取目标许可(a), r);
+    源.撤销(a);
+  } finally { t.mock.timers.reset(); }
+});
+
+test("D08 查询发现目录服务失败时撤销，恢复服务也无法找回原许可，宿主退出清理新许可", async t => {
+  const { 源, 规则, ctx, a } = await 环境(t, 隔离宿主);
+  const p = 源.核准(规则(a));
+  const provider = ctx.get("workingDirectory");
+  const 故障 = t.mock.method(Object.getPrototypeOf(provider), "get", () => { throw new Error("unavailable"); });
+  try {
+    assert.equal(源.取目标许可(a), undefined);
+    assert.ok(p.signal.aborted);
+  } finally { 故障.mock.restore(); }
+  assert.equal(源.取目标许可(a), undefined);
+  const q = 源.核准(规则(a));
+  await ctx.fiber.dispose();
+  assert.ok(q.signal.aborted);
+  assert.equal(源.核准(规则(a)), null);
 });
