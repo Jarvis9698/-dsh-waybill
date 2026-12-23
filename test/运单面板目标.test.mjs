@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline";
@@ -3954,4 +3955,211 @@ test("D5.1 同目标同期限重新申请换号，失效清理且刷新列表不
   } finally {
     时间.mock.restore();
   }
+});
+
+const 摘要哈希 = (nonce, sessionId) =>
+  createHash("sha256").update(JSON.stringify([nonce, sessionId]), "utf8").digest("hex");
+
+test("D6.1 隔离摘要仅报告当前有效动态授权，最小化且不轮换既有操作编号", async t => {
+  const e = await 复核站环境(t);
+  const { 上线, 项目, rows, ctx } = e;
+  上线(rows[1].header);
+  await 项目.attachSession(e.b);
+  t.mock.method(Object.getPrototypeOf(ctx.get("sessionProjections")), "getProjections", () => ({ values: { title: "同名" } }));
+  const 指标 = (body = {}, options = {}) =>
+    e.请求("indicators", body, options, e.origin + "/api/waybill/v1/grants/");
+
+  const 初 = await 指标();
+  assert.equal(初.status, 200, 初.text);
+  assert.equal(初.headers.get("cache-control"), "no-store");
+  assert.deepEqual(Object.keys(初.data).sort(), ["items", "nonce", "ok"]);
+  assert.equal(初.data.ok, true);
+  assert.match(初.data.nonce, /^[0-9a-f]{32}$/);
+  assert.deepEqual(初.data.items, []);
+
+  // 待核对申请不算已接入；读取摘要不影响已取得的复核编号
+  const 首 = await e.提交("aaaaaaaa");
+  assert.deepEqual((await 指标()).data.items, []);
+  const 首页 = await e.核对(首.项.reviewChoiceId);
+  assert.equal(首页.status, 200, 首页.text);
+  assert.deepEqual((await 指标()).data.items, []);
+  assert.deepEqual((await e.答复(首页.data.reviewId, "reject")).data, { ok: true, approved: false });
+  assert.deepEqual((await 指标()).data.items, []);
+
+  // 未兑换邀请、待核对申请均不算；发码/兑换不因读取摘要受影响
+  const 行b = (await e.列对话((await e.列表()).targetsId)).find(x => x.sessionShort === "bbbbbbbb");
+  assert.ok(行b);
+  const 选b = await e.选对话(行b.choiceId);
+  assert.equal(选b.status, 200, 选b.text);
+  const 码b = 检查签发(await e.签发(选b.data.selectionId));
+  assert.deepEqual((await 指标()).data.items, []);
+  assert.ok(e.申请(码b));
+  assert.deepEqual((await 指标()).data.items, []);
+
+  // 批准 a；b 待核对期间只返回 a
+  const 再次a = await e.提交("aaaaaaaa");
+  const 页a = await e.核对(再次a.项.reviewChoiceId);
+  assert.equal(页a.status, 200, 页a.text);
+  assert.deepEqual((await 指标()).data.items, []);
+  assert.deepEqual((await e.答复(页a.data.reviewId)).data, { ok: true, approved: true });
+  const 仅a = await 指标();
+  assert.equal(仅a.status, 200, 仅a.text);
+  assert.equal(仅a.data.items.length, 1);
+  assert.equal(仅a.data.items[0].key, 摘要哈希(仅a.data.nonce, e.a));
+  assert.equal(仅a.data.items[0].expiresAt, e.m.有效绑定(e.owner).find(x => x.sessionId === e.a).expiresAt);
+
+  // 待绑定列表的复核编号在读取摘要后仍能核对和批准
+  const 待b = (await e.待绑定()).find(x => x.sessionShort === "bbbbbbbb");
+  assert.ok(待b && 待b.hasApplication && 待b.reviewChoiceId);
+  const 中途 = await 指标();
+  assert.equal(中途.status, 200, 中途.text);
+  assert.deepEqual(中途.data.items.map(x => x.key), [摘要哈希(中途.data.nonce, e.a)]);
+  const 页b = await e.核对(待b.reviewChoiceId);
+  assert.equal(页b.status, 200, 页b.text);
+  await 指标();
+  assert.deepEqual((await e.答复(页b.data.reviewId)).data, { ok: true, approved: true });
+
+  // 两个同名对话各自匹配完整会话 ID；响应字段最小化
+  const 二 = await 指标();
+  assert.equal(二.status, 200, 二.text);
+  assert.deepEqual(Object.keys(二.data).sort(), ["items", "nonce", "ok"]);
+  assert.equal(二.data.items.length, 2);
+  assert.match(二.data.nonce, /^[0-9a-f]{32}$/);
+  const 预期键 = [摘要哈希(二.data.nonce, e.a), 摘要哈希(二.data.nonce, e.b)].sort();
+  assert.deepEqual(二.data.items.map(x => x.key).sort(), 预期键);
+  assert.notEqual(预期键[0], 预期键[1]);
+  const 期限表 = new Map(e.m.有效绑定(e.owner).map(x => [x.sessionId, x.expiresAt]));
+  for (const 项 of 二.data.items) {
+    assert.deepEqual(Object.keys(项).sort(), ["expiresAt", "key"]);
+    assert.match(项.key, /^[0-9a-f]{64}$/);
+    const 对应 = 项.key === 摘要哈希(二.data.nonce, e.a) ? e.a : e.b;
+    assert.equal(项.expiresAt, 期限表.get(对应));
+  }
+  const 禁止泄露 = [e.a, e.b, "同名对话", e.worktree, e.cwd, "外部客户端",
+    ...e.m.有效绑定(e.owner).flatMap(x => [x.bindingId, x.约束.clientId])];
+  for (const 秘密 of 禁止泄露) assert.ok(!二.text.includes(秘密), "摘要不得泄露：" + 秘密);
+  for (const 字段 of ["sessionId", "bindingId", "revision", "actionId", "clientName", "worktree"]) {
+    assert.ok(!二.text.includes(字段), "摘要不得包含字段：" + 字段);
+  }
+
+  // 每次响应独立 nonce，匹配值随之变化
+  const 三 = await 指标();
+  assert.equal(三.status, 200, 三.text);
+  assert.notEqual(三.data.nonce, 二.data.nonce);
+  assert.deepEqual(三.data.items.map(x => x.key).sort(), [摘要哈希(三.data.nonce, e.a), 摘要哈希(三.data.nonce, e.b)].sort());
+  assert.deepEqual(三.data.items.map(x => x.expiresAt).sort(), 二.data.items.map(x => x.expiresAt).sort());
+
+  // 登录变化不沿用旧响应 nonce，仍只给当前有效授权
+  const 第二 = e.登入();
+  e.切换(第二);
+  const 换登 = await 指标();
+  assert.equal(换登.status, 200, 换登.text);
+  assert.notEqual(换登.data.nonce, 三.data.nonce);
+  assert.deepEqual(换登.data.items.map(x => x.key).sort(), [摘要哈希(换登.data.nonce, e.a), 摘要哈希(换登.data.nonce, e.b)].sort());
+  e.切换(e.owner);
+
+  // 读取摘要前取得的解绑操作仍可撤销原授权
+  const 已 = await e.已绑定();
+  const 甲 = 已.find(x => x.sessionShort === "aaaaaaaa"), 乙 = 已.find(x => x.sessionShort === "bbbbbbbb");
+  assert.ok(甲 && 乙 && 甲.actionId && 乙.actionId);
+  await 指标();
+  assert.equal((await e.解绑(甲.actionId)).status, 200, "读取摘要不得轮换解绑操作编号");
+  const 单乙 = await 指标();
+  assert.equal(单乙.status, 200, 单乙.text);
+  assert.deepEqual(单乙.data.items.map(x => x.key), [摘要哈希(单乙.data.nonce, e.b)]);
+  assert.equal((await e.解绑(甲.actionId)).status, 409);
+
+  // 过期授权自动退出摘要
+  const 范围乙 = e.m.有效绑定(e.owner).find(x => x.sessionId === e.b);
+  assert.ok(范围乙);
+  const 时间 = t.mock.method(Date, "now", () => 范围乙.expiresAt);
+  try {
+    const 过期 = await 指标();
+    assert.equal(过期.status, 200, 过期.text);
+    assert.deepEqual(过期.data.items, []);
+  } finally { 时间.mock.restore(); }
+  assert.deepEqual((await 指标()).data.items, []);
+});
+
+test("D6.1 摘要严格校验请求并复核登录、入口与授权集合，不可用时不冒充空列表", async t => {
+  {
+    const e = await 复核站环境(t);
+    const 指标 = (body = {}, options = {}) =>
+      e.请求("indicators", body, options, e.origin + "/api/waybill/v1/grants/");
+    assert.equal((await 指标({ sessionId: e.a })).status, 400);
+    assert.equal((await 指标({ extra: true })).status, 400);
+    assert.equal((await 指标([], {})).status, 400);
+    const 取 = await 指标({}, { method: "GET", body: undefined });
+    assert.equal(取.status, 405);
+    assert.equal(取.headers.get("allow"), "POST");
+    assert.equal((await 指标({}, { headers: { ...e.headers, Origin: "null" } })).status, 403);
+    e.切换(undefined);
+    assert.equal((await 指标()).status, 401);
+    e.切换(e.连接());
+    assert.equal((await 指标()).status, 403);
+    e.切换(e.owner);
+    assert.equal((await 指标()).status, 200);
+  }
+  for (const [名, 替] of [["缺少有效绑定查询", undefined], ["有效绑定不可用", () => null],
+    ["有效绑定异常", () => { throw new Error("boom"); }]]) {
+    const e = await 复核站环境(t);
+    e.挂载({ ...e.m, 有效绑定: 替 });
+    e.撤();
+    const r = await e.请求("indicators", {}, {}, e.origin + "/api/waybill/v1/grants/");
+    assert.equal(r.status, 409, 名 + " " + r.text);
+    assert.deepEqual(r.data, { ok: false, reason: "unavailable" });
+    assert.equal(r.headers.get("cache-control"), "no-store");
+    assert.equal(r.data.items, undefined);
+  }
+  {
+    const e = await 复核站环境(t);
+    let 次 = 0;
+    const 假 = { sessionId: e.a, expiresAt: Date.now() + 600000 };
+    e.挂载({ ...e.m, 有效绑定: () => (++次 === 1 ? [假] : []) });
+    e.撤();
+    const r = await e.请求("indicators", {}, {}, e.origin + "/api/waybill/v1/grants/");
+    assert.equal(r.status, 409, r.text);
+    assert.deepEqual(r.data, { ok: false, reason: "unavailable" });
+    assert.equal(次, 2);
+  }
+  for (const 场景 of ["登录释放", "管理站交接"]) {
+    const e = await 复核站环境(t);
+    const 开始 = Promise.withResolvers(), 放行 = Promise.withResolvers();
+    const 假行 = [{ sessionId: e.a, expiresAt: Date.now() + 600000 }];
+    const 退 = e.挂载({ ...e.m, async 有效绑定() { 开始.resolve(); await 放行.promise; return 假行; } });
+    e.撤();
+    const 等 = e.请求("indicators", {}, {}, e.origin + "/api/waybill/v1/grants/");
+    await Promise.race([开始.promise, 等.then(() => assert.fail("未进入授权查询"))]);
+    if (场景 === "登录释放") {
+      await e.owner.dispose();
+      e.切换(e.登入());
+    } else {
+      e.挂载();
+      退();
+    }
+    放行.resolve();
+    const r = await 等;
+    assert.equal(r.status, 403, 场景 + " " + r.text);
+    assert.equal(r.data.items, undefined);
+    assert.equal(r.data.nonce, undefined);
+    assert.equal(r.headers.get("cache-control"), "no-store");
+  }
+});
+
+test("D6.1 摘要仅在显式装配管理入口开放，默认只读入口不增加读取权限", async t => {
+  const e = await 复核站环境(t);
+  const { 应用管理入口 } = await import("../lib/panel.js");
+  const { 取管理站摘要 } = await import("../lib/panel-host.js");
+  e.撤();
+  应用管理入口(e.ctx, { mode: "panel" });
+  for (let i = 0; i < 150 && !取管理站摘要(e.ctx).有路由; i++) await 等待(10);
+  assert.ok(取管理站摘要(e.ctx).有路由);
+  const r = await fetch(e.origin + "/api/waybill/v1/grants/indicators", {
+    method: "POST", headers: { ...e.headers, "Content-Length": "2" }, body: "{}", signal: AbortSignal.timeout(8000),
+  });
+  const 文本 = await r.text();
+  assert.equal(r.status, 405, 文本);
+  assert.ok(!文本.includes("items") && !文本.includes("nonce"));
+  const g = await fetch(e.origin + "/api/waybill/v1/grants/indicators", { headers: e.headers, signal: AbortSignal.timeout(8000) });
+  assert.notEqual(g.status, 200);
 });
