@@ -96,7 +96,14 @@ async function 环境(t, 准备, 创建 = 创建目标接入端) {
     const 授权 = async id => (await m.答复(owner, (await 复核(id)).reviewId, "approve")).binding;
     const 读取 = (ref, fn = s => s.sessionId) => 端.执行(来源, key, ref, "status", fn);
     const 派工 = (ref, fn) => 端.执行(来源, key, ref, "dispatch", fn);
-    return { m, 宿主: 端.宿主, 生成, 申请, 复核, 授权, 读取, 派工 };
+    function 新客户端() {
+      let 凭据;
+      const { clientId } = 端.宿主.签发(来源, Date.now() + 120000, b => { 凭据 = Buffer.from(b); return true; });
+      return { clientId, 申请: code => 端.申请(来源, 凭据, code),
+        读取: ref => 端.执行(来源, 凭据, ref, "status", s => s.sessionId),
+        派工: ref => 端.执行(来源, 凭据, ref, "dispatch", "仅修改 sample.txt") };
+    }
+    return { m, 宿主: 端.宿主, 生成, 申请, 复核, 授权, 读取, 派工, 新客户端 };
   }
   return { ...宿主环境, ...await 打开(), 打开, ctx, 服务, 控制, 路由, owner, 第二管理者, 添加, rows, 权限, 活跃, 标题读取, entries,
     根, worktree, cwd, git, 协调目录, 结单, a: rows[0].header.id, b: rows[1].header.id };
@@ -2668,4 +2675,300 @@ test("D17 取消和重发只影响指定邀请，同名对话列表保留短标�
     assert.ok(申请(新));
     assert.deepEqual((await 待绑定()).map(x => x.sessionShort), ["bbbbbbbb"]);
   } finally { 方法.mock.restore(); }
+});
+
+async function 复核站环境(t) {
+  const e = await 邀请站环境(t);
+  const 授权 = (path, body, options) => e.请求(path, body, options, e.origin + "/api/waybill/v1/grants/");
+  const 核对 = reviewChoiceId => e.邀请("review", { reviewChoiceId });
+  const 答复 = (reviewId, decision = "approve") => e.邀请("decide", { reviewId, decision });
+  const 解绑 = actionId => 授权("revoke", { actionId });
+  const 已绑定 = async () => {
+    const r = await 授权("list");
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.headers.get("cache-control"), "no-store");
+    return r.data.items;
+  };
+  async function 提交(short = "aaaaaaaa") {
+    const 行 = (await e.列对话((await e.列表()).targetsId)).find(x => x.sessionShort === short);
+    const code = 检查签发(await e.签发((await e.选对话(行.choiceId)).data.selectionId));
+    const id = e.申请(code);
+    assert.ok(id);
+    const 项 = (await e.待绑定()).find(x => x.sessionShort === short);
+    assert.ok(项.hasApplication && 项.reviewChoiceId && !项.actionId);
+    return { code, id, 项 };
+  }
+  async function 打开申请(short) {
+    const { 项 } = await 提交(short);
+    const r = await 核对(项.reviewChoiceId);
+    assert.equal(r.status, 200, r.text);
+    return r.data;
+  }
+  async function 确认申请(short) {
+    const 页 = await 打开申请(short);
+    assert.deepEqual((await 答复(页.reviewId)).data, { ok: true, approved: true });
+    const [项] = e.m.有效绑定(e.owner).filter(x => x.sessionId === (short === "bbbbbbbb" ? e.b : e.a));
+    return { bindingId: 项.bindingId, revision: 项.revision };
+  }
+  return { ...e, 授权, 核对, 答复, 解绑, 已绑定, 提交, 打开申请, 确认申请 };
+}
+
+test("D18 核对身份、对话、分支与范围，刷新列表不改变决定，批准后才能投递，解绑立即失权", async t => {
+  const { 提交, 核对, 申请, 答复, 解绑, 待绑定, 已绑定, 宿主, 派工, 读取, m, owner, a, 检查, worktree } = await 复核站环境(t);
+  const { id, code, 项 } = await 提交();
+  assert.deepEqual(await 已绑定(), []);
+  const r = await 核对(项.reviewChoiceId);
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.headers.get("cache-control"), "no-store");
+  const 页 = r.data;
+  assert.equal(页.clientName, "外部客户端");
+  assert.equal(页.identityScope, "client");
+  assert.equal(页.accessMode, "personal");
+  assert.equal(页.sessionShort, "aaaaaaaa");
+  assert.equal(页.branch, "develop");
+  assert.equal(页.worktree, worktree);
+  assert.deepEqual(页.actions, ["dispatch", "status"]);
+  assert.equal(页.confirmBy, 项.deadline);
+  assert.ok(页.confirmBy <= 页.expiresAt && 页.disableDynamicQuestions);
+  assert.equal((await 核对(项.reviewChoiceId)).status, 409);
+  assert.ok((await 待绑定())[0].reviewChoiceId);
+  assert.equal(宿主.占用目标().size, 0);
+  assert.equal(检查(), undefined);
+  assert.deepEqual((await 答复(页.reviewId)).data, { ok: true, approved: true });
+  assert.equal((await 答复(页.reviewId)).status, 409);
+  assert.deepEqual(await 待绑定(), []);
+  const [行] = await 已绑定();
+  const [{ bindingId, revision, 约束 }] = m.有效绑定(owner);
+  assert.equal(页.clientId, 约束.clientId);
+  assert.equal(行.clientId, 页.clientId);
+  assert.equal(行.title, 页.title);
+  assert.deepEqual(行.actions, 页.actions);
+  assert.ok(行.actionId && !行.reviewId);
+  for (const secret of [code, code.split(".")[0], a, id, bindingId, "targetSignal", "revision"]) {
+    assert.ok(!JSON.stringify([项, 页, 行]).includes(secret));
+  }
+  const ref = { bindingId, revision };
+  assert.match(检查().reason, /待确认事项/);
+  assert.ok((await 派工(ref, "仅修改 sample.txt")).ok);
+  assert.deepEqual((await 解绑(行.actionId)).data, { ok: true, pendingCleanup: false });
+  assert.equal((await 解绑(行.actionId)).status, 409);
+  assert.deepEqual(await 已绑定(), []);
+  assert.deepEqual(await 读取(ref), { ok: false });
+  assert.equal(检查(), undefined);
+  assert.equal(申请(code), null);
+});
+
+test("D18 列表旧编号、内部决定、另一登录和重开的旧复核页不可代答，拒绝后原码不退", async t => {
+  const { 提交, 切换, 登入, owner, m, 核对, 答复, 申请, 已绑定, 待绑定, 检查 } = await 复核站环境(t);
+  const { 项, code, id } = await 提交();
+  const 内部 = m.查阅(owner, id);
+  assert.equal((await 答复(内部.reviewId)).status, 409);
+  const [新] = await 待绑定();
+  assert.equal((await 核对(项.reviewChoiceId)).status, 409);
+  const 第二 = 登入();
+  切换(第二);
+  assert.equal((await 核对(新.reviewChoiceId)).status, 409);
+  切换(owner);
+  const 旧 = (await 核对(新.reviewChoiceId)).data;
+  切换(第二);
+  assert.equal((await 答复(旧.reviewId)).status, 409);
+  const 页 = (await 核对((await 待绑定())[0].reviewChoiceId)).data;
+  切换(owner);
+  assert.equal((await 答复(旧.reviewId)).status, 409);
+  切换(第二);
+  assert.deepEqual((await 答复(页.reviewId, "reject")).data, { ok: true, approved: false });
+  assert.equal((await 答复(页.reviewId)).status, 409);
+  assert.equal(申请(code), null);
+  assert.deepEqual(await 待绑定(), []);
+  assert.deepEqual(await 已绑定(), []);
+  assert.equal(检查(), undefined);
+});
+
+test("D18 在途解绑保留占位和提问保护，任务安全收尾后才可换绑", async t => {
+  const { 确认申请, 解绑, 已绑定, 派工, agent, 读取, 列表, 列对话, 宿主, 检查 } = await 复核站环境(t);
+  const ref = await 确认申请();
+  const [行] = await 已绑定();
+  const 开始 = Promise.withResolvers(), 结束 = Promise.withResolvers();
+  agent.whenIdle = () => { 开始.resolve(); return 结束.promise; };
+  const 任务 = 派工(ref, "仅修改 sample.txt");
+  try {
+    await Promise.race([开始.promise, 任务.then(() => assert.fail("未进入收尾"))]);
+    assert.deepEqual((await 解绑(行.actionId)).data, { ok: true, pendingCleanup: true });
+    assert.equal((await 任务).ok, false);
+    assert.equal((await 读取(ref)).ok, false);
+    assert.deepEqual(await 已绑定(), []);
+    assert.equal((await 列对话((await 列表()).targetsId))[0].blocked, "unfinished");
+    assert.match(检查().reason, /待确认事项/);
+  } finally { 结束.resolve(); }
+  for (let i = 0; i < 150 && 宿主.待收尾().length; i++) await 等待(20);
+  assert.deepEqual(宿主.待收尾(), []);
+  assert.equal(检查(), undefined);
+  assert.ok((await 列对话((await 列表()).targetsId))[0].choiceId);
+});
+
+test("D18 仅同源本机管理登录可访问，拒绝改写范围、附带内部定位或混用项目决定", async t => {
+  const { 打开申请, 邀请, 授权, headers, 切换, owner, 连接, 决定, 答复, 待绑定, a } = await 复核站环境(t);
+  const { reviewId } = await 打开申请();
+  const reviewChoiceId = (await 待绑定())[0].reviewChoiceId;
+  const body = { reviewId, decision: "approve" };
+  for (const [请求, path, data] of [[邀请, "review", { reviewChoiceId }], [邀请, "decide", body],
+    [授权, "list", {}], [授权, "revoke", { actionId: reviewChoiceId }]]) {
+    assert.equal((await 请求(path, data, { headers: { ...headers, Origin: "https://example.invalid" } })).status, 403);
+    assert.equal((await 请求(path, { ...data, sessionId: a })).status, 400);
+    assert.equal((await 请求(path, data, { method: "GET", body: undefined })).status, 405);
+    切换(连接());
+    assert.equal((await 请求(path, data)).status, 403);
+    切换(owner);
+  }
+  for (const bad of [{ ...body, actions: ["dispatch"] }, { ...body, decision: "yes" }, { ...body, branch: "other" }]) {
+    assert.equal((await 邀请("decide", bad)).status, 400);
+  }
+  assert.equal((await 授权("revoke", { actionId: reviewId })).status, 409);
+  assert.equal((await 决定(reviewId)).status, 409);
+  assert.equal((await 答复(reviewId, "reject")).status, 200);
+});
+
+for (const 场景 of ["重复提交", "重开复核", "入口交接", "移出项目", "切换分支"]) {
+  test("D18 等待批准时" + 场景 + "，只允许当前有效决定生效一次", async t => {
+    const { ctx, 打开申请, 答复, 核对, 待绑定, 已绑定, 挂载, 撤, 项目, a, git, 宿主 } = await 复核站环境(t);
+    const { reviewId } = await 打开申请();
+    const { 开始, 放行 } = 延迟一次查询(t, ctx);
+    const 操作 = 答复(reviewId);
+    let 新;
+    try {
+      await Promise.race([开始, 操作.then(() => assert.fail("未进入批准查询"))]);
+      if (场景 === "重复提交") {
+        assert.equal((await 答复(reviewId)).status, 409);
+        assert.equal((await 答复(reviewId, "reject")).status, 409);
+      } else if (场景 === "重开复核") {
+        新 = (await 核对((await 待绑定())[0].reviewChoiceId)).data;
+        assert.notEqual(新.reviewId, reviewId);
+      } else if (场景 === "入口交接") {
+        挂载();
+        撤();
+      } else if (场景 === "移出项目") {
+        await 项目.detachSession(a);
+      } else {
+        git("switch", "-c", "changed");
+      }
+    } finally { 放行(); }
+    const r = await 操作;
+    if (场景 === "重复提交") {
+      assert.deepEqual(r.data, { ok: true, approved: true });
+      assert.equal((await 已绑定()).length, 1);
+    } else {
+      assert.equal(r.status, 场景 === "入口交接" ? 403 : 409);
+      assert.equal(宿主.占用目标().size, 0);
+      assert.deepEqual(await 已绑定(), []);
+      if (场景 === "入口交接") 新 = (await 核对((await 待绑定())[0].reviewChoiceId)).data;
+      if (新) assert.deepEqual((await 答复(新.reviewId, "reject")).data, { ok: true, approved: false });
+    }
+    assert.equal((await 答复(reviewId)).status, 409);
+    assert.deepEqual(await 待绑定(), []);
+  });
+}
+
+test("D18 确认期限已过且时间回拨，不能重放旧决定或恢复申请", async t => {
+  const { 打开申请, 答复, 待绑定, 已绑定 } = await 复核站环境(t);
+  const { reviewId, confirmBy } = await 打开申请();
+  const 时间 = t.mock.method(Date, "now", () => confirmBy);
+  try { assert.equal((await 答复(reviewId)).status, 409); }
+  finally { 时间.mock.restore(); }
+  assert.equal((await 答复(reviewId)).status, 409);
+  assert.deepEqual(await 待绑定(), []);
+  assert.deepEqual(await 已绑定(), []);
+});
+
+test("D18 已绑定列表拒绝投影时撤权的旧数据，注销客户端后不再列出", async t => {
+  const { 确认申请, ctx, 已绑定, 授权, 宿主, 读取 } = await 复核站环境(t);
+  const ref = await 确认申请();
+  const [行] = await 已绑定();
+  const 方法 = t.mock.method(Object.getPrototypeOf(ctx.get("sessionProjections")), "getProjections", () => {
+    宿主.注销(行.clientId);
+    return { values: { title: "旧标题" } };
+  });
+  try {
+    const r = await 授权("list");
+    assert.equal(r.status, 409);
+    assert.equal(r.data.items, undefined);
+    assert.ok(!r.text.includes(行.clientId) && !r.text.includes("旧标题"));
+  } finally { 方法.mock.restore(); }
+  assert.deepEqual(await 已绑定(), []);
+  assert.equal((await 读取(ref)).ok, false);
+});
+
+test("D18 同名对话独立解绑，切分支仍能撤权，旧页或其他登录均不能误撤重绑版本", async t => {
+  const { 确认申请, 已绑定, 解绑, 上线, 项目, rows, ctx, 读取, 切换, owner, 登入, git, b } = await 复核站环境(t);
+  上线(rows[1].header);
+  await 项目.attachSession(b);
+  t.mock.method(Object.getPrototypeOf(ctx.get("sessionProjections")), "getProjections", () => ({ values: { title: "同名" } }));
+  const a1 = await 确认申请();
+  const b1 = await 确认申请("bbbbbbbb");
+  const 取甲 = async () => (await 已绑定()).find(x => x.sessionShort === "aaaaaaaa");
+  const 旧 = await 取甲();
+  const 甲 = await 取甲();
+  assert.equal((await 解绑(旧.actionId)).status, 409);
+  切换(登入());
+  assert.equal((await 解绑(甲.actionId)).status, 409);
+  git("switch", "-c", "changed");
+  assert.deepEqual((await 解绑((await 取甲()).actionId)).data, { ok: true, pendingCleanup: false });
+  git("switch", "develop");
+  assert.equal((await 读取(a1)).ok, false);
+  assert.equal((await 读取(b1)).value, b);
+  const a2 = await 确认申请();
+  切换(owner);
+  assert.equal((await 解绑(甲.actionId)).status, 409);
+  assert.equal((await 读取(a2)).ok, true);
+  assert.deepEqual((await 已绑定()).map(x => [x.title, x.sessionShort]).sort(), [["同名", "aaaaaaaa"], ["同名", "bbbbbbbb"]]);
+});
+
+test("D18 由 A 换绑到 B，拒绝一次不恢复 A，B 只能访问新授权且受仅查状态限制", async t => {
+  const { 新客户端, 确认申请, 已绑定, 解绑, 读取, 授权项目, 申请, 选定, 签发, 待绑定, 核对, 答复, m, owner, agent, a } = await 复核站环境(t);
+  const b = 新客户端();
+  const 投递 = t.mock.method(agent, "followup");
+  const 旧 = await 确认申请();
+  const [甲] = await 已绑定();
+  assert.notEqual(甲.clientId, b.clientId);
+  assert.equal((await b.读取(旧)).ok, false);
+  assert.ok((await 解绑(甲.actionId)).data.ok);
+  await 授权项目("status");
+  for (const decision of ["reject", "approve"]) {
+    const code = 检查签发(await 签发(await 选定()));
+    assert.ok(b.申请(code));
+    assert.equal(申请(code), null);
+    const 页 = (await 核对((await 待绑定())[0].reviewChoiceId)).data;
+    assert.equal(页.clientId, b.clientId);
+    assert.deepEqual(页.actions, ["status"]);
+    assert.equal((await 答复(页.reviewId, decision)).data.approved, decision === "approve");
+    assert.equal((await 读取(旧)).ok, false);
+    if (decision === "reject") assert.deepEqual(await 已绑定(), []);
+  }
+  const [{ bindingId, revision }] = m.有效绑定(owner);
+  const 新 = { bindingId, revision };
+  assert.notEqual(bindingId, 旧.bindingId);
+  assert.equal((await 已绑定())[0].clientId, b.clientId);
+  assert.equal((await 读取(新)).ok, false);
+  assert.equal((await b.读取(旧)).ok, false);
+  assert.equal((await b.读取(新)).value, a);
+  assert.equal((await b.派工(新)).ok, false);
+  assert.equal(投递.mock.callCount(), 0);
+});
+
+test("D18 交接后仍须重新查询解绑编号，默认只读入口拒绝四项写接口", async t => {
+  const { ctx, 确认申请, 读取, 已绑定, 解绑, 邀请, 授权, 挂载, 撤 } = await 复核站环境(t);
+  const { 应用管理入口 } = await import("../lib/panel.js");
+  const { 取管理站摘要 } = await import("../lib/panel-host.js");
+  const ref = await 确认申请();
+  const [旧] = await 已绑定();
+  const 退出 = 挂载();
+  撤();
+  assert.equal((await 解绑(旧.actionId)).status, 409);
+  assert.ok((await 读取(ref)).ok);
+  assert.ok((await 解绑((await 已绑定())[0].actionId)).data.ok);
+  应用管理入口(ctx, { mode: "panel" });
+  for (let i = 0; i < 150 && 取管理站摘要(ctx).成员数 !== 2; i++) await 等待(10);
+  assert.equal(取管理站摘要(ctx).成员数, 2);
+  退出();
+  for (const path of ["review", "decide"]) assert.equal((await 邀请(path)).status, 405);
+  for (const path of ["list", "revoke"]) assert.equal((await 授权(path)).status, 405);
 });
