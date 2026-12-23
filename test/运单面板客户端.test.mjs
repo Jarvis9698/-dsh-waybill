@@ -3,6 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -98,8 +99,26 @@ const 页面 = [
 "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>",
 "<title>Waybill 面板浏览器验证</title>",
 "<link rel='stylesheet' href='/theme/design-platform.css'><link rel='stylesheet' href='/theme/base.css'><link rel='stylesheet' href='/theme/focus.css'>",
-"<style>html,body{margin:0;padding:0} body{background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary)} #app{padding:12px} #app:has(.wb-root){min-height:100vh}</style>",
-"</head><body><div id='app'></div>",
+"<style>html,body{margin:0;padding:0} body{background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary)} #app{padding:12px} #app:has(.wb-root){min-height:100vh}",
+"#sidebar-host{display:none} body[data-demo-sidebar] #sidebar-host{display:block;padding:10px;width:300px;max-width:100%;box-sizing:border-box;vertical-align:top} body[data-demo-sidebar='1'] #app{display:none}",
+"body[data-demo-sidebar='with-app']{display:flex;flex-wrap:wrap;align-items:flex-start}",
+".demo-sidebar{width:280px;max-width:100%;background:var(--dsw-specific-sidebar-fill,var(--dsw-alias-bg-layer-1,#fff));border:1px solid var(--dsw-alias-border-l4,#e9ecf2);border-radius:10px;padding:6px;box-sizing:border-box;font-family:var(--dsw-font-family,system-ui,'Microsoft YaHei',sans-serif)}",
+".demo-session-row{display:flex;align-items:center;height:32px;padding:0 8px;border-radius:6px;cursor:pointer;color:var(--dsw-alias-label-primary);box-sizing:border-box;min-width:0}",
+".demo-session-row:hover{background:var(--dsw-alias-interactive-bg-hover)}",
+".demo-session-row .demo-status{flex:none;width:16px;height:20px;display:inline-flex;align-items:center;justify-content:center}",
+".demo-status-dot{width:8px;height:8px;border-radius:50%;background:var(--dsw-alias-label-tertiary);display:inline-block}",
+".demo-session-row .demo-title{flex:1 1 auto;min-width:0;margin:0 8px 0 6px;font-size:14px;line-height:20px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+".demo-row-resting{flex:none;display:inline-flex;align-items:center;gap:6px;color:var(--dsw-alias-label-tertiary)}",
+".demo-time{flex:none;font-size:10px;line-height:16px;color:var(--dsw-alias-label-tertiary)}",
+".demo-other-mark{display:inline-flex;width:14px;height:14px;align-items:center;justify-content:center;font-size:9px;color:var(--dsw-alias-label-tertiary)}",
+".demo-pin{display:inline-flex;width:16px;height:20px;align-items:center;justify-content:center;color:var(--dsw-alias-label-caption);font-size:10px}",
+".demo-hover-card{margin:8px 2px 0;padding:10px 12px;border-radius:10px;background:var(--dsw-alias-hovercard-bg,#1c2432);border:1px solid color-mix(in srgb,var(--dsw-alias-hovercard-label-primary,#fff) 12%,transparent);box-shadow:0 4px 16px rgba(20,30,50,.22);display:flex;flex-direction:column;gap:8px;max-width:280px;box-sizing:border-box}",
+".demo-hover-title{font-size:14px;line-height:20px;color:var(--dsw-alias-hovercard-label-primary,#1c2432);overflow-wrap:break-word}",
+".demo-hover-path{font-size:12px;line-height:16px;color:var(--dsw-alias-hovercard-label-secondary,#5c667a);word-break:break-all}",
+".demo-hover-time{font-size:12px;line-height:16px;color:var(--dsw-alias-hovercard-label-secondary,#5c667a)}",
+".demo-hover-status{display:flex;align-items:center;gap:8px;font-size:12px;line-height:20px;color:var(--dsw-alias-hovercard-label-tertiary,#647085)}",
+"</style>",
+"</head><body><div id='app'></div><div id='sidebar-host'></div>",
 "<script>",
 "(function(){",
   "  window.__unhandled=[]; window.addEventListener('unhandledrejection', function(e){ window.__unhandled.push(String((e.reason && (e.reason.stack || e.reason.message)) || e.reason)); });",
@@ -128,14 +147,66 @@ const 页面 = [
 "      var React=this.取模块('react'); if(!React.createElement) React=React.default;",
 "      var ReactDOM=this.取模块('react-dom/client'); if(!ReactDOM.createRoot) ReactDOM=ReactDOM.default;",
 "      this.React=React; this.ReactDOM=ReactDOM; this.mod=mod;",
-"      var 槽注册=[]; var 注入=[]; var self=this;",
-"      var ctx={ slots:{ inject:function(name,cb){ 注入.push(name); return cb(); }, register:function(options,Component){ 槽注册.push({options,Component}); return function(){}; } } };",
-"      this.注入=注入; this.注册=槽注册;",
+"      var 槽注册=[]; var 注入=[]; var 效果清理=[]; var 事件=Object.create(null); var self=this;",
+"      var ctx={",
+"        slots:{ inject:function(name,cb){ 注入.push(name); return cb(); },",
+"          register:function(options,Component){ var item={options:options,Component:Component}; 槽注册.push(item); return function(){ var i=槽注册.indexOf(item); if(i>=0) 槽注册.splice(i,1); }; } },",
+"        effect:function(fn,label){ var 清理=fn(); if(typeof 清理==='function') 效果清理.push(清理); return 清理; },",
+"        on:function(name,fn){ (事件[name]=事件[name]||[]).push(fn); return function(){ var a=事件[name]||[]; var i=a.indexOf(fn); if(i>=0) a.splice(i,1); }; }",
+"      };",
+"      this.注入=注入; this.注册=槽注册; this.事件=事件;",
+"      this.清理插件=function(){ for(var i=效果清理.length-1;i>=0;i--){ try{ 效果清理[i](); }catch(e){} } 效果清理.length=0; for(var k in 事件) delete 事件[k]; return true; };",
+"      this.触发=function(name){ var a=(事件[name]||[]).slice(); for(var i=0;i<a.length;i++){ try{ a[i](); }catch(e){} } return a.length; };",
 "      mod.apply(ctx);",
 "      this.项=槽注册[0]; this.标签=typeof this.项.options.label==='function'?this.项.options.label():this.项.options.label;",
 "      this.挂载=function(){ var r=ReactDOM.createRoot(document.getElementById('app')); self.根=r; r.render(React.createElement(self.项.Component)); };",
 "      this.卸载=function(){ try{ self.根.unmount(); }catch(e){} };",
-"      this.挂载();",
+"      this.槽=function(name){ return 槽注册.filter(function(x){return x.options && x.options.name===name;}); };",
+"      this.挂载侧栏=function(行们, options){",
+"        options=options||{};",
+"        var h=React.createElement;",
+"        var 图标槽=self.槽('sidebar.session.row.trailing'), 悬浮槽=self.槽('sidebar.session.row.hover');",
+"        function 槽项(槽们, sessionId){ return 槽们.map(function(x,i){ return h(x.Component,{key:(x.options.id||'slot')+'-'+i,sessionId:sessionId}); }); }",
+"        function Demo(){",
+"          var rowEls=行们.map(function(row){",
+"            var id=row.id, title=row.title||id, time=row.time||'18:00';",
+"            var trailing=h('span',{className:'demo-trailing-slot','data-slot':'sidebar.session.row.trailing','data-session-id':id,style:{display:'inline-flex',alignItems:'center',gap:'6px'}},",
+"              h('span',{className:'demo-other-mark','data-demo-other-mark':'1',title:'其他插件标记','aria-hidden':'true'},'◆'),",
+"              槽项(图标槽,id)",
+"            );",
+"            return h('div',{className:'demo-session-row',key:id,'data-demo-row':id,role:'button',tabIndex:0,title:title},",
+"              h('span',{className:'demo-status','aria-hidden':'true',key:'status'},h('span',{className:'demo-status-dot'})),",
+"              h('span',{className:'demo-title',key:'title'},title),",
+"              h('span',{className:'demo-row-resting',key:'resting'},",
+"                h('span',{className:'demo-time',key:'time'},time),",
+"                trailing,",
+"                row.pinned?h('span',{className:'demo-pin',key:'pin','aria-label':'置顶'},'★'):null",
+"              )",
+"            );",
+"          });",
+"          var hover=null, hoverId=options.hoverId || (行们[0]&&行们[0].id);",
+"          if(hoverId){",
+"            var row=行们.find(function(x){return x.id===hoverId;}) || 行们[0];",
+"            if(row) hover=h('div',{className:'demo-hover-card',key:'hover','data-demo-hover':hoverId},",
+"              h('div',{className:'demo-hover-title'},row.title||row.id),",
+"              h('div',{className:'demo-hover-path'},options.path||'D:\\\\Demo\\\\workspace'),",
+"              h('div',{className:'demo-hover-time'},row.time||'18:00'),",
+"              h('div',{'data-slot':'sidebar.session.row.hover','data-session-id':hoverId,style:{display:'contents'}},槽项(悬浮槽,hoverId)),",
+"              h('div',{className:'demo-hover-status'},h('span',{className:'demo-status-dot'}),h('span',null,'空闲'))",
+"            );",
+"          }",
+"          return h('aside',{className:'demo-sidebar'},rowEls.concat(hover?[hover]:[]));",
+"        }",
+"        var host=document.getElementById('sidebar-host');",
+"        document.body.setAttribute('data-demo-sidebar', options.withApp?'with-app':'1');",
+"        if(self.侧栏根){ try{ self.侧栏根.unmount(); }catch(e){} }",
+"        self.侧栏根=ReactDOM.createRoot(host);",
+"        self.侧栏根.render(h(Demo));",
+"        return true;",
+"      };",
+"      this.卸载侧栏=function(){ if(self.侧栏根){ try{ self.侧栏根.unmount(); }catch(e){} self.侧栏根=null; } document.body.removeAttribute('data-demo-sidebar'); return true; };",
+"      if(new URLSearchParams(location.search).get('bare')!=='1') this.挂载();",
+"      return true;",
 "      return true;",
 "    }",
 "  };",
@@ -178,7 +249,11 @@ const 服务器 = createServer(async (req, res) => {
         res.writeHead(403).end();
         return;
       }
-      const [status, data, delay] = ["projects", "targets", "invitations"].includes(区) ? d[区](op, JSON.parse(body)) : d.respond(op);
+      let 响应;
+      if (["projects", "targets", "invitations"].includes(区)) 响应 = d[区](op, JSON.parse(body));
+      else if (op === "indicators" && typeof d.indicators === "function") 响应 = d.indicators(JSON.parse(body), d);
+      else 响应 = d.respond(op);
+      const [status, data, delay] = 响应;
       if (!status) { res.destroy(); return; }
       if (status === "cut") { 发截断响应(res, 200); return; }
       const text = JSON.stringify(data);
@@ -2933,5 +3008,359 @@ test("D5.2 返修：详情迟到与旧总览撤回申请/能力，关闭重开�
     await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('已确认绑定')", 5000);
     assert.equal(d.状态.decide请求数, 1);
     assert.deepEqual(d.状态.最近决定, { reviewId: 新决定, decision: "approve" });
+  }
+});
+
+const 侧栏哈希 = (nonce, sessionId) =>
+  createHash("sha256").update(JSON.stringify([nonce, sessionId]), "utf8").digest("hex");
+
+function 侧栏响应(d, 项们 = d.摘要项) {
+  const nonce = randomBytes(16).toString("hex");
+  return [200, { ok: true, nonce, items: 项们.filter(x => x.expiresAt > Date.now()).map(x => ({
+    key: 侧栏哈希(nonce, x.sessionId), expiresAt: x.expiresAt,
+  })) }];
+}
+
+function 侧栏样本(项们 = []) {
+  const d = { calls: [], 摘要项: 项们.map(x => ({ ...x })), 摘要调用: 0, 摘要处理: null };
+  d.indicators = (body, dd) => {
+    dd.摘要调用 += 1;
+    if (dd.摘要处理) return dd.摘要处理(dd);
+    return 侧栏响应(dd);
+  };
+  return d;
+}
+
+function 安装侧栏摘要(d, 项们 = []) {
+  d.摘要项 = 项们.map(x => ({ ...x }));
+  d.摘要调用 = 0;
+  d.摘要处理 = null;
+  d.indicators = (body, dd) => {
+    dd.摘要调用 += 1;
+    if (dd.摘要处理) return dd.摘要处理(dd);
+    return 侧栏响应(dd);
+  };
+  return d;
+}
+
+async function 打开裸页(d) {
+  重置状态({ 动态: d });
+  异常们 = [];
+  await 发("Page.navigate", { url: 起源 + "/?n=" + (++导航号) + "&bare=1" }, sid);
+  await 等待条件("!!window.__harness && !!window.__harness.挂载侧栏 && window.__bootErr === undefined", 8000, "裸页启动");
+  assert.equal(await 求值("!!document.querySelector('.wb-root')"), false, "测试前提：未打开设置页");
+}
+
+async function 挂载侧栏(行们, options = {}) {
+  await 求值("window.__harness.挂载侧栏(" + JSON.stringify(行们) + "," + JSON.stringify(options) + ")", { userGesture: true });
+  await 等待条件("!!document.querySelector('.demo-sidebar')", 3000, "侧栏演示行挂载");
+}
+
+test("D6.2 未打开设置页时侧栏共享摘要，区分同名/未绑定并输出深浅与窄屏截图", async () => {
+  const 现在 = Date.now();
+  const a = "session-bound-aaaa-0001", b = "session-中文-😀-0002", c = "session-bound-long-0003", u = "session-unbound-0004";
+  const d = 侧栏样本([
+    { sessionId: a, expiresAt: 现在 + 600000 },
+    { sessionId: b, expiresAt: 现在 + 600000 },
+    { sessionId: c, expiresAt: 现在 + 600000 },
+  ]);
+  const 行们 = [
+    { id: a, title: "同名对话", time: "18:02", pinned: true },
+    { id: b, title: "同名对话", time: "18:01" },
+    { id: c, title: "这是一个很长很长的对话标题用于验证窄屏截断与行高保持一致", time: "17:59" },
+    { id: u, title: "未绑定的普通对话", time: "17:58" },
+  ];
+  await 打开裸页(d);
+  await 发("Emulation.setDeviceMetricsOverride", { width: 360, height: 560, deviceScaleFactor: 1, mobile: false }, sid);
+  try {
+    await 挂载侧栏(行们, { hoverId: a, path: "D:\\Demo\\工作区" });
+    await 等待条件("document.querySelectorAll('[data-waybill-sidebar-mark]').length === 3", 4000, "三个已接入标记");
+    await 等待条件("document.querySelector('[data-waybill-sidebar-hover]') !== null", 3000, "悬浮说明挂载");
+    assert.equal(d.摘要调用, 1, "多行与悬浮槽必须合并为一次摘要请求");
+    assert.equal(d.calls.filter(([op]) => op === "indicators").length, 1);
+    assert.ok(await 求值("window.__harness.注入.includes('settings.section') && window.__harness.注入.includes('sidebar.session.row.trailing') && window.__harness.注入.includes('sidebar.session.row.hover')"));
+    assert.equal(await 求值("window.__harness.槽('sidebar.session.row.trailing').length"), 1);
+    assert.equal(await 求值("window.__harness.槽('sidebar.session.row.hover').length"), 1);
+    for (const id of [a, b, c]) {
+      assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')"), true, "已绑定行应有标记 " + id);
+      assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-demo-other-mark]')"), true);
+    }
+    assert.equal(await 求值("document.querySelector('[data-demo-row=\"" + u + "\"] [data-waybill-sidebar-mark]') === null"), true, "未绑定对话不得显示标记");
+    const 图标 = await 求值JSON("JSON.stringify((function(){var e=document.querySelector('[data-demo-row=\"" + a + "\"] [data-waybill-sidebar-mark]');var c=getComputedStyle(e);var r=e.getBoundingClientRect();return {role:e.getAttribute('role'), 名称:e.getAttribute('aria-label'), 提示:e.getAttribute('title'), 文本:e.innerText.trim(), 颜色:c.color, 宽:r.width, 高:r.height};})())");
+    assert.equal(图标.role, "img");
+    assert.equal(图标.名称, "已接入");
+    assert.ok(图标.提示.includes("已接入外部智能体"));
+    assert.ok(图标.文本.includes("已接入"));
+    const 颜色 = (图标.颜色.match(/\d+/g) || []).map(Number);
+    assert.ok(颜色.length >= 3 && 颜色[2] > 颜色[0] && 颜色[2] > 颜色[1], "图标应为蓝色：" + 图标.颜色);
+    assert.ok(图标.宽 <= 16 && 图标.高 <= 20);
+    const 悬浮 = await 求值("document.querySelector('[data-waybill-sidebar-hover]').innerText");
+    assert.ok(悬浮.includes("已接入外部智能体。该对话可能收到外部任务，请谨慎手动发送指令。"));
+    assert.ok(!悬浮.includes("外部客户端") && !悬浮.includes("旧版") && !悬浮.includes("规划中"));
+    const 几何 = await 求值JSON("JSON.stringify((function(){var row=document.querySelector('[data-demo-row=\"" + a + "\"]');var time=row.querySelector('.demo-time').getBoundingClientRect();var other=row.querySelector('[data-demo-other-mark]').getBoundingClientRect();var mark=row.querySelector('[data-waybill-sidebar-mark]').getBoundingClientRect();var pin=row.querySelector('.demo-pin').getBoundingClientRect();var rr=row.getBoundingClientRect();var longRow=document.querySelector('[data-demo-row=\"" + c + "\"]');var longTitle=longRow.querySelector('.demo-title');return {时间右:time.right,其他左:other.left,其他右:other.right,标记左:mark.left,标记右:mark.right,置顶左:pin.left,行高:rr.height,长行高:longRow.getBoundingClientRect().height,长标题截断:longTitle.scrollWidth>longTitle.clientWidth,无横向溢出:document.documentElement.scrollWidth<=innerWidth+1,左侧:!!row.querySelector('.demo-status-dot'),其他:!!row.querySelector('[data-demo-other-mark]'),置顶:!!row.querySelector('.demo-pin')};})())");
+    assert.ok(几何.时间右 <= 几何.其他左 + 0.5, "时间后顺序");
+    assert.ok(几何.其他右 <= 几何.标记左 + 0.5, "其他标记保留");
+    assert.ok(几何.标记右 <= 几何.置顶左 + 0.5, "置顶标记保留");
+    assert.equal(几何.行高, 32);
+    assert.equal(几何.长行高, 32);
+    assert.equal(几何.长标题截断, true);
+    assert.equal(几何.无横向溢出, true);
+    assert.ok(几何.左侧 && 几何.其他 && 几何.置顶);
+
+    const 浅色文件 = await 截图("D6-sidebar-light.png");
+    await 求值("document.body.setAttribute('data-ds-dark-theme','1'); true");
+    await 睡(120);
+    const 深色图标 = await 求值("getComputedStyle(document.querySelector('[data-demo-row=\"" + a + "\"] [data-waybill-sidebar-mark]')).color");
+    const 深色RGB = (深色图标.match(/\d+/g) || []).map(Number);
+    assert.ok(深色RGB.length >= 3 && 深色RGB[2] > 深色RGB[0] && 深色RGB[2] > 深色RGB[1], "深色图标应保持蓝色：" + 深色图标);
+    const 深色文件 = await 截图("D6-sidebar-dark.png");
+    await 求值("document.body.removeAttribute('data-ds-dark-theme'); true");
+    await 发("Emulation.setDeviceMetricsOverride", { width: 320, height: 560, deviceScaleFactor: 1, mobile: false }, sid);
+    await 睡(160);
+    const 窄屏 = await 求值JSON("JSON.stringify({宽:innerWidth,横向溢出:document.documentElement.scrollWidth>innerWidth+1,行高:document.querySelector('.demo-session-row').getBoundingClientRect().height,标记:document.querySelectorAll('[data-waybill-sidebar-mark]').length})");
+    assert.equal(窄屏.宽, 320);
+    assert.equal(窄屏.横向溢出, false);
+    assert.equal(窄屏.行高, 32);
+    assert.equal(窄屏.标记, 3);
+    const 窄屏文件 = await 截图("D6-sidebar-narrow.png");
+    console.log("SIDEBAR_SCREENSHOTS=" + JSON.stringify({ 浅色文件, 深色文件, 窄屏文件 }));
+    assert.equal(异常们.length, 0);
+  } finally { await 发("Emulation.clearDeviceMetricsOverride", {}, sid); }
+});
+
+test("D6.2 审批与解绑触发侧栏摘要刷新，撤权后移除旧标记", async () => {
+  const d = 审批样本();
+  const 旧 = "session-side-existing-0001", 新 = "session-side-approved-0002";
+  安装侧栏摘要(d, [{ sessionId: 旧, expiresAt: Date.now() + 600000 }]);
+  const 原邀请 = d.invitations;
+  d.invitations = (op, body) => {
+    const r = 原邀请(op, body);
+    if (op === "decide" && body.decision === "approve") d.摘要项.push({ sessionId: 新, expiresAt: Date.now() + 600000 });
+    return r;
+  };
+  const 原响应 = d.respond;
+  d.respond = op => {
+    const r = 原响应(op);
+    if (op === "revoke") d.摘要项 = d.摘要项.filter(x => x.sessionId !== 旧);
+    return r;
+  };
+  await 打开动态页(d);
+  await 点按钮("使用说明", "document.querySelector('.wb-root')");
+  await 等待条件("!!window.__h.找弹窗('使用说明')", 3000);
+  const 说明 = await 求值("window.__h.找弹窗('使用说明').innerText");
+  assert.ok(说明.includes("项目侧栏提醒：") && 说明.includes("蓝色「已接入」图标"));
+  assert.ok(说明.includes("已接入外部智能体。该对话可能收到外部任务，请谨慎手动发送指令。"));
+  await 点按钮("返回列表", "window.__h.找弹窗('使用说明')");
+  await 等待条件("window.__h.找弹窗('使用说明') === null", 3000);
+  await 挂载侧栏([
+    { id: 旧, title: "原有已绑定对话", time: "18:05" },
+    { id: 新, title: "新批准的对话", time: "18:03" },
+  ], { hoverId: 新, withApp: true });
+  await 等待条件("document.querySelectorAll('[data-waybill-sidebar-mark]').length === 1", 4000);
+  assert.equal(d.摘要调用, 1);
+  await 打开审批(d);
+  await 点按钮("确认绑定", "window.__h.找弹窗('核对绑定申请')");
+  await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('已确认绑定')", 4000);
+  await 等待条件("document.querySelector('[data-demo-row=\"" + 新 + "\"] [data-waybill-sidebar-mark]') !== null", 4000, "审批后出现新标记");
+  assert.equal(d.摘要调用, 2, "审批成功后应与面板动作合并刷新一次");
+  await 点按钮("解绑", "document.querySelector('tr[data-binding-status=bound]')");
+  await 等待条件("!!window.__h.找弹窗('确认解绑')", 3000);
+  await 点按钮("确认解绑", "window.__h.找弹窗('确认解绑')");
+  await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('已解绑')", 4000);
+  await 等待条件("document.querySelector('[data-demo-row=\"" + 旧 + "\"] [data-waybill-sidebar-mark]') === null", 4000, "解绑后移除旧标记");
+  assert.ok(await 求值("!!document.querySelector('[data-demo-row=\"" + 新 + "\"] [data-waybill-sidebar-mark]')"), "未撤销的标记保留");
+  assert.equal(d.摘要调用, 3, "解绑成功后刷新一次摘要");
+});
+
+test("D6.2 侧栏摘要过期、隐藏恢复、失权与宿主切换清除并重新核实", async () => {
+  {
+    const id = "session-expire-0001";
+    const d = 侧栏样本([{ sessionId: id, expiresAt: Date.now() + 1000 }]);
+    await 打开裸页(d);
+    await 挂载侧栏([{ id, title: "短期限绑定对话" }], { hoverId: id });
+    await 等待条件("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]') !== null", 3000);
+    const 前 = d.摘要调用;
+    await 等待条件("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]') === null", 2500, "到期后本地移除标记");
+    assert.equal(d.摘要调用, 前, "未到轮询时应由本地到期移除");
+  }
+  {
+    const id = "session-hidden-0001";
+    const d = 侧栏样本([{ sessionId: id, expiresAt: Date.now() + 600000 }]);
+    await 打开裸页(d);
+    await 挂载侧栏([{ id, title: "隐藏恢复对话" }], { hoverId: id });
+    await 等待条件("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]') !== null", 3000);
+    assert.equal(d.摘要调用, 1);
+    const 旧响应 = 侧栏响应(d, [{ sessionId: id, expiresAt: Date.now() + 600000 }])[1];
+    let 已延迟 = false;
+    d.摘要处理 = dd => {
+      if (!已延迟) { 已延迟 = true; return [200, 旧响应, 350]; }
+      return [200, 侧栏响应(dd, [])[1]];
+    };
+    await 求值("window.__harness.触发('connection/reset'); true");
+    await 等待条件("!document.querySelector('[data-waybill-sidebar-mark]')", 2000, "宿主重置先清除旧标记");
+    await 求值("Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});document.dispatchEvent(new Event('visibilitychange')); true");
+    await 睡(80);
+    assert.equal(d.摘要调用, 2);
+    await 求值("Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'});document.dispatchEvent(new Event('visibilitychange')); true");
+    for (let i = 0; i < 100 && d.摘要调用 < 3; i++) await 睡(10);
+    assert.equal(d.摘要调用, 3, "恢复可见后只发当前代次请求");
+    await 睡(430);
+    assert.equal(await 求值("!document.querySelector('[data-waybill-sidebar-mark]')"), true, "迟到旧响应不得恢复旧标记");
+    await 求值("delete document.visibilityState; true");
+    assert.equal(d.摘要调用, 3, "可见时摘要为空，不重复请求");
+    d.摘要处理 = null;
+    d.摘要项 = [{ sessionId: id, expiresAt: Date.now() + 600000 }];
+    await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+    await 等待条件("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]') !== null", 4000, "恢复后重新核实显示");
+    assert.equal(d.摘要调用, 4);
+  }
+  {
+    const id = "session-403-0001";
+    const d = 侧栏样本([{ sessionId: id, expiresAt: Date.now() + 600000 }]);
+    await 打开裸页(d);
+    await 挂载侧栏([{ id, title: "失权对话" }], { hoverId: id });
+    await 等待条件("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]') !== null", 3000);
+    d.摘要处理 = () => [403, { error: { code: "forbidden", message: "无权" } }];
+    await 求值("window.__harness.触发('connection/reset'); true");
+    await 等待条件("!document.querySelector('[data-waybill-sidebar-mark]')", 3000, "失权清除旧标记");
+    d.摘要处理 = null;
+    await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+    await 等待条件("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]') !== null", 4000, "权限恢复后重新核实");
+  }
+  {
+    const id1 = "session-host-aaaa", id2 = "session-host-bbbb";
+    const d = 侧栏样本([{ sessionId: id1, expiresAt: Date.now() + 600000 }]);
+    await 打开裸页(d);
+    await 挂载侧栏([{ id: id1, title: "旧宿主绑定" }, { id: id2, title: "新宿主对话" }], { hoverId: id1 });
+    await 等待条件("document.querySelector('[data-demo-row=\"" + id1 + "\"] [data-waybill-sidebar-mark]') !== null", 3000);
+    d.摘要项 = [{ sessionId: id2, expiresAt: Date.now() + 600000 }];
+    await 求值("window.__harness.触发('connection/reset'); true");
+    await 等待条件("document.querySelector('[data-demo-row=\"" + id1 + "\"] [data-waybill-sidebar-mark]') === null && document.querySelector('[data-demo-row=\"" + id2 + "\"] [data-waybill-sidebar-mark]') !== null", 4000, "切换宿主后标记更新");
+    assert.equal(d.摘要调用, 2);
+  }
+});
+
+test("D6.2 默认入口不支持摘要时不轮询，卸载与迟到响应移除标记", async () => {
+  {
+    const d = 侧栏样本([]);
+    d.摘要处理 = () => [405, { error: { code: "method_not_allowed", message: "只支持 POST" } }];
+    await 打开裸页(d);
+    await 挂载侧栏([{ id: "session-default-1", title: "默认只读对话" }, { id: "session-default-2", title: "另一对话" }]);
+    for (let i = 0; i < 100 && d.摘要调用 < 1; i++) await 睡(10);
+    assert.equal(d.摘要调用, 1);
+    await 睡(200);
+    assert.equal(await 求值("document.querySelectorAll('[data-waybill-sidebar-mark]').length"), 0);
+    assert.equal(await 求值("document.querySelectorAll('.demo-session-row').length"), 2, "原侧栏行保持可用");
+    await 睡(5300);
+    assert.equal(d.摘要调用, 1, "默认只读入口不支持摘要时不得继续轮询");
+    await 求值("Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});document.dispatchEvent(new Event('visibilitychange')); true");
+    await 求值("delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange')); true");
+    await 睡(120);
+    assert.equal(d.摘要调用, 1, "不支持时隐藏恢复也不反复重试");
+    assert.equal(异常们.length, 0);
+  }
+  {
+    const id = "session-dispose-0001";
+    const d = 侧栏样本([{ sessionId: id, expiresAt: Date.now() + 600000 }]);
+    await 打开裸页(d);
+    await 挂载侧栏([{ id, title: "卸载对话" }], { hoverId: id });
+    await 等待条件("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]') !== null", 3000);
+    const 旧 = 侧栏响应(d, [{ sessionId: id, expiresAt: Date.now() + 600000 }])[1];
+    d.摘要处理 = () => [200, 旧, 350];
+    await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+    for (let i = 0; i < 80 && d.摘要调用 < 2; i++) await 睡(10);
+    assert.equal(d.摘要调用, 2);
+    await 求值("window.__harness.清理插件(); true");
+    await 等待条件("!document.querySelector('[data-waybill-sidebar-mark]')", 2000, "卸载后清除标记");
+    await 睡(430);
+    assert.equal(await 求值("!document.querySelector('[data-waybill-sidebar-mark]')"), true, "卸载后迟到响应不得恢复标记");
+    await 睡(5200);
+    assert.equal(d.摘要调用, 2, "卸载后停止轮询");
+    assert.equal(await 求值("document.querySelectorAll('.demo-session-row').length"), 1, "宿主行不被卸载");
+    await 求值("window.__harness.卸载侧栏(); true");
+  }
+});
+
+test("D6.2 返修：连续正常刷新与单条到期不使有效标记和悬浮说明闪烁", async () => {
+  {
+    const a = "session-steady-0001";
+    const d = 侧栏样本([{ sessionId: a, expiresAt: Date.now() + 600000 }]);
+    await 打开裸页(d);
+    await 挂载侧栏([{ id: a, title: "持续连接对话", time: "18:10", pinned: true }], { hoverId: a });
+    await 等待条件("!!document.querySelector('[data-waybill-sidebar-mark]') && !!document.querySelector('[data-waybill-sidebar-hover]')", 4000);
+    assert.equal(d.摘要调用, 1);
+    await 求值("(function(){ window.__闪={标记移除:0,悬浮移除:0,采样:[]}; function 含(n,sel){ return n && n.nodeType===1 && (n.matches(sel) || !!n.querySelector(sel)); } window.__闪观察=new MutationObserver(function(ms){ for (var i=0;i<ms.length;i++) for (var j=0;j<ms[i].removedNodes.length;j++){ var n=ms[i].removedNodes[j]; if (含(n,'[data-waybill-sidebar-mark]')) window.__闪.标记移除++; if (含(n,'[data-waybill-sidebar-hover]')) window.__闪.悬浮移除++; } }); window.__闪观察.observe(document.querySelector('.demo-sidebar'),{childList:true,subtree:true}); window.__闪计时=setInterval(function(){ var m=document.querySelector('[data-waybill-sidebar-mark]'); var h=document.querySelector('[data-waybill-sidebar-hover]'); var t=document.querySelector('.demo-time'); window.__闪.采样.push({标记:!!m,悬浮:!!h,时间左:t?t.getBoundingClientRect().left:null}); },4); })()");
+    for (let 轮 = 0; 轮 < 2; 轮++) {
+      const 前 = d.摘要调用;
+      await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+      for (let i = 0; i < 100 && d.摘要调用 <= 前; i++) await 睡(10);
+      assert.equal(d.摘要调用, 前 + 1);
+      await 睡(140);
+    }
+    const 结果 = await 求值JSON("JSON.stringify((function(){ window.__闪观察.disconnect(); clearInterval(window.__闪计时); return window.__闪; })())");
+    assert.equal(d.摘要调用, 3);
+    assert.equal(结果.标记移除, 0, "正常刷新不得移除有效图标");
+    assert.equal(结果.悬浮移除, 0, "正常刷新不得移除有效悬浮说明");
+    assert.ok(结果.采样.length > 5);
+    const 左 = 结果.采样[0].时间左;
+    assert.ok(结果.采样.every(x => x.标记 && x.悬浮 && x.时间左 === 左), "刷新期间图标、悬浮说明和时间位置应连续");
+  }
+  {
+    const 甲 = "session-expire-one", 乙 = "session-remain-two";
+    const d = 侧栏样本([{ sessionId: 甲, expiresAt: Date.now() + 1200 }, { sessionId: 乙, expiresAt: Date.now() + 600000 }]);
+    await 打开裸页(d);
+    await 挂载侧栏([{ id: 甲, title: "即将到期对话", time: "18:11" }, { id: 乙, title: "持续有效对话", time: "18:12", pinned: true }], { hoverId: 乙 });
+    await 等待条件("document.querySelectorAll('[data-waybill-sidebar-mark]').length === 2 && !!document.querySelector('[data-waybill-sidebar-hover]')", 4000);
+    await 求值("(function(){ window.__剩={标记移除:0,悬浮移除:0,采样:[]}; function 含(n,sel){ return n && n.nodeType===1 && (n.matches(sel) || !!n.querySelector(sel)); } window.__剩标记=new MutationObserver(function(ms){ for (var i=0;i<ms.length;i++) for (var j=0;j<ms[i].removedNodes.length;j++) if (含(ms[i].removedNodes[j],'[data-waybill-sidebar-mark]')) window.__剩.标记移除++; }); window.__剩悬浮=new MutationObserver(function(ms){ for (var i=0;i<ms.length;i++) for (var j=0;j<ms[i].removedNodes.length;j++) if (含(ms[i].removedNodes[j],'[data-waybill-sidebar-hover]')) window.__剩.悬浮移除++; }); window.__剩标记.observe(document.querySelector('[data-demo-row=\"" + 乙 + "\"]'),{childList:true,subtree:true}); window.__剩悬浮.observe(document.querySelector('.demo-hover-card'),{childList:true,subtree:true}); window.__剩计时=setInterval(function(){ var row=document.querySelector('[data-demo-row=\"" + 乙 + "\"]'); var m=row && row.querySelector('[data-waybill-sidebar-mark]'); var h=document.querySelector('[data-waybill-sidebar-hover]'); var t=row && row.querySelector('.demo-time'); window.__剩.采样.push({标记:!!m,悬浮:!!h,时间左:t?t.getBoundingClientRect().left:null}); },4); })()");
+    const 前 = d.摘要调用;
+    await 等待条件("document.querySelector('[data-demo-row=\"" + 甲 + "\"] [data-waybill-sidebar-mark]') === null", 3000, "单条到期移除");
+    await 睡(140);
+    assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + 乙 + "\"] [data-waybill-sidebar-mark]')"), true, "另一条仍显示");
+    assert.equal(await 求值("!!document.querySelector('[data-waybill-sidebar-hover]')"), true);
+    const 结果 = await 求值JSON("JSON.stringify((function(){ window.__剩标记.disconnect(); window.__剩悬浮.disconnect(); clearInterval(window.__剩计时); return window.__剩; })())");
+    assert.equal(结果.标记移除, 0, "单条到期不得移除另一条的图标");
+    assert.equal(结果.悬浮移除, 0, "单条到期不得移除另一条的悬浮说明");
+    assert.ok(结果.采样.length > 5);
+    assert.ok(结果.采样.every(x => x.标记 && x.悬浮 && x.时间左 === 结果.采样[0].时间左));
+    assert.equal(d.摘要调用, 前, "本地到期无需额外请求");
+  }
+});
+
+test("D6.2 返修：404/405 不支持状态跨卸载重挂保留，宿主重置和插件重载后可重新探测", async () => {
+  for (const 状态码 of [404, 405]) {
+    const id = "session-unsupported-" + 状态码;
+    const d = 侧栏样本([{ sessionId: id, expiresAt: Date.now() + 600000 }]);
+    d.摘要处理 = () => [状态码, { error: { code: 状态码 === 404 ? "not_found" : "method_not_allowed" } }];
+    await 打开裸页(d);
+    for (let 轮 = 0; 轮 < 4; 轮++) {
+      await 挂载侧栏([{ id, title: "不支持摘要对话" }]);
+      if (轮 === 0) {
+        for (let i = 0; i < 100 && d.摘要调用 < 1; i++) await 睡(10);
+      } else {
+        await 睡(100);
+      }
+      assert.equal(d.摘要调用, 1, 状态码 + " 第 " + (轮 + 1) + " 次挂载不应重复探测");
+      assert.equal(await 求值("document.querySelectorAll('[data-waybill-sidebar-mark]').length"), 0);
+      await 求值("window.__harness.卸载侧栏(); true");
+      await 睡(50);
+    }
+    d.摘要处理 = null;
+    await 求值("window.__harness.触发('connection/reset'); true");
+    await 睡(80);
+    assert.equal(d.摘要调用, 1, "无人订阅时宿主重置不应立即请求");
+    await 挂载侧栏([{ id, title: "重置后重新核实" }]);
+    for (let i = 0; i < 100 && d.摘要调用 < 2; i++) await 睡(10);
+    assert.equal(d.摘要调用, 2, "宿主重置后应允许再次探测");
+    await 等待条件("document.querySelectorAll('[data-waybill-sidebar-mark]').length === 1", 3000);
+    await 求值("window.__harness.卸载侧栏(); true");
+    await 睡(50);
+    d.摘要处理 = () => [状态码, { error: { code: 状态码 === 404 ? "not_found" : "method_not_allowed" } }];
+    await 打开裸页(d);
+    await 挂载侧栏([{ id, title: "插件重载后探测" }]);
+    for (let i = 0; i < 100 && d.摘要调用 < 3; i++) await 睡(10);
+    assert.equal(d.摘要调用, 3, "插件重新加载应允许重新探测一次");
+    assert.equal(await 求值("document.querySelectorAll('[data-waybill-sidebar-mark]').length"), 0);
+    await 求值("window.__harness.卸载侧栏(); true");
+    await 睡(50);
   }
 });
