@@ -67,7 +67,8 @@ const 假ctx = {
   },
 };
 const 处理器 = 面板.建面板处理器({ ctx: 假ctx, 包名: "dsh-waybill", 版本: 包版本,
-  管理能力: () => ({ dynamicBinding: !!状态.动态, projectScope: !!状态.动态?.projects, targetSelection: !!状态.动态?.targets }) });
+  管理能力: () => ({ dynamicBinding: !!状态.动态, projectScope: !!状态.动态?.projects, targetSelection: !!状态.动态?.targets,
+    invitationCodes: !!状态.动态?.invitations }) });
 
 function 捕获调用(req) {
   return new Promise((resolve) => {
@@ -176,7 +177,7 @@ const 服务器 = createServer(async (req, res) => {
         res.writeHead(403).end();
         return;
       }
-      const [status, data, delay] = 区 === "projects" || 区 === "targets" ? d[区](op, JSON.parse(body)) : d.respond(op);
+      const [status, data, delay] = ["projects", "targets", "invitations"].includes(区) ? d[区](op, JSON.parse(body)) : d.respond(op);
       if (!status) { res.destroy(); return; }
       if (status === "cut") { 发截断响应(res, 200); return; }
       const text = JSON.stringify(data);
@@ -805,6 +806,230 @@ test("D3 项目页截止时收回对话预览，选择不能因重选或刷新�
   await 等待条件("document.body.innerText.includes('已到期')", 4000);
   assert.doesNotMatch(await 页面文本(), /绑定预览|aaaa0001/);
   assert.equal(d.请求().length, 3);
+});
+
+function 邀请样本() {
+  const d = 对话样本();
+  d.表.pending = [];
+  d.期限 = Date.now() + 260000;
+  d.操作 = () => d.请求().filter(([op]) => op.startsWith("invitations/"));
+  d.invitations = (op, body) => {
+    if (op === "list") {
+      d.actionId = crypto.randomUUID();
+      return [200, { ok: true, items: d.表.pending.map(x => ({ ...x, actionId: d.actionId })) }];
+    }
+    if (op === "issue" ? body.selectionId !== d.selection.selectionId : body.actionId !== d.actionId) return [409, {}];
+    if (op === "cancel") { d.表.pending = []; return [200, { ok: true }]; }
+    if (!["issue", "reissue"].includes(op)) return [400, {}];
+    const inviteView = crypto.randomUUID();
+    // 新旧码同目标、同截止时间。仅用模拟码截图和验证剪贴板。
+    d.code = "DEMO".padEnd(22, "_") + "." + (op === "issue" ? "FIRST" : "SECOND").padEnd(32, "0");
+    delete d.表.targetView;
+    d.表.pending = [{ title: d.selection.title, sessionShort: d.selection.sessionShort,
+      branch: "develop", worktreeShort: "read", inviteView, deadline: d.期限, hasApplication: false }];
+    return [200, { ok: true, code: d.code, deadline: d.期限, inviteView }];
+  };
+  return d;
+}
+async function 到签发(d) {
+  await 选对话页(d);
+  await 点对话(1);
+  await 等待条件("!!window.__h.找弹窗('绑定预览')");
+  assert.equal(d.操作().length, 0);
+}
+async function 显示码(d) {
+  await 到签发(d);
+  await 点按钮("生成绑定码");
+  await 等待条件("document.querySelector('.wb-ticket')?.textContent.length===55");
+}
+async function 码详情() {
+  await 等待条件("!!document.querySelector('tr[data-binding-status=pending] .wb-title-btn')");
+  await 求值("document.querySelector('tr[data-binding-status=pending] .wb-title-btn').click()");
+  await 等待条件("!!window.__h.找弹窗('待绑定详情')");
+}
+
+test("D4 确认后只签发一次，主动复制申请指令，刷新保留原窗口，关闭后无法取回", async () => {
+  const d = 邀请样本();
+  await 发("Emulation.setDeviceMetricsOverride", { width: 1000, height: 860, deviceScaleFactor: 1, mobile: false }, sid);
+  try {
+    await 到签发(d);
+    await 安装模拟剪贴板();
+    await 求值("(()=>{const b=document.querySelector('dialog .wb-primary');b.click();b.click()})()");
+    await 等待条件("document.querySelector('.wb-ticket')?.textContent.length===55");
+    assert.deepEqual(d.操作(), [["invitations/issue", { selectionId: d.selection.selectionId }]]);
+    assert.equal(await 求值("window.__clip.writes.length"), 0);
+    assert.equal(await 求值("document.querySelector('.wb-ticket').textContent"), d.code);
+    await 截图("D4-code.png");
+    await 点按钮("刷新");
+    await 等待条件("document.querySelector('.wb-time')?.textContent.includes(':')");
+    await 求值("document.body.setAttribute('data-ds-dark-theme','1')");
+    await 发("Emulation.setDeviceMetricsOverride", { width: 360, height: 800, deviceScaleFactor: 1, mobile: false }, sid);
+    await 截图("D4-narrow.png");
+    assert.ok(await 求值("['dialog','.wb-ticket'].every(s=>{const e=document.querySelector(s);return e.scrollWidth<=e.clientWidth+1 && e.scrollHeight<=e.clientHeight+1})"));
+    await 点按钮("复制绑定指令");
+    const 文本 = await 求值("window.__clip.writes[0]");
+    assert.deepEqual(JSON.parse(文本.split("\n")[1]), { op: "apply", code: d.code });
+    assert.doesNotMatch(文本, /D:|接口审计|bbbb0002|dispatch|https?:/);
+    await 求值("window.__clip.resolves[0]()");
+    await 等待条件("document.body.innerText.includes('绑定指令已复制')");
+    await 点按钮("关闭");
+    await 等待条件("!document.querySelector('dialog')");
+    await 码详情();
+    assert.ok(!JSON.stringify(d.calls).includes(d.code));
+    assert.ok(!(await 求值("document.body.innerHTML+location.href+JSON.stringify(localStorage)+JSON.stringify(sessionStorage)")).includes(d.code));
+    assert.equal(d.操作().length, 1);
+  } finally { await 发("Emulation.clearDeviceMetricsOverride", {}, sid); }
+});
+
+test("D4 取消与重发须二次确认，返回不变更，已兑换不再提供操作", async () => {
+  const d = 邀请样本();
+  await 显示码(d);
+  const 旧 = d.code;
+  await 点按钮("关闭");
+  await 码详情();
+  await 点按钮("取消绑定码");
+  await 等待条件("!!window.__h.找弹窗('取消绑定码？')");
+  await 点按钮("返回");
+  assert.equal(d.操作().length, 2);
+  await 码详情();
+  await 点按钮("重新生成");
+  await 等待条件("!!window.__h.找弹窗('重新生成绑定码？')");
+  const id = d.actionId;
+  await 点按钮("确认重新生成");
+  await 等待条件("document.querySelector('.wb-ticket')?.textContent.includes('SECOND')");
+  assert.deepEqual(d.操作().at(-1), ["invitations/reissue", { actionId: id }]);
+  assert.ok(!(await 页面文本()).includes(旧));
+  const [新] = d.表.pending;
+  d.表.pending = [{ ...新, hasApplication: true, inviteView: undefined }];
+  await 点按钮("刷新");
+  await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('待核对申请')");
+  await 码详情();
+  assert.doesNotMatch(await 求值("document.querySelector('dialog').innerText"), /重新生成|取消绑定码|复制绑定指令/);
+  const e = 邀请样本();
+  await 显示码(e);
+  await 点按钮("关闭");
+  await 码详情();
+  await 点按钮("取消绑定码");
+  await 等待条件("!!window.__h.找弹窗('取消绑定码？')");
+  await 点按钮("确认取消绑定码");
+  await 等待条件("document.body.innerText.includes('已取消绑定码') && !document.querySelector('tr[data-binding-status=pending]')");
+  assert.deepEqual(e.操作().at(-1), ["invitations/cancel", { actionId: e.actionId }]);
+});
+
+test("D4 响应丢失或错配只复查列表，拒绝过期、无效或已被替换的码", async () => {
+  for (const 故障 of ["截断", "断流", "换码", "超期", "篡改", "延期", "分支", "禁止"]) {
+    const d = 邀请样本(), 正常 = d.invitations;
+    d.invitations = (op, body) => {
+      // Chrome 在未收到响应头时可能重传同一 POST。按宿主语义，旧选择只能拒绝。
+      if (d.code) return [409, {}];
+      const [, r] = 正常(op, body);
+      if (故障 === "截断") return ["cut"];
+      if (故障 === "断流") return [0];
+      if (故障 === "换码") d.表.pending[0].inviteView = crypto.randomUUID();
+      if (故障 === "超期") r.deadline = Date.now() - 1;
+      if (故障 === "篡改") r.code += "!";
+      if (故障 === "延期") r.deadline++;
+      if (故障 === "分支") d.表.pending[0].branch = "wrong";
+      if (故障 === "禁止") return [403, {}];
+      return [200, r];
+    };
+    await 到签发(d);
+    await 求值(`(()=>{
+      window.__seen=false;
+      window.__issue=0;
+      const send=window.fetch;
+      window.fetch=(url,opts)=>{if(String(url).endsWith('/issue'))window.__issue++;return send(url,opts)};
+      new MutationObserver(()=>{if(document.querySelector('.wb-ticket'))window.__seen=true})
+        .observe(document.body,{childList:true,subtree:true});
+    })()`);
+    await 点按钮("生成绑定码");
+    await 等待条件("!document.querySelector('dialog') && " + (故障 === "禁止" ? "document.body.innerText.includes('权限不足')" :
+      "!!document.querySelector('tr[data-binding-status=pending]')"), 4000, 故障);
+    assert.equal(await 求值("window.__seen"), false, 故障);
+    assert.equal(await 求值("window.__issue"), 1, 故障);
+    assert.ok(d.操作().length >= 1);
+    for (const 操作 of d.操作()) assert.deepEqual(操作, ["invitations/issue", { selectionId: d.selection.selectionId }]);
+  }
+});
+
+test("D4 确认前重发、交换操作或审批，不能按相同标题或相同期限操作新邀请", async () => {
+  for (const 故障 of ["新版本", "兑换", "重复操作", "确认中换码", "旧操作被拒"]) {
+    const d = 邀请样本(), 原 = d.invitations;
+    await 显示码(d);
+    await 点按钮("关闭");
+    await 码详情();
+    d.invitations = (op, body) => {
+      if (op === "cancel") return [409, {}];
+      const [, r] = 原(op, body);
+      if (故障 === "新版本") r.items[0].inviteView = crypto.randomUUID();
+      if (故障 === "兑换") r.items[0].hasApplication = true;
+      if (故障 === "重复操作") r.items.push({ ...r.items[0], inviteView: crypto.randomUUID() });
+      return [200, r];
+    };
+    await 点按钮("取消绑定码");
+    if (故障 === "确认中换码" || 故障 === "旧操作被拒") {
+      await 等待条件("!!window.__h.找弹窗('取消绑定码？')");
+      if (故障 === "确认中换码") {
+        d.表.pending[0].inviteView = crypto.randomUUID();
+        await 点按钮("刷新");
+      } else await 点按钮("确认取消绑定码");
+    }
+    await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('待绑定列表')", 3500, 故障);
+    assert.equal(d.操作().length, 故障 === "旧操作被拒" ? 3 : 2);
+  }
+});
+
+test("D4 原码在到期、隐藏、页面退出、失权、能力撤回和核实失败时清除，迟到复制不恢复", async () => {
+  for (const 场景 of ["到期", "隐藏", "退出", "失权", "能力", "失败", "重发"]) {
+    const d = 邀请样本();
+    if (场景 === "到期") d.期限 = Date.now() + 2000;
+    await 显示码(d);
+    await 安装模拟剪贴板();
+    await 点按钮("复制绑定指令");
+    if (场景 === "隐藏") await 求值("Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});document.dispatchEvent(new Event('visibilitychange'))");
+    else if (场景 === "退出") await 求值("window.dispatchEvent(new PageTransitionEvent('pagehide'))");
+    else if (场景 !== "到期") {
+      if (场景 === "失权") d.respond = () => [403, {}];
+      if (场景 === "能力") delete d.invitations;
+      if (场景 === "失败") d.respond = () => [503, {}];
+      if (场景 === "重发") d.表.pending[0].inviteView = crypto.randomUUID();
+      await 点按钮("刷新");
+    }
+    await 等待条件("!document.querySelector('dialog')", 4000, 场景);
+    await 求值("window.__clip.rejects[0](new Error('late'))");
+    assert.equal(await 求值("window.__clip.execs.length"), 0);
+    assert.ok(!(await 求值("document.body.innerHTML")).includes(d.code));
+    assert.doesNotMatch(await 页面文本(), /未能复制|指令已复制/);
+  }
+});
+
+test("D4 在途发码隐藏后丢弃迟到响应，复制失败仅允许用户重试", async () => {
+  const d = 邀请样本(), 原 = d.invitations;
+  d.invitations = (...args) => [...原(...args), 450];
+  await 到签发(d);
+  await 点按钮("生成绑定码");
+  for (let i = 0; !d.code && i < 100; i++) await 睡(10);
+  assert.ok(d.code);
+  await 求值("Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});document.dispatchEvent(new Event('visibilitychange'))");
+  await 等待条件("!document.querySelector('dialog')");
+  await 求值("delete document.visibilityState;document.dispatchEvent(new Event('visibilitychange'))");
+  await 等待条件("!!document.querySelector('tr[data-binding-status=pending]')");
+  await 睡(500);
+  assert.equal(d.操作().length, 1);
+  assert.ok(!(await 求值("document.body.innerHTML")).includes(d.code));
+  const e = 邀请样本();
+  await 显示码(e);
+  await 安装模拟剪贴板();
+  await 点按钮("复制绑定指令");
+  await 点按钮("复制绑定指令");
+  await 求值("window.__clip.rejects[0](new Error('denied'))");
+  await 等待条件("document.body.innerText.includes('未能复制')");
+  assert.equal(await 求值("window.__clip.writes.length"), 1);
+  await 点按钮("复制绑定指令");
+  await 求值("window.__clip.resolves[1]()");
+  await 等待条件("document.body.innerText.includes('绑定指令已复制')");
+  assert.equal(e.操作().length, 1);
+  assert.deepEqual(异常们, []);
 });
 
 function 动态样本() {

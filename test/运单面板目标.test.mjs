@@ -2445,11 +2445,41 @@ async function 邀请站环境(t) {
 function 检查签发(r) {
   assert.equal(r.status, 200);
   assert.equal(r.headers.get("cache-control"), "no-store");
-  assert.deepEqual(Object.keys(r.data).sort(), ["code", "deadline", "ok"]);
+  assert.deepEqual(Object.keys(r.data).sort(), ["code", "deadline", "inviteView", "ok"]);
   assert.ok(r.data.ok && /^[\w-]{22}\.[\w-]{32}$/.test(r.data.code));
   assert.ok(r.data.deadline > Date.now() && r.data.deadline <= Date.now() + 300000);
   return r.data.code;
 }
+
+test("D4 列表仅关联同一登录的当前码，重发、兑换和交接收回旧展示编号", async t => {
+  const e = await 邀请站环境(t);
+  const 总表 = async () => (await e.请求("overview", {}, {}, e.origin + "/api/waybill/v1/grants/")).data;
+  const r = await e.签发(await e.选定());
+  const code = 检查签发(r);
+  const view = r.data.inviteView;
+  assert.ok(view && view !== code.split(".")[0]);
+  assert.equal((await 总表()).targetView, undefined);
+  assert.equal((await 总表()).pending[0].inviteView, view);
+  assert.equal((await e.取消(view)).status, 409);
+  assert.equal((await e.重发(view)).status, 409);
+  e.切换(e.登入());
+  assert.notEqual((await 总表()).pending[0].inviteView, view);
+  e.切换(e.owner);
+  const [行] = await e.待绑定();
+  assert.equal(行.inviteView, view);
+  assert.notEqual(行.actionId, view);
+  const 新 = await e.重发(行.actionId);
+  const 新码 = 检查签发(新);
+  assert.notEqual(新.data.inviteView, view);
+  assert.equal((await 总表()).pending[0].inviteView, 新.data.inviteView);
+  e.挂载();
+  e.撤();
+  assert.notEqual((await 总表()).pending[0].inviteView, 新.data.inviteView);
+  assert.ok(e.申请(新码));
+  for (const x of [(await 总表()).pending[0], (await e.待绑定())[0]]) {
+    assert.ok(x.hasApplication && !x.inviteView && !x.actionId);
+  }
+});
 
 test("D17 仅能从面板预览签发一次，摘要不含原码、完整 ID 或内部邀请编号", async t => {
   const { 选定, 签发, 待绑定, m, owner, 宿主, a, 申请, 重发, 取消 } = await 邀请站环境(t);
@@ -2463,7 +2493,7 @@ test("D17 仅能从面板预览签发一次，摘要不含原码、完整 ID 或
   assert.equal(重试.status, 409);
   assert.ok(!重试.text.includes(code));
   const [行] = await 待绑定();
-  assert.deepEqual(Object.keys(行).sort(), ["actionId", "branch", "deadline", "hasApplication", "sessionShort", "title", "worktreeShort"]);
+  assert.deepEqual(Object.keys(行).sort(), ["actionId", "branch", "deadline", "hasApplication", "inviteView", "sessionShort", "title", "worktreeShort"]);
   assert.equal(行.deadline, r.data.deadline);
   assert.equal(行.hasApplication, false);
   assert.equal(行.sessionShort, "aaaaaaaa");
@@ -2872,7 +2902,7 @@ test("D1 总表仅向本机管理登录声明，刷新不动申请，仅最新�
   assert.equal((await 能力()).projectScope, false);
   切换(owner);
   const caps = await 能力();
-  assert.ok(caps.dynamicBinding && caps.removeBinding && caps.projectScope && caps.targetSelection && !caps.addBinding);
+  assert.ok(caps.dynamicBinding && caps.removeBinding && caps.projectScope && caps.targetSelection && caps.invitationCodes && !caps.addBinding);
   const { id, code, 项 } = await 提交();
   const 总表 = async () => {
     const r = await 授权("overview");
