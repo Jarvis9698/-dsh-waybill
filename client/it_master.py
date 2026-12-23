@@ -10,7 +10,8 @@ r"""it_master.py —— dsh-it-master 的通用客户端。
      （有些项目的 AGENTS.local.md 里写着「未明确说直接执行时先给方案」，不加前缀它会先出方案然后停下）
   3. 叮嘱里要求把 git diff 落盘，强模型才能真审代码，而不是只审一段文字
 
-所有命令都往 stdout 打一行 JSON，退出码 0=成功 / 1=任务失败或超时 / 2=参数或环境错误。
+旧队列命令向 stdout 写一行 JSON，退出码 0=成功 / 1=任务失败或超时 / 2=参数或环境错误。
+隔离试验的 binding-session 用管道逐行交互，凭据只保留到进程退出或连接失效。
 
 用法：
     python it_master.py 派   --目标 proj-a --内容 "把 X 改成 Y" [--超时 1800]
@@ -871,12 +872,122 @@ def _公开握手入口(args):
     return 0 if 代码 == "ok" else 1
 
 
+_绑定编号 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
+def _绑定输出(**字段):
+    print(json.dumps(字段, separators=(",", ":")), flush=True)
+
+
+def _绑定命令(raw):
+    if len(raw) > 512 or not raw.endswith(b"\n"):
+        raise ValueError()
+    x = json.loads(raw.decode("ascii"), object_pairs_hook=_握手读无重复对象)
+    if not isinstance(x, dict):
+        raise ValueError()
+    if x == {"op": "logout"}:
+        return x
+    if set(x) == {"op", "code"} and x["op"] == "apply" and isinstance(x["code"], str) and re.fullmatch(
+            r"[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{32}", x["code"]):
+        return x
+    if set(x) == {"op", "requestId"} and x["op"] == "status" and isinstance(x["requestId"], str) and _绑定编号.fullmatch(x["requestId"]):
+        return x
+    raise ValueError()
+
+
+def _绑定结果(op, x):
+    # 只交付固定字段，不透传远端文本、原码、凭据或内部定位。
+    if not isinstance(x, dict):
+        raise ValueError()
+    状态 = x.get("state")
+    if x == {"state": "unavailable"} and op in ("apply", "status"):
+        return x
+    if x == {"state": "limit"} and op == "apply":
+        return x
+    if op == "logout" and x == {"state": "closed"}:
+        return x
+    if op == "apply" and 状态 == "pending" and isinstance(x.get("requestId"), str) and _绑定编号.fullmatch(x["requestId"]):
+        if set(x) == {"state", "requestId", "confirmBy"} and type(x["confirmBy"]) is int and 0 < x["confirmBy"] < 2**53:
+            return x
+    if op == "status":
+        if 状态 in ("inactive", "rejected") and set(x) == {"state"}:
+            return x
+        if 状态 == "pending" and set(x) == {"state", "confirmBy"} and type(x["confirmBy"]) is int and 0 < x["confirmBy"] < 2**53:
+            return x
+        if 状态 == "approved" and set(x) == {"state", "actions", "expiresAt"} and x["actions"] in (["status"], ["dispatch", "status"]):
+            if type(x["expiresAt"]) is int and 0 < x["expiresAt"] < 2**53:
+                return x
+    raise ValueError()
+
+
+def _绑定会话入口(args):
+    """隔离联调使用的长驻子进程。调用方通过管道逐条写入，EOF 关闭连接及授权。"""
+    端口 = os.environ.get(_握手端口变量, "")
+    if args != ["--json"] or sys.stdin.isatty() or not re.fullmatch(r"[1-9][0-9]{0,4}", 端口) or int(端口) > 65535:
+        _绑定输出(state="invalid_config")
+        return 2
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            读取器 = _握手读取器(s, time.monotonic() + 5)
+            s.settimeout(5)
+            s.connect(("127.0.0.1", int(端口)))
+            s.sendall((f"GET /api/waybill/client HTTP/1.1\r\nHost: 127.0.0.1:{端口}\r\n"
+                       "Connection: Upgrade\r\nUpgrade: waybill-client-v1\r\n\r\n").encode("ascii"))
+            if 读取器.读行(128) != b"HTTP/1.1 101 Switching Protocols":
+                raise ValueError()
+            for header in (b"Connection: Upgrade", b"Upgrade: waybill-client-v1", b"Cache-Control: no-store", b""):
+                if 读取器.读行(128) != header:
+                    raise ValueError()
+
+            def 接收():
+                # 升级后的协议逐行分隔，与 HTTP 头的 CRLF 分开。
+                while b"\n" not in 读取器.缓冲:
+                    if not 读取器._读(513 - len(读取器.缓冲)):
+                        raise ValueError()
+                raw, _, 剩余 = 读取器.缓冲.partition(b"\n")
+                if len(raw) > 512 or 剩余:
+                    raise ValueError()
+                读取器.缓冲.clear()
+                return json.loads(raw.decode("ascii"), object_pairs_hook=_握手读无重复对象)
+
+            欢迎 = 接收()
+            if not isinstance(欢迎, dict) or set(欢迎) != {"credential", "clientId", "expiresAt"} or not (
+                    _绑定编号.fullmatch(欢迎["clientId"]) and re.fullmatch(r"[A-Za-z0-9_-]{43}", 欢迎["credential"])
+                    and type(欢迎["expiresAt"]) is int and 0 < 欢迎["expiresAt"] < 2**53):
+                raise ValueError()
+
+            def 请求(命令):
+                读取器.截止 = time.monotonic() + 5
+                s.settimeout(5)
+                数据 = json.dumps({**命令, "credential": 欢迎["credential"]}, separators=(",", ":"))
+                s.sendall(数据.encode("ascii") + b"\n")
+                return 接收()
+
+            if 请求({"op": "ready"}) != {"state": "ready"}:
+                raise ValueError()
+            _绑定输出(state="ready", clientId=欢迎["clientId"], expiresAt=欢迎["expiresAt"])
+            while True:
+                raw = sys.stdin.buffer.readline(513)
+                if not raw:
+                    return 0
+                命令 = _绑定命令(raw)
+                结果 = _绑定结果(命令["op"], 请求(命令))
+                _绑定输出(**结果)
+                if 命令["op"] == "logout":
+                    return 0
+    except (OSError, ValueError, TypeError, RecursionError, _握手超时, _握手响应无效):
+        _绑定输出(state="failed")
+        return 1
+
+
 def main() -> int:
     argv = sys.argv[1:]
     if argv and argv[0] == "help":
         return _公开帮助入口(argv[1:])
     if argv and argv[0] == "handshake":
         return _公开握手入口(argv[1:])
+    if argv and argv[0] == "binding-session":
+        return _绑定会话入口(argv[1:])
     ap = argparse.ArgumentParser(description="dsh-it-master 通用客户端")
     ap.add_argument("命令", choices=_旧版本机命令)
     ap.add_argument("--目标", default="proj-b", help="队列名：" + " / ".join(队列表))

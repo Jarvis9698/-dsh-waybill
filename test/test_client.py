@@ -856,5 +856,90 @@ class C42公开握手测试(unittest.TestCase):
             self.assertIsNone(数据["compatible"])
 
 
+class D19绑定管道测试(unittest.TestCase):
+    客户 = "11111111-1111-4111-8111-111111111111"
+    申请 = "22222222-2222-4222-8222-222222222222"
+    码 = "a" * 22 + "." + "b" * 32
+    密钥 = "c" * 43
+    升级头 = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: waybill-client-v1\r\nCache-Control: no-store\r\n\r\n"
+
+    def 运行(self, 服务, 输入, *参数):
+        结果 = subprocess.run([sys.executable, "-I", "-B", it_master.__file__, "binding-session", "--json", *参数],
+                            env={**os.environ, "DSH_WAYBILL_PORT": str(服务.端口)}, timeout=12,
+                            input=输入, capture_output=True)
+        self.assertEqual(结果.stderr, b"")
+        for s in (self.码, self.密钥, "credential", "private"):
+            self.assertNotIn(s.encode(), 结果.stdout)
+        return 结果.returncode, [json.loads(x) for x in 结果.stdout.splitlines()]
+
+    def 服务(self, 应答):
+        def 处理(conn, 服务):
+            conn.settimeout(4)
+            服务.请求们.append(_C41读请求(conn))
+            if isinstance(应答, bytes):
+                conn.sendall(应答)
+                return
+            with conn.makefile("rb") as f:
+                def 写(x):
+                    conn.sendall(json.dumps(x).encode() + b"\n")
+                conn.sendall(self.升级头)
+                写(dict(credential=self.密钥, clientId=self.客户, expiresAt=2000000000000))
+                for x in [{"state": "ready"}, *应答]:
+                    line = f.readline()
+                    if not line:
+                        return
+                    服务.请求们.append(json.loads(line))
+                    写(x)
+        s = C41回环服务(处理)
+        self.addCleanup(s.停)
+        return s
+
+    def test_D19_受控管道逐条提交和查询_密钥仅用于本连接(self):
+        消息 = [{"op": "apply", "code": self.码}, {"op": "status", "requestId": self.申请}, {"op": "logout"}]
+        答复 = [dict(state="pending", requestId=self.申请, confirmBy=2000000000000),
+              dict(state="approved", actions=["status"], expiresAt=2000000000000), dict(state="closed")]
+        s = self.服务(答复)
+        rc, 输出 = self.运行(s, b"".join(json.dumps(x).encode() + b"\n" for x in 消息))
+        self.assertEqual(rc, 0)
+        self.assertEqual(输出, [dict(state="ready", clientId=self.客户, expiresAt=2000000000000), *答复])
+        self.assertEqual(s.连接数, 1)
+        self.assertEqual(s.异常, [])
+        self.assertEqual(s.请求们[0], (f"GET /api/waybill/client HTTP/1.1\r\nHost: 127.0.0.1:{s.端口}\r\n"
+                                    "Connection: Upgrade\r\nUpgrade: waybill-client-v1\r\n\r\n").encode())
+        self.assertEqual(s.请求们[1:], [dict(x, credential=self.密钥) for x in [{"op": "ready"}, *消息]])
+
+    def test_D19_命令行不接收绑定码_不发起连接(self):
+        s = self.服务([])
+        # 用无敏感含义的占位参数检查分流，不将绑定码放入子进程参数。
+        self.assertEqual(self.运行(s, b"", "--code", "private"), (2, [{"state": "invalid_config"}]))
+        self.assertEqual(s.连接数, 0)
+
+    def test_D19_不跟随重定向或接受错误协议(self):
+        for 原文 in (b"HTTP/1.1 302 Found\r\nLocation: /private\r\n\r\n",
+                     self.升级头.replace(b"waybill-client-v1", b"websocket"),
+                     self.升级头 + b'{"clientId":"private"}\n'):
+            s = self.服务(原文)
+            self.assertEqual(self.运行(s, b""), (1, [{"state": "failed"}]))
+            self.assertEqual(s.连接数, 1)
+
+    def test_D19_拒绝重复键_过长输入_命令注入_不自动重试(self):
+        for 输入 in (b'{"op":"apply","op":"logout"}\n', b"x" * 513, b'{"op":"logout","sessionId":"private"}\n',
+                     b'{"op":"dispatch"}\n', b'{"op":"apply","code":"private"}\n'):
+            s = self.服务([{"state": "closed"}])
+            rc, 输出 = self.运行(s, 输入)
+            self.assertEqual(rc, 1)
+            self.assertEqual(输出[-1], {"state": "failed"})
+            self.assertEqual(len(s.请求们), 2)
+            self.assertEqual(s.连接数, 1)
+
+    def test_D19_返回未知字段或未核准权限时不透传(self):
+        for 内容 in [dict(state="approved", actions=["interrupt"], expiresAt=1),
+                   dict(state="rejected", reason="private"), dict(state="pending", confirmBy=True)]:
+            s = self.服务([内容])
+            rc, 输出 = self.运行(s, json.dumps(dict(op="status", requestId=self.申请)).encode() + b"\n")
+            self.assertEqual(rc, 1)
+            self.assertEqual(输出[-1], {"state": "failed"})
+
+
 if __name__ == "__main__":
     unittest.main()

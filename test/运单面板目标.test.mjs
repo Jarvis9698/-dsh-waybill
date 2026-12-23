@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createConnection } from "node:net";
+import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
@@ -103,7 +105,7 @@ async function 环境(t, 准备, 创建 = 创建目标接入端) {
         读取: ref => 端.执行(来源, 凭据, ref, "status", s => s.sessionId),
         派工: ref => 端.执行(来源, 凭据, ref, "dispatch", "仅修改 sample.txt") };
     }
-    return { m, 宿主: 端.宿主, 生成, 申请, 复核, 授权, 读取, 派工, 新客户端 };
+    return { m, 宿主: 端.宿主, 生成, 申请, 复核, 授权, 读取, 派工, 新客户端, 建立临时客户端: 端.建立临时客户端 };
   }
   return { ...宿主环境, ...await 打开(), 打开, ctx, 服务, 控制, 路由, owner, 第二管理者, 添加, rows, 权限, 活跃, 标题读取, entries,
     根, worktree, cwd, git, 协调目录, 结单, a: rows[0].header.id, b: rows[1].header.id };
@@ -1827,8 +1829,8 @@ async function 管理站环境(t) {
   // 用临时认证提供者代替真实 Cookie 签发。WebServer、Peer、DeviceHub 与管理路由均走宿主实现。
   ctx.get("connection.authentication").register({ authenticate: () => 当前 });
   const 入口 = 创建项目管理入口(ctx);
-  const 端 = await 打开(ctx, undefined, { 当前管理入口: 入口.当前管理入口 });
-  const 挂载 = (管理 = 端.m) => 入口.挂载({ 管理, 宿主: 端.宿主 });
+  const 端 = await 打开(ctx, undefined, { 当前管理入口: 入口.当前管理入口, connection: ctx.get("connection") });
+  const 挂载 = (管理 = 端.m) => 入口.挂载({ 管理, 宿主: 端.宿主, 建立临时客户端: 端.建立临时客户端 });
   const 撤 = 挂载();
   const origin = ctx.get("webServer").getOrigin();
   const 路径 = origin + "/api/waybill/v1/projects/";
@@ -2971,4 +2973,221 @@ test("D18 交接后仍须重新查询解绑编号，默认只读入口拒绝四�
   退出();
   for (const path of ["review", "decide"]) assert.equal((await 邀请(path)).status, 405);
   for (const path of ["list", "revoke"]) assert.equal((await 授权(path)).status, 405);
+});
+
+// D19 通过宿主真实 Upgrade 入口，使用临时服务和独立本机连接。
+async function 客户连接(t, origin, 变更 = x => x) {
+  const { host, port } = new URL(origin);
+  const s = createConnection({ host: "127.0.0.1", port: Number(port) });
+  const 行 = createInterface({ input: s, crlfDelay: Infinity });
+  const 读 = 行[Symbol.asyncIterator]();
+  t.after(() => { 行.close(); s.destroy(); });
+  s.on("error", e => { if (e.code !== "ECONNRESET") throw e; });
+  s.on("close", () => 行.close());
+  s.setTimeout(10000, () => s.destroy());
+  s.write(变更("GET /api/waybill/client HTTP/1.1\r\nHost: " + host +
+    "\r\nConnection: Upgrade\r\nUpgrade: waybill-client-v1\r\n\r\n"));
+  const 取 = async () => (await 读.next()).value;
+  const 首 = await 取();
+  if (首 !== "HTTP/1.1 101 Switching Protocols") return null;
+  for (const h of ["Connection: Upgrade", "Upgrade: waybill-client-v1", "Cache-Control: no-store", ""]) {
+    assert.equal(await 取(), h);
+  }
+  const { clientId, credential, expiresAt } = JSON.parse(await 取());
+  assert.match(credential, /^[\w-]{43}$/);
+  const 发 = async (x, key = credential) => {
+    s.write(JSON.stringify({ ...x, credential: key }) + "\n");
+    const raw = await 取();
+    if (!raw) return null;
+    assert.ok(!raw.includes(credential));
+    return JSON.parse(raw);
+  };
+  assert.deepEqual(await 发({ op: "ready" }), { state: "ready" });
+  return { s, 取, 发, credential, clientId, expiresAt, 申请: code => 发({ op: "apply", code }),
+    查: requestId => 发({ op: "status", requestId }), 退出: () => 发({ op: "logout" }) };
+}
+
+test("D19 两个客户端通过真实宿主申请，确认前不授权，批准与解绑只影响本人，公开握手不变", async t => {
+  const { origin, 签发, 选定, 待绑定, 核对, 答复, 已绑定, 解绑, 检查 } = await 复核站环境(t);
+  const a = await 客户连接(t, origin), b = await 客户连接(t, origin);
+  assert.notEqual(a.clientId, b.clientId);
+  const code = 检查签发(await 签发(await 选定()));
+  const 申请 = await a.申请(code);
+  assert.equal(申请.state, "pending");
+  assert.deepEqual(Object.keys(申请).sort(), ["confirmBy", "requestId", "state"]);
+  assert.deepEqual(await b.申请(code), { state: "unavailable" });
+  assert.deepEqual(await b.查(申请.requestId), { state: "unavailable" });
+  assert.deepEqual(await 已绑定(), []);
+  assert.equal(检查(), undefined);
+  const 页 = (await 核对((await 待绑定())[0].reviewChoiceId)).data;
+  assert.equal(页.clientId, a.clientId);
+  assert.equal((await a.查(申请.requestId)).state, "pending");
+  assert.ok((await 答复(页.reviewId)).data.approved);
+  assert.deepEqual(await a.查(申请.requestId), { state: "approved", actions: 页.actions, expiresAt: 页.expiresAt });
+  assert.deepEqual(await b.查(申请.requestId), { state: "unavailable" });
+  assert.deepEqual(await (await fetch(origin + "/api/waybill/handshake")).json(), { service: "dsh-waybill", protocol: 1 });
+  assert.ok((await 解绑((await 已绑定())[0].actionId)).data.ok);
+  assert.deepEqual(await a.查(申请.requestId), { state: "inactive" });
+  assert.deepEqual(await a.退出(), { state: "closed" });
+  assert.deepEqual(await b.退出(), { state: "closed" });
+});
+
+test("D19 仅接受本机精确 Upgrade，拒绝浏览器、转发、管理凭据、重复头、查询串和预发正文", async t => {
+  const { origin, 待绑定, 已绑定 } = await 复核站环境(t);
+  const 基准 = await 客户连接(t, origin);
+  assert.ok(基准);
+  for (const header of ["Origin: " + origin, "Cookie: demo=1", "Authorization: Bearer example",
+    "Sec-Fetch-Site: same-origin", "X-Forwarded-For: 127.0.0.1", "Connection: Upgrade", "Content-Length: 1"]) {
+    assert.equal(await 客户连接(t, origin, x => x.replace("\r\n\r\n", "\r\n" + header + "\r\n\r\n")), null);
+  }
+  for (const 改 of [x => x.replace("/client ", "/client?x=1 "), x => x.replace("waybill-client-v1", "websocket"),
+    x => x.replace("127.0.0.1", "localhost"), x => x + "{}\n"]) assert.equal(await 客户连接(t, origin, 改), null);
+  assert.deepEqual(await 待绑定(), []);
+  assert.deepEqual(await 已绑定(), []);
+  assert.deepEqual(await 基准.退出(), { state: "closed" });
+});
+
+test("D19 凭据与连接同时匹配，混用、重复字段、超长或自报会话均停用该连接", async t => {
+  const { origin, 签发, 选定, 待绑定 } = await 复核站环境(t);
+  const a = await 客户连接(t, origin);
+  const b = await 客户连接(t, origin);
+  const code = 检查签发(await 签发(await 选定()));
+  assert.equal(await b.发({ op: "apply", code }, a.credential), null);
+  const c = await 客户连接(t, origin);
+  assert.equal(await c.发({ op: "apply", code, sessionId: "wrong" }), null);
+  const d = await 客户连接(t, origin);
+  d.s.write('{"op":"logout","op":"apply","code":"' + code + '","credential":"' + d.credential + '"}\n');
+  assert.equal(await d.取(), undefined);
+  const e = await 客户连接(t, origin);
+  e.s.write("x".repeat(513));
+  assert.equal(await e.取(), undefined);
+  assert.equal((await 待绑定())[0].hasApplication, false);
+  assert.equal((await a.申请(code)).state, "pending");
+  assert.equal((await a.退出()).state, "closed");
+  assert.deepEqual(await 待绑定(), []);
+});
+
+test("D19 同一连接可申请多个对话，拒绝不退码，新申请和旧回执彼此独立", async t => {
+  const { origin, 上线, 项目, rows, 列表, 列对话, 选对话, 签发, 待绑定, 核对, 答复, 已绑定 } = await 复核站环境(t);
+  上线(rows[1].header);
+  await 项目.attachSession(rows[1].header.id);
+  const client = await 客户连接(t, origin);
+  const 发给 = async short => {
+    const x = (await 列对话((await 列表()).targetsId)).find(x => x.sessionShort === short);
+    const code = 检查签发(await 签发((await 选对话(x.choiceId)).data.selectionId));
+    return { code, requestId: (await client.申请(code)).requestId };
+  };
+  const a = await 发给("aaaaaaaa"), b = await 发给("bbbbbbbb");
+  const 核实 = async (short, 选择) => {
+    const x = (await 待绑定()).find(x => x.sessionShort === short);
+    assert.equal((await 答复((await 核对(x.reviewChoiceId)).data.reviewId, 选择)).status, 200);
+  };
+  await 核实("aaaaaaaa", "reject");
+  await 核实("bbbbbbbb", "approve");
+  assert.equal((await client.查(a.requestId)).state, "rejected");
+  assert.equal((await client.申请(a.code)).state, "unavailable");
+  const 新 = await 发给("aaaaaaaa");
+  assert.equal((await client.查(新.requestId)).state, "pending");
+  assert.equal((await client.查(b.requestId)).state, "approved");
+  assert.equal((await client.查(a.requestId)).state, "rejected");
+  assert.equal((await client.退出()).state, "closed");
+  assert.deepEqual(await 已绑定(), []);
+  assert.deepEqual(await 待绑定(), []);
+});
+
+for (const 事件 of ["直接断开", "管理交接", "注销", "过期", "重启"]) {
+  test("D19 临时客户端" + 事件 + "后旧授权和旧凭据不能复用", async t => {
+    const { ctx, origin, 宿主, 挂载, 撤, 入口, 打开, 签发, 选定, 待绑定, 核对, 答复, 已绑定 } = await 复核站环境(t);
+    const a = await 客户连接(t, origin);
+    const code = 检查签发(await 签发(await 选定()));
+    const { requestId } = await a.申请(code);
+    const 页 = (await 核对((await 待绑定())[0].reviewChoiceId)).data;
+    assert.equal((await 答复(页.reviewId)).data.approved, true);
+    assert.equal((await a.查(requestId)).state, "approved");
+    if (事件 === "直接断开") a.s.destroy();
+    if (事件 === "管理交接") { 挂载(); 撤(); }
+    if (事件 === "注销") 宿主.注销(a.clientId);
+    if (事件 === "过期") {
+      const 时间 = t.mock.method(Date, "now", () => a.expiresAt);
+      try { assert.equal(await a.查(requestId), null); }
+      finally { 时间.mock.restore(); }
+    }
+    if (事件 === "重启") {
+      await 宿主.关闭();
+      const 新 = await 打开(ctx, undefined, { 当前管理入口: 入口.当前管理入口, connection: ctx.get("connection") });
+      入口.挂载({ 管理: 新.m, 宿主: 新.宿主, 建立临时客户端: 新.建立临时客户端 });
+    }
+    assert.equal(await a.取(), undefined);
+    const b = await 客户连接(t, origin);
+    assert.ok(b && b.clientId !== a.clientId);
+    assert.equal((await b.查(requestId)).state, "unavailable");
+    assert.equal((await b.申请(code)).state, "unavailable");
+    assert.equal(await b.发({ op: "status", requestId }, a.credential), null);
+    assert.deepEqual(await 已绑定(), []);
+  });
+}
+
+test("D19 签发限额跨同一执行宿主的管理交接有效，超限不妨碍已有登录", async t => {
+  const { origin, 挂载, 撤, 已绑定 } = await 复核站环境(t);
+  for (let i = 0; i < 12; i++) {
+    const c = await 客户连接(t, origin);
+    assert.equal((await c.退出()).state, "closed");
+  }
+  挂载();
+  撤();
+  assert.equal(await 客户连接(t, origin), null);
+  assert.deepEqual(await 已绑定(), []);
+});
+
+test("D19 未认证请求限流与签发限额分开，只影响新连接", async t => {
+  const { origin, 签发, 选定 } = await 复核站环境(t);
+  const a = await 客户连接(t, origin);
+  for (let i = 0; i < 59; i++) {
+    assert.equal(await 客户连接(t, origin, x => x.replace("waybill-client-v1", "unknown")), null);
+  }
+  assert.equal(await 客户连接(t, origin), null);
+  const code = 检查签发(await 签发(await 选定()));
+  assert.equal((await a.申请(code)).state, "pending");
+  assert.equal((await a.退出()).state, "closed");
+});
+
+test("D19 申请过期且回拨不恢复，旧回执不能跟随重新授权，缩权即时生效", async t => {
+  const { origin, 签发, 选定, 待绑定, 核对, 答复, 授权项目 } = await 复核站环境(t);
+  const a = await 客户连接(t, origin);
+  const 初次 = await a.申请(检查签发(await 签发(await 选定())));
+  const 时间 = t.mock.method(Date, "now", () => 初次.confirmBy);
+  try { assert.equal((await a.查(初次.requestId)).state, "inactive"); }
+  finally { 时间.mock.restore(); }
+  assert.deepEqual(await 待绑定(), []);
+  const 新 = await a.申请(检查签发(await 签发(await 选定())));
+  const 页 = (await 核对((await 待绑定())[0].reviewChoiceId)).data;
+  assert.ok((await 答复(页.reviewId)).data.approved);
+  assert.equal((await a.查(初次.requestId)).state, "inactive");
+  assert.equal((await a.查(新.requestId)).state, "approved");
+  await 授权项目("status");
+  assert.equal((await a.查(新.requestId)).state, "inactive");
+  assert.equal((await a.退出()).state, "closed");
+});
+
+test("D19 路由冲突保留原处理器，默认只读面板不会挂载客户端入口", async t => {
+  const { origin, ctx, 撤, 挂载, 已绑定 } = await 复核站环境(t);
+  const { 应用管理入口 } = await import("../lib/panel.js");
+  const { 取管理站摘要 } = await import("../lib/panel-host.js");
+  撤();
+  let 次数 = 0;
+  const 退出 = ctx.get("webServer").registerUpgrade({ path: "/api/waybill/client", auth: "anonymous",
+    handler(req, socket) { 次数++; socket.destroy(); } });
+  const 关闭 = 挂载();
+  assert.deepEqual(await 已绑定(), []);
+  assert.equal(await 客户连接(t, origin), null);
+  assert.equal(次数, 1);
+  关闭();
+  assert.equal(await 客户连接(t, origin), null);
+  assert.equal(次数, 2);
+  退出();
+  应用管理入口(ctx, { mode: "panel" });
+  for (let i = 0; i < 150 && !取管理站摘要(ctx).有路由; i++) await 等待(10);
+  assert.ok(取管理站摘要(ctx).有路由);
+  assert.equal(await 客户连接(t, origin), null);
+  assert.deepEqual(await (await fetch(origin + "/api/waybill/handshake")).json(), { service: "dsh-waybill", protocol: 1 });
 });
