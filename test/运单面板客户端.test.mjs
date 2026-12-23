@@ -66,7 +66,7 @@ const 假ctx = {
     return null;
   },
 };
-const 处理器 = 面板.建面板处理器({ ctx: 假ctx, 包名: "dsh-waybill", 版本: 包版本 });
+const 处理器 = 面板.建面板处理器({ ctx: 假ctx, 包名: "dsh-waybill", 版本: 包版本, 可管理绑定: () => !!状态.动态 });
 
 function 捕获调用(req) {
   return new Promise((resolve) => {
@@ -163,6 +163,25 @@ const 服务器 = createServer(async (req, res) => {
     if (u.pathname === "/plugin/client.js") { res.setHeader("content-type", "text/javascript; charset=utf-8"); res.end(readFileSync(join(仓库根, "lib", "client.js"), "utf8")); return; }
     if (u.pathname.indexOf("/dsh-ui-react/") === 0) { res.setHeader("content-type", "text/javascript; charset=utf-8"); res.end(readFileSync(join(uiReact目录, u.pathname.slice("/dsh-ui-react/".length)), "utf8")); return; }
     if (u.pathname.indexOf("/theme/") === 0) { res.setHeader("content-type", "text/css; charset=utf-8"); res.end(readFileSync(join(主题目录, u.pathname.slice("/theme/".length)), "utf8")); return; }
+    if (状态.动态 && u.pathname.startsWith("/api/waybill/v1/grants/")) {
+      const d = 状态.动态;
+      let body = "";
+      for await (const b of req) body += b;
+      const op = u.pathname.split("/").at(-1);
+      d.calls.push([op, body]);
+      if (req.method !== "POST" || req.headers.origin !== 起源 || req.headers["sec-fetch-site"] !== "same-origin" ||
+          req.headers["x-waybill-panel"] !== "1" || req.headers["content-type"] !== "application/json") {
+        res.writeHead(403).end();
+        return;
+      }
+      const [status, data, delay] = d.respond(op);
+      if (!status) { res.destroy(); return; }
+      if (status === "cut") { 发截断响应(res, 200); return; }
+      const text = JSON.stringify(data);
+      if (delay) await 睡(delay);
+      if (!res.destroyed) res.writeHead(status, { "Content-Type": "application/json" }).end(text);
+      return;
+    }
     if (!是总览 && !是详情) { res.statusCode = 404; res.end("not found"); return; }
     if (是总览) 状态.计数.overview += 1;
     if (是详情) 状态.计数.detail += 1;
@@ -374,6 +393,7 @@ test.after(async () => {
 });
 
 function 重置状态(选项 = {}) {
+  状态.动态 = 选项.动态;
   状态.总览模式 = 选项.总览模式 || "normal";
   状态.详情模式 = 选项.详情模式 || "normal";
   状态.条目们 = 选项.条目们 === undefined ? [条目("waybill-a", 甲配置), 条目("waybill-b", 乙配置)] : 选项.条目们;
@@ -396,6 +416,184 @@ async function 打开页(选项 = {}) {
   await 等待条件("document.querySelector('.wb-root') !== null", 3000);
 }
 async function 等待列表() { await 等待条件("document.querySelectorAll('tr[data-waybill-id]').length === " + (状态.条目们.length || 0), 5000, "列表行数"); }
+
+function 动态样本() {
+  const 对话 = { title: "发布前检查", worktreeShort: "waybill", branch: "develop" };
+  const 绑定 = { ...对话, sessionShort: "aaaa1111", rowId: crypto.randomUUID(), actionId: crypto.randomUUID(),
+    worktree: "D:/Demo/waybill", clientId: crypto.randomUUID(), clientName: "外部客户端", identityScope: "client",
+    accessMode: "personal", actions: ["dispatch", "status"], disableDynamicQuestions: true, callCount: 0, expiresAt: Date.now() + 3600000 };
+  const 表 = { ok: true, bound: [绑定, { ...绑定, sessionShort: "bbbb2222", clientId: crypto.randomUUID(),
+    actionId: crypto.randomUUID(), rowId: crypto.randomUUID(), callCount: null, callCountReason: "unverified", actions: ["status"] }],
+    pending: [false, true].map((hasApplication, i) => ({ ...对话, hasApplication, deadline: Date.now() + 60000,
+      title: ["文档校对", "问题复现"][i], sessionShort: "pending" + i })) };
+  return { 绑定, 表, calls: [], respond: () => [200, 表] };
+}
+
+async function 打开动态页(d) {
+  await 打开页({ 动态: d });
+  await 等待条件("document.querySelectorAll('tr[data-binding-status=bound]').length === 2");
+}
+
+test("D1 动态列表分开旧队列，区分零次与未知、两种待绑定、权限与键盘焦点，深浅窄屏", async () => {
+  const d = 动态样本();
+  await 发("Emulation.setDeviceMetricsOverride", { width: 1080, height: 760, deviceScaleFactor: 1, mobile: false }, sid);
+  try {
+    await 打开动态页(d);
+    const 文本 = await 页面文本();
+    for (const s of ["aaaa1111", "bbbb2222", "等待使用绑定码", "待核对申请", "领取记录待核实", "旧版文件队列", "外部客户端"]) assert.ok(文本.includes(s), s);
+    assert.equal(await 求值("document.querySelector('tr[data-binding-status=bound] td:nth-child(4)').innerText"), "0");
+    assert.equal(await 求值("document.querySelector('.wb-tabs .wb-count').textContent"), "4");
+    assert.doesNotMatch(文本, /运单插件开发|D:\/Demo|接单状态/);
+    assert.equal(await 求值("document.body.innerHTML.includes(" + JSON.stringify(d.绑定.actionId) + ")"), false);
+    await 截图("D1-list.png");
+    await 求值("document.querySelectorAll('.wb-tabs button')[2].click()");
+    await 等待条件("!document.querySelector('tr[data-binding-status=bound]')");
+    await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+    await 等待条件("!!window.__h.找弹窗('待绑定详情')");
+    await 点按钮("关闭", "document.querySelector('dialog')");
+    await 求值("document.querySelectorAll('.wb-tabs button')[1].click()");
+    await 等待条件("!document.querySelector('tr[data-binding-status=pending]')");
+    await 求值("document.body.setAttribute('data-ds-dark-theme','1');document.querySelector('.wb-title-btn').focus()");
+    await 等待条件("document.activeElement === document.querySelector('.wb-title-btn')");
+    for (const type of ["keyDown", "keyUp"]) await 发("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, ...(type === "keyDown" && { text: "\r" }) }, sid);
+    await 等待条件("!!window.__h.找弹窗('绑定权限')");
+    const 详情 = await 求值("document.querySelector('dialog').innerText");
+    for (const s of ["D:/Demo/waybill", "develop", "派单、查询任务状态", "动态提问", "权限审批保留", d.绑定.clientId]) assert.ok(详情.includes(s), s);
+    for (const type of ["keyDown", "keyUp"]) await 发("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }, sid);
+    await 等待条件("!document.querySelector('dialog') && document.activeElement === document.querySelector('.wb-title-btn')");
+    await 求值("document.querySelectorAll('tr[data-binding-status=bound] .wb-title-btn')[1].click()");
+    await 等待条件("!!window.__h.找弹窗('绑定权限')");
+    const 仅查 = await 求值("document.querySelector('dialog').innerText");
+    assert.match(仅查, /本次绑定的领取记录暂时无法核实/);
+    assert.doesNotMatch(仅查, /派单/);
+    await 点按钮("关闭", "document.querySelector('dialog')");
+    await 等待条件("!document.querySelector('dialog')");
+    await 发("Emulation.setDeviceMetricsOverride", { width: 360, height: 800, deviceScaleFactor: 1, mobile: false }, sid);
+    await 截图("D1-dark.png");
+    await 点按钮("解绑");
+    await 等待条件("!!window.__h.找弹窗('确认解绑') && window.__h.活动文本() === '取消'");
+    assert.equal(await 求值("document.documentElement.scrollWidth <= innerWidth && document.querySelector('dialog').scrollWidth <= document.querySelector('dialog').clientWidth"), true);
+    await 截图("D1-confirm.png");
+    await 点按钮("取消");
+    await 等待条件("!document.querySelector('dialog')");
+    assert.ok(d.calls.every(([op, body]) => op === "overview" && body === "{}"));
+  } finally { await 发("Emulation.clearDeviceMetricsOverride", {}, sid); }
+});
+
+test("D1 刷新只沿用原授权，确认防重，收尾提示不等于终止任务", async () => {
+  const d = 动态样本();
+  await 打开动态页(d);
+  await 点按钮("解绑");
+  await 等待条件("!!window.__h.找弹窗('确认解绑')");
+  d.绑定.rowId = crypto.randomUUID();
+  await 点按钮("刷新");
+  await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('绑定已变化')");
+  await 点按钮("解绑");
+  await 等待条件("!!window.__h.找弹窗('确认解绑')");
+  d.绑定.actionId = crypto.randomUUID();
+  d.绑定.callCount = 9;
+  await 点按钮("刷新");
+  await 等待条件("document.querySelector('.wb-num').innerText === '9'");
+  d.respond = op => {
+    if (op === "overview") return [200, d.表];
+    d.表.bound.shift();
+    return [200, { ok: true, pendingCleanup: true }, 150];
+  };
+  await 求值("var b=document.querySelector('dialog .wb-danger');b.click();b.click()");
+  await 等待条件("document.body.innerText.includes('旧任务仍需收尾') && document.querySelectorAll('tr[data-binding-status=bound]').length===1");
+  assert.deepEqual(d.calls.filter(([op]) => op === "revoke"), [["revoke", JSON.stringify({ actionId: d.绑定.actionId })]]);
+  assert.doesNotMatch(await 页面文本(), /aaaa1111/);
+});
+
+test("D1 失权清屏，旧列表迟到不回填，异常计数不报零，解绑失败不重试", async () => {
+  const d = 动态样本();
+  await 打开动态页(d);
+  await 点按钮("解绑");
+  await 等待条件("!!window.__h.找弹窗('确认解绑')");
+  let 慢 = false;
+  d.respond = () => { 慢 = true; return [200, d.表, 450]; };
+  await 点按钮("刷新");
+  for (let i = 0; !慢 && i < 100; i++) await 睡(10);
+  assert.ok(慢);
+  d.respond = () => [403, {}];
+  await 点按钮("刷新");
+  await 等待条件("document.body.innerText.includes('权限不足')");
+  await 睡(500);
+  assert.doesNotMatch(await 页面文本(), /发布前检查|运单插件开发|确认解绑|共 0 个绑定/);
+  d.绑定.callCount = -1;
+  d.respond = () => [200, d.表];
+  await 点按钮("重试");
+  await 等待条件("document.body.innerText.includes('返回格式异常')");
+  assert.doesNotMatch(await 页面文本(), /暂无绑定|共 0 个绑定/);
+  d.绑定.callCount = 3;
+  d.respond = op => op === "overview" ? [200, d.表] : [409, { ok: false }];
+  await 点按钮("重试");
+  await 等待条件("!!document.querySelector('tr[data-binding-status=bound]')");
+  await 点按钮("解绑");
+  await 等待条件("!!window.__h.找弹窗('确认解绑')");
+  await 点按钮("确认解绑");
+  await 等待条件("document.body.innerText.includes('未能确认解绑结果') && !!document.querySelector('tr[data-binding-status=bound]')");
+  assert.equal(d.calls.filter(([op]) => op === "revoke").length, 1);
+  assert.deepEqual(异常们, []);
+});
+
+test("D1 隐藏收起确认，回来重新核实，失去动态入口时只显示旧版", async () => {
+  const d = 动态样本();
+  await 打开动态页(d);
+  await 点按钮("解绑");
+  await 等待条件("!!window.__h.找弹窗('确认解绑')");
+  await 求值("Object.defineProperty(document,'visibilityState',{ configurable:true, value:'hidden' });document.dispatchEvent(new Event('visibilitychange'))");
+  await 等待条件("!document.querySelector('dialog') && !document.body.innerText.includes('发布前检查')");
+  d.绑定.title = "更新标题";
+  await 求值("delete document.visibilityState;document.dispatchEvent(new Event('visibilitychange'))");
+  await 等待条件("document.body.innerText.includes('更新标题')");
+  await 点按钮("解绑");
+  await 等待条件("!!window.__h.找弹窗('确认解绑')");
+  状态.动态 = null;
+  await 点按钮("刷新");
+  await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('运单插件开发')");
+  assert.doesNotMatch(await 页面文本(), /更新标题|发布前检查/);
+  assert.ok(d.calls.every(([op]) => op === "overview"));
+});
+
+test("D1 授权到期主动收起确认并复读，不把旧操作转给新绑定", async () => {
+  const d = 动态样本();
+  await 打开动态页(d);
+  await 点按钮("解绑");
+  await 等待条件("!!window.__h.找弹窗('确认解绑')");
+  d.绑定.expiresAt = Date.now() + 1200;
+  d.绑定.callCount = 23;
+  await 点按钮("刷新");
+  await 等待条件("document.querySelector('.wb-num').innerText === '23'");
+  d.表.bound.shift();
+  await 等待条件("!document.querySelector('dialog') && document.querySelectorAll('tr[data-binding-status=bound]').length===1", 3500);
+  assert.ok(d.calls.every(([op]) => op === "overview"));
+});
+
+test("D1 解绑断流只核对列表，解绑失权立即清屏，页面只发起一次操作", async () => {
+  for (const status of [0, "cut", 403]) {
+    const d = 动态样本();
+    d.respond = op => op === "overview" ? [200, d.表] : [status, {}];
+    await 打开动态页(d);
+    await 求值("window.次数=0;const 原请求=window.fetch;window.fetch=(url,opts)=>{if(url.endsWith('/revoke'))window.次数++;return 原请求(url,opts)};true");
+    await 点按钮("解绑");
+    await 等待条件("!!window.__h.找弹窗('确认解绑')");
+    await 点按钮("确认解绑");
+    if (status === 403) {
+      await 等待条件("document.body.innerText.includes('权限不足')");
+      assert.doesNotMatch(await 页面文本(), /发布前检查|确认解绑|共 0 个绑定/);
+    } else {
+      await 等待条件("document.body.innerText.includes('未能确认解绑结果') && !!document.querySelector('tr[data-binding-status=bound]')");
+    }
+    // 响应头前断线时 Chromium 可能重送同一 POST。页面不能二次调用 fetch 或改用新编号。
+    assert.equal(await 求值("window.次数"), 1);
+    const 请求们 = d.calls.filter(([op]) => op === "revoke");
+    assert.ok(请求们.length >= 1);
+    if (status) assert.equal(请求们.length, 1);
+    assert.ok(请求们.every(([, body]) => body === JSON.stringify({ actionId: d.绑定.actionId })));
+    assert.doesNotMatch(await 页面文本(), /已解绑/);
+  }
+});
 
 test("C1 V4 精简列表：表头/旧版队列标记/标题/外部智能体/调用次数/操作，无旧字段或虚构数据", async () => {
   await 打开页();

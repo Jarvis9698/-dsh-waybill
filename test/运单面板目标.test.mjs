@@ -2808,13 +2808,67 @@ test("D18 在途解绑保留占位和提问保护，任务安全收尾后才可�
   assert.ok((await 列对话((await 列表()).targetsId))[0].choiceId);
 });
 
+test("D1 总表仅向本机管理登录声明，刷新不动申请，仅最新操作可撤销对应版本", async t => {
+  const { origin, 切换, owner, 连接, 提交, 核对, 答复, 授权, 解绑, a } = await 复核站环境(t);
+  const 能力 = async (headers = { "Sec-Fetch-Site": "same-origin" }) =>
+    (await (await fetch(origin + "/api/waybill/v1/overview", { headers })).json()).capabilities;
+  assert.equal((await 能力({})).dynamicBinding, false);
+  切换(连接());
+  assert.equal((await 能力()).removeBinding, false);
+  切换(owner);
+  const caps = await 能力();
+  assert.ok(caps.dynamicBinding && caps.removeBinding && !caps.addBinding);
+  const { id, code, 项 } = await 提交();
+  const 总表 = async () => {
+    const r = await 授权("overview");
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.headers.get("cache-control"), "no-store");
+    for (const secret of [a, id, code, "reviewChoiceId", "bindingId", "revision"]) assert.ok(!r.text.includes(secret));
+    return r.data;
+  };
+  const 待 = await 总表();
+  assert.equal(待.pending.length, 1);
+  assert.ok(待.pending[0].hasApplication && !待.pending[0].actionId);
+  assert.deepEqual(待.bound, []);
+  const 审 = (await 核对(项.reviewChoiceId)).data;
+  await 总表();
+  assert.ok((await 答复(审.reviewId)).data.approved);
+  const { pending, bound: [旧] } = await 总表();
+  assert.deepEqual(pending, []);
+  const [新] = (await 总表()).bound;
+  assert.ok(新.rowId && 新.rowId === 旧.rowId && 新.actionId !== 旧.actionId);
+  assert.equal(新.callCount, 0);
+  assert.equal((await 解绑(旧.actionId)).status, 409);
+  assert.equal((await 解绑(新.rowId)).status, 409);
+  const 并发 = await Promise.all(Array.from({ length: 7 }, () => 解绑(新.actionId)));
+  assert.deepEqual(并发.map(x => x.status).sort(), [200, 409, 409, 409, 409, 409, 409]);
+  assert.deepEqual(并发.find(x => x.status === 200).data, { ok: true, pendingCleanup: false });
+  assert.deepEqual((await 总表()).bound, []);
+});
+
+test("D1 读取标题时绑定码被兑换，拒绝交付混合总表，下一次刷新可见申请", async t => {
+  const { 签发, 选定, 申请, 授权, ctx } = await 复核站环境(t);
+  const code = 检查签发(await 签发(await 选定()));
+  const 投影 = t.mock.method(Object.getPrototypeOf(ctx.get("sessionProjections")), "getProjections", () => {
+    申请(code);
+    return { values: { title: "不应返回" } };
+  });
+  try {
+    const r = await 授权("overview");
+    assert.equal(r.status, 409);
+    assert.equal(r.data.pending, undefined);
+    assert.ok(!r.text.includes("不应返回"));
+  } finally { 投影.mock.restore(); }
+  assert.equal((await 授权("overview")).data.pending[0].hasApplication, true);
+});
+
 test("D18 仅同源本机管理登录可访问，拒绝改写范围、附带内部定位或混用项目决定", async t => {
   const { 打开申请, 邀请, 授权, headers, 切换, owner, 连接, 决定, 答复, 待绑定, a } = await 复核站环境(t);
   const { reviewId } = await 打开申请();
   const reviewChoiceId = (await 待绑定())[0].reviewChoiceId;
   const body = { reviewId, decision: "approve" };
   for (const [请求, path, data] of [[邀请, "review", { reviewChoiceId }], [邀请, "decide", body],
-    [授权, "list", {}], [授权, "revoke", { actionId: reviewChoiceId }]]) {
+    [授权, "list", {}], [授权, "overview", {}], [授权, "revoke", { actionId: reviewChoiceId }]]) {
     assert.equal((await 请求(path, data, { headers: { ...headers, Origin: "https://example.invalid" } })).status, 403);
     assert.equal((await 请求(path, { ...data, sessionId: a })).status, 400);
     assert.equal((await 请求(path, data, { method: "GET", body: undefined })).status, 405);
@@ -3386,10 +3440,14 @@ async function 分次环境(t) {
 }
 
 test("D21 登记后离线保留授权，拒绝错配凭据、其他客户端和临时协议，不影响本人", async t => {
-  const { origin, 身份, 发令, 查, 派, 已绑定, 解绑, agent } = await 分次环境(t);
+  const { origin, 身份, 发令, 查, 派, 已绑定, 解绑, agent, 授权 } = await 分次环境(t);
   const 次数 = t.mock.method(agent, "followup");
   const b = await 登记客户(t, origin), 临时 = await 客户连接(t, origin);
   assert.equal((await 已绑定())[0].clientId, 身份.clientId);
+  const [离线] = (await 授权("overview")).data.bound;
+  assert.equal(离线.clientId, 身份.clientId);
+  assert.equal(离线.callCount, 0);
+  assert.equal(离线.online, undefined);
   for (const 错配 of [临时, { ...身份, credential: b.credential }, { ...b, credential: 身份.credential }]) {
     assert.equal(await 发令(派, 错配), null);
   }
