@@ -3807,3 +3807,149 @@ for (const 错配 of [false, true]) test("D22 在领取写盘和计数之间停�
   }
   assert.equal(投递.mock.callCount(), 1);
 });
+
+test("D5.1 待核对申请获得稳定 applicationView，跨登录与入口交接不沿用且不能用于审批", async t => {
+  const e = await 复核站环境(t);
+  const { 项, code } = await e.提交();
+  const 视图 = 项.applicationView;
+  assert.match(视图, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.notEqual(视图, 项.reviewChoiceId);
+  const 内部 = e.m.待绑定(e.owner).find(x => x.sessionId === e.a);
+  assert.ok(内部?.inviteId && 内部?.applicationId);
+  assert.notEqual(视图, 内部.inviteId);
+  assert.notEqual(视图, 内部.applicationId);
+
+  const 总表 = async () => {
+    const r = await e.授权("overview");
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.headers.get("cache-control"), "no-store");
+    return r.data;
+  };
+  const 待绑定 = async () => {
+    const 行们 = await e.待绑定();
+    assert.equal(行们.length, 1);
+    return 行们[0];
+  };
+
+  // 两个列表交替刷新，反复读取保持同一展示编号
+  for (let i = 0; i < 4; i++) {
+    let 总行, 列行;
+    if (i % 2 === 0) {
+      总行 = (await 总表()).pending[0];
+      列行 = await 待绑定();
+    } else {
+      列行 = await 待绑定();
+      总行 = (await 总表()).pending[0];
+    }
+    assert.equal(总行.applicationView, 视图);
+    assert.equal(列行.applicationView, 视图);
+    assert.equal(总行.hasApplication, true);
+    assert.equal(列行.hasApplication, true);
+    assert.equal(总行.inviteView, undefined);
+    assert.equal(总行.actionId, undefined);
+    assert.equal(总行.reviewChoiceId, undefined);
+    assert.equal(列行.inviteView, undefined);
+    assert.equal(列行.actionId, undefined);
+    assert.ok(列行.reviewChoiceId && 列行.reviewChoiceId !== 视图);
+  }
+
+  // 公开列表不泄露内部申请号、邀请号、完整会话 ID 或原码
+  const 总文本 = JSON.stringify(await 总表());
+  const 列文本 = JSON.stringify(await e.待绑定());
+  for (const 秘密 of [e.a, 内部.inviteId, 内部.applicationId, code, code.split(".")[0]]) {
+    assert.ok(!总文本.includes(秘密), "总览不得泄露：" + 秘密);
+    assert.ok(!列文本.includes(秘密), "待绑定列表不得泄露：" + 秘密);
+  }
+
+  // 展示编号不能代替任何操作或审批编号
+  for (const [path, body, prefix] of [
+    ["review", { reviewChoiceId: 视图 }, "invitations"],
+    ["decide", { reviewId: 视图, decision: "approve" }, "invitations"],
+    ["cancel", { actionId: 视图 }, "invitations"],
+    ["reissue", { actionId: 视图 }, "invitations"],
+    ["issue", { selectionId: 视图 }, "invitations"],
+    ["revoke", { actionId: 视图 }, "grants"],
+  ]) {
+    const r = await e.请求(path, body, {}, e.origin + "/api/waybill/v1/" + prefix + "/");
+    assert.equal(r.status, 409, path + " 不得接受 applicationView");
+  }
+  assert.ok((await 待绑定()).hasApplication, "拒绝展示编号操作后申请仍保持待核对");
+
+  // 跨登录使用不同编号；切回原登录保持原编号
+  const 第二 = e.登入();
+  e.切换(第二);
+  const 二总 = await 总表(), 二列 = await 待绑定();
+  const 视图2 = 二总.pending[0].applicationView;
+  assert.match(视图2, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.notEqual(视图2, 视图);
+  assert.equal(二列.applicationView, 视图2);
+  e.切换(e.owner);
+  assert.equal((await 总表()).pending[0].applicationView, 视图);
+  assert.equal((await 待绑定()).applicationView, 视图);
+
+  // 管理入口交接后换新编号，两表一致
+  e.挂载();
+  e.撤();
+  const 交总 = await 总表(), 交列 = await 待绑定();
+  const 视图3 = 交总.pending[0].applicationView;
+  assert.match(视图3, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.notEqual(视图3, 视图);
+  assert.notEqual(视图3, 视图2);
+  assert.equal(交列.applicationView, 视图3);
+  assert.equal((await e.请求("review", { reviewChoiceId: 视图3 }, {}, e.origin + "/api/waybill/v1/invitations/")).status, 409);
+});
+
+test("D5.1 同目标同期限重新申请换号，失效清理且刷新列表不破坏已打开决定", async t => {
+  const e = await 复核站环境(t);
+  const 固定时 = Date.now() + 1000;
+  const 时间 = t.mock.method(Date, "now", () => 固定时);
+  try {
+    const 总表 = async () => {
+      const r = await e.授权("overview");
+      assert.equal(r.status, 200, r.text);
+      return r.data;
+    };
+    const 首 = await e.提交();
+    const 首视图 = 首.项.applicationView;
+    const 首期限 = 首.项.deadline;
+    const 列首 = await e.待绑定();
+    assert.equal(列首[0].applicationView, 首视图);
+    const 页1 = (await e.核对(列首[0].reviewChoiceId)).data;
+    assert.ok(页1.reviewId);
+
+    // 已打开决定期间交替刷新两个列表：展示编号不变，旧打开编号仍在
+    for (let i = 0; i < 3; i++) {
+      assert.equal((await 总表()).pending[0].applicationView, 首视图);
+      const 列 = await e.待绑定();
+      assert.equal(列[0].applicationView, 首视图);
+      assert.notEqual(列[0].reviewChoiceId, 列首[0].reviewChoiceId);
+    }
+    assert.equal((await e.核对(列首[0].reviewChoiceId)).status, 409, "刷新列表后旧打开编号失效");
+    assert.deepEqual((await e.答复(页1.reviewId, "reject")).data, { ok: true, approved: false }, "刷新列表不得破坏已打开的有效决定");
+
+    // 拒绝后清理：两个列表均不再保留已失效申请
+    assert.deepEqual(await e.待绑定(), []);
+    assert.deepEqual((await 总表()).pending, []);
+
+    // 同一目标、同一期限重新申请：内部版本更换，展示编号必须更换
+    const 次 = await e.提交();
+    assert.equal(次.项.deadline, 首期限, "测试前提：重新申请的期限相同");
+    assert.notEqual(次.项.applicationView, 首视图);
+    assert.equal((await 总表()).pending[0].applicationView, 次.项.applicationView);
+    const 列次 = await e.待绑定();
+    assert.equal(列次[0].applicationView, 次.项.applicationView);
+
+    // 重新打开同一申请使旧 reviewId 失效；普通列表刷新不破坏最新决定
+    const 页2 = (await e.核对(列次[0].reviewChoiceId)).data;
+    const 页3 = (await e.核对((await e.待绑定())[0].reviewChoiceId)).data;
+    assert.equal((await e.答复(页2.reviewId)).status, 409, "重新打开同一申请后旧决定失效");
+    await 总表();
+    await e.待绑定();
+    assert.deepEqual((await e.答复(页3.reviewId)).data, { ok: true, approved: true });
+    assert.equal((await e.答复(页3.reviewId)).status, 409);
+    assert.deepEqual((await 总表()).pending, []);
+    assert.deepEqual(await e.待绑定(), []);
+  } finally {
+    时间.mock.restore();
+  }
+});
