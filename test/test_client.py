@@ -976,5 +976,92 @@ class D19绑定管道测试(unittest.TestCase):
             self.assertEqual(输出[-1], {"state": "failed"})
 
 
+@unittest.skipUnless(sys.platform == "win32", "Windows 当前用户 DPAPI")
+class D21分次客户端测试(unittest.TestCase):
+    客户 = "11111111-1111-4111-8111-111111111111"
+    其他 = "22222222-2222-4222-8222-222222222222"
+    密钥 = "a" * 43
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.目录 = Path(temp.name).resolve()
+        self.文件 = self.目录 / (self.客户 + ".dpapi")
+        self.代次 = self.其他
+        self.服务 = C41回环服务(self.处理)
+        self.addCleanup(self.服务.停)
+
+    def 处理(self, conn, 服务):
+        conn.settimeout(4)
+        头 = _C41读请求(conn)
+        登记 = b"Upgrade: waybill-open-v1\r\n" in 头
+        协议 = b"waybill-open-v1" if 登记 else b"waybill-call-v1"
+        欢迎 = dict(instanceId=self.代次)
+        if 登记:
+            欢迎.update(clientId=self.客户, credential=self.密钥, expiresAt=4102444800000)
+        conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + 协议 +
+                     b"\r\nCache-Control: no-store\r\n\r\n" + json.dumps(欢迎).encode() + b"\n")
+        with conn.makefile("rb") as f:
+            raw = f.readline()
+            if not raw:
+                return
+            x = json.loads(raw)
+            服务.请求们.append(x)
+            if x["op"] == "status":
+                return  # 模拟回执丢失
+            conn.sendall(b'{"state":"ready"}\n' if 登记 else b'{"state":"closed"}\n')
+
+    def 运行(self, 命令=None, 编号=None, 目录=None, 端口=None):
+        args = ["binding-open", "--json"] if 命令 is None else ["binding-call", "--json", 编号 or self.客户]
+        env = dict(os.environ, DSH_WAYBILL_PORT=str(端口 or self.服务.端口),
+                   DSH_WAYBILL_PROFILE=str(目录 if 目录 is not None else self.目录))
+        r = subprocess.run([sys.executable, "-I", "-B", it_master.__file__, *args], env=env,
+                           input=json.dumps(命令).encode() + b"\n" if 命令 else b"", capture_output=True, timeout=12)
+        self.assertEqual(r.stderr, b"")
+        self.assertNotIn(self.密钥.encode(), r.stdout)
+        self.assertNotIn(b"credential", r.stdout)
+        self.assertNotIn(str(self.目录).encode(), r.stdout)
+        return r.returncode, json.loads(r.stdout)["state"]
+
+    def test_D21_跨进程登记与注销_凭据无明文且不可覆盖(self):
+        self.assertEqual(self.运行(), (0, "ready"))
+        data = self.文件.read_bytes()
+        self.assertNotIn(self.密钥.encode(), data)
+        self.assertEqual(self.运行(), (1, "failed"))
+        self.assertEqual(self.文件.read_bytes(), data)
+        self.assertEqual(self.运行({"op": "logout"}), (0, "closed"))
+        self.assertFalse(self.文件.exists())
+        self.assertEqual(self.运行({"op": "logout"}), (1, "failed"))
+        self.assertEqual(self.服务.请求们, [dict(op="ready", credential=self.密钥),
+                                        dict(op="logout", credential=self.密钥, clientId=self.客户)])
+        self.assertEqual(self.服务.异常, [])
+
+    def test_D21_缺目录错号错端口硬链接或损坏拒绝联网(self):
+        self.assertEqual(self.运行(目录="."), (1, "failed"))
+        self.assertEqual(self.运行(), (0, "ready"))
+        注销 = {"op": "logout"}
+        self.assertEqual(self.运行(注销, 端口=self.服务.端口 % 65535 + 1), (1, "failed"))
+        另一 = self.目录 / (self.其他 + ".dpapi")
+        另一.write_bytes(self.文件.read_bytes())
+        self.assertEqual(self.运行(注销, self.其他), (1, "failed"))
+        os.link(self.文件, self.目录 / "link")
+        self.assertEqual(self.运行(注销), (1, "failed"))
+        (self.目录 / "link").unlink()
+        self.文件.write_bytes(b"broken")
+        self.assertEqual(self.运行(注销), (1, "failed"))
+        self.assertEqual(self.服务.连接数, 1)
+
+    def test_D21_端口复用不发送凭据_丢回执不重连(self):
+        self.assertEqual(self.运行(), (0, "ready"))
+        self.代次 = self.客户
+        self.assertEqual(self.运行({"op": "logout"}), (1, "failed"))
+        self.assertEqual(len(self.服务.请求们), 1)
+        self.代次 = self.其他
+        self.assertEqual(self.运行(dict(op="status", requestId=self.其他)), (1, "failed"))
+        self.assertEqual(self.服务.连接数, 3)
+        self.assertTrue(self.文件.exists())
+        self.assertEqual(self.服务.异常, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -939,22 +939,94 @@ def _绑定结果(命令, x):
     raise ValueError()
 
 
-def _绑定会话入口(args):
-    """隔离联调使用的长驻子进程。调用方通过管道逐条写入，EOF 关闭连接及授权。"""
+def _保护绑定数据(data, 解开=False):
+    # 仅用当前 Windows 用户的 DPAPI，不弹出对话框，不回退到明文。
+    import ctypes as c
+
+    class Blob(c.Structure):
+        _fields_ = [("size", c.c_uint32), ("ptr", c.c_void_p)]
+
+    api = c.WinDLL("crypt32.dll", winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+    处理 = api.CryptUnprotectData if 解开 else api.CryptProtectData
+    处理.argtypes = [c.POINTER(Blob), c.c_void_p, c.POINTER(Blob), c.c_void_p, c.c_void_p, c.c_uint32, c.POINTER(Blob)]
+    释放 = c.WinDLL("kernel32.dll", winmode=0x800).LocalFree
+    释放.argtypes, 释放.restype = [c.c_void_p], c.c_void_p
+    输入 = c.create_string_buffer(data)
+    原 = Blob(len(data), c.addressof(输入))
+    结果 = Blob()
+    try:
+        if not 处理(c.byref(原), None, None, None, None, 1, c.byref(结果)):
+            raise ValueError()
+        return c.string_at(结果.ptr, 结果.size)
+    finally:
+        c.memset(原.ptr, 0, 原.size)
+        if 结果.ptr:
+            c.memset(结果.ptr, 0, 结果.size)
+            释放(结果.ptr)
+
+
+def _绑定目录():
+    # 只访问启动器明确提供的专用目录，不按 cwd、项目名或最近使用的身份猜测。
+    原 = os.environ.get("DSH_WAYBILL_PROFILE", "")
+    路径 = Path(原)
+    if (sys.platform != "win32" or not re.fullmatch(r"[a-zA-Z]:", 路径.drive) or not 路径.is_absolute()
+            or 路径 == 路径.parent or ":" in 原[2:] or ".." in 路径.parts or not 路径.is_dir()
+            or 路径.resolve(strict=True) != 路径 or 路径.lstat().st_file_attributes & 0x400):
+        raise ValueError()
+    return 路径
+
+
+def _检查绑定身份(x, 登记):
+    if not isinstance(x, dict) or set(x) != ({"credential", "clientId", "expiresAt"} | ({"instanceId"} if 登记 else set())):
+        raise ValueError()
+    if not (_绑定编号.fullmatch(x["clientId"]) and re.fullmatch(r"[A-Za-z0-9_-]{43}", x["credential"])
+            and type(x["expiresAt"]) is int and 0 < x["expiresAt"] < 2**53
+            and (not 登记 or _绑定编号.fullmatch(x["instanceId"]))):
+        raise ValueError()
+
+
+def _读绑定身份(文件, 编号, 端口):
+    s = 文件.lstat()
+    if s.st_nlink != 1 or s.st_file_attributes & 0x400 or not 文件.is_file() or not 0 < s.st_size <= 4096:
+        raise ValueError()
+    with 文件.open("rb") as f:
+        data = f.read(4097)
+    if len(data) != s.st_size:
+        raise ValueError()
+    x = json.loads(_保护绑定数据(data, True).decode("ascii"), object_pairs_hook=_握手读无重复对象)
+    if not isinstance(x, dict) or x.pop("port", None) != 端口:
+        raise ValueError()
+    _检查绑定身份(x, True)
+    if x["clientId"] != 编号 or x["expiresAt"] <= time.time() * 1000:
+        raise ValueError()
+    return x
+
+
+def _绑定会话入口(args, 模式="binding-session"):
+    """临时长连接与分次命令使用不同协议，均不自动重连或补投。"""
     端口 = os.environ.get(_握手端口变量, "")
-    if args != ["--json"] or sys.stdin.isatty() or not re.fullmatch(r"[1-9][0-9]{0,4}", 端口) or int(端口) > 65535:
+    登记, 单次 = 模式 == "binding-open", 模式 == "binding-call"
+    协议 = "waybill-open-v1" if 登记 else "waybill-call-v1" if 单次 else "waybill-client-v1"
+    if (args[:1] != ["--json"] or len(args) != (2 if 单次 else 1) or (单次 and not _绑定编号.fullmatch(args[1]))
+            or sys.stdin.isatty() or not re.fullmatch(r"[1-9][0-9]{0,4}", 端口) or int(端口) > 65535):
         _绑定输出(state="invalid_config")
         return 2
     try:
+        if 登记 or 单次:
+            目录 = _绑定目录()
+        if 单次:
+            文件 = 目录 / (args[1] + ".dpapi")
+            身份 = _读绑定身份(文件, args[1], 端口)
+            命令 = _绑定命令(sys.stdin.buffer.readline(131073))
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             读取器 = _握手读取器(s, time.monotonic() + 5)
             s.settimeout(5)
             s.connect(("127.0.0.1", int(端口)))
             s.sendall((f"GET /api/waybill/client HTTP/1.1\r\nHost: 127.0.0.1:{端口}\r\n"
-                       "Connection: Upgrade\r\nUpgrade: waybill-client-v1\r\n\r\n").encode("ascii"))
+                       f"Connection: Upgrade\r\nUpgrade: {协议}\r\n\r\n").encode("ascii"))
             if 读取器.读行(128) != b"HTTP/1.1 101 Switching Protocols":
                 raise ValueError()
-            for header in (b"Connection: Upgrade", b"Upgrade: waybill-client-v1", b"Cache-Control: no-store", b""):
+            for header in (b"Connection: Upgrade", b"Upgrade: " + 协议.encode(), b"Cache-Control: no-store", b""):
                 if 读取器.读行(128) != header:
                     raise ValueError()
 
@@ -969,22 +1041,40 @@ def _绑定会话入口(args):
                 读取器.缓冲.clear()
                 return json.loads(raw.decode("ascii"), object_pairs_hook=_握手读无重复对象)
 
-            欢迎 = 接收()
-            if not isinstance(欢迎, dict) or set(欢迎) != {"credential", "clientId", "expiresAt"} or not (
-                    _绑定编号.fullmatch(欢迎["clientId"]) and re.fullmatch(r"[A-Za-z0-9_-]{43}", 欢迎["credential"])
-                    and type(欢迎["expiresAt"]) is int and 0 < 欢迎["expiresAt"] < 2**53):
-                raise ValueError()
+            if 单次:
+                if 接收() != {"instanceId": 身份["instanceId"]}:
+                    raise ValueError()
+            else:
+                身份 = 接收()
+                _检查绑定身份(身份, 登记)
 
             def 请求(命令):
                 读取器.截止 = time.monotonic() + 5
                 s.settimeout(5)
-                数据 = json.dumps({**命令, "credential": 欢迎["credential"]}, separators=(",", ":"))
+                数据 = json.dumps({**命令, "credential": 身份["credential"]}, separators=(",", ":"))
                 s.sendall(数据.encode("ascii") + b"\n")
                 return 接收()
 
+            if 单次:
+                结果 = _绑定结果(命令, 请求({**命令, "clientId": 身份["clientId"]}))
+                if 命令["op"] == "logout":
+                    文件.unlink(missing_ok=True)
+                _绑定输出(**结果)
+                return 0
+            if 登记:
+                if 身份["expiresAt"] <= time.time() * 1000:
+                    raise ValueError()
+                data = _保护绑定数据(json.dumps({**身份, "port": 端口}).encode("ascii"))
+                文件 = 目录 / (身份["clientId"] + ".dpapi")
+                with 文件.open("xb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
             if 请求({"op": "ready"}) != {"state": "ready"}:
                 raise ValueError()
-            _绑定输出(state="ready", clientId=欢迎["clientId"], expiresAt=欢迎["expiresAt"])
+            _绑定输出(state="ready", clientId=身份["clientId"], expiresAt=身份["expiresAt"])
+            if 登记:
+                return 0
             while True:
                 raw = sys.stdin.buffer.readline(131073)
                 if not raw:
@@ -994,7 +1084,7 @@ def _绑定会话入口(args):
                 _绑定输出(**结果)
                 if 命令["op"] == "logout":
                     return 0
-    except (OSError, ValueError, TypeError, RecursionError, _握手超时, _握手响应无效):
+    except (OSError, ValueError, TypeError, RuntimeError, ImportError, _握手超时, _握手响应无效):
         _绑定输出(state="failed")
         return 1
 
@@ -1005,8 +1095,8 @@ def main() -> int:
         return _公开帮助入口(argv[1:])
     if argv and argv[0] == "handshake":
         return _公开握手入口(argv[1:])
-    if argv and argv[0] == "binding-session":
-        return _绑定会话入口(argv[1:])
+    if argv and argv[0] in ("binding-session", "binding-open", "binding-call"):
+        return _绑定会话入口(argv[1:], argv[0])
     ap = argparse.ArgumentParser(description="dsh-it-master 通用客户端")
     ap.add_argument("命令", choices=_旧版本机命令)
     ap.add_argument("--目标", default="proj-b", help="队列名：" + " / ".join(队列表))

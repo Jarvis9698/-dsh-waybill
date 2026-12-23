@@ -2976,7 +2976,7 @@ test("D18 交接后仍须重新查询解绑编号，默认只读入口拒绝四�
 });
 
 // D19 通过宿主真实 Upgrade 入口，使用临时服务和独立本机连接。
-async function 客户连接(t, origin, 变更 = x => x) {
+async function 客户连接(t, origin, 变更 = x => x, 协议 = "waybill-client-v1") {
   const { host, port } = new URL(origin);
   const s = createConnection({ host: "127.0.0.1", port: Number(port) });
   const 行 = createInterface({ input: s, crlfDelay: Infinity });
@@ -2986,14 +2986,16 @@ async function 客户连接(t, origin, 变更 = x => x) {
   s.on("close", () => 行.close());
   s.setTimeout(10000, () => s.destroy());
   s.write(变更("GET /api/waybill/client HTTP/1.1\r\nHost: " + host +
-    "\r\nConnection: Upgrade\r\nUpgrade: waybill-client-v1\r\n\r\n"));
+    "\r\nConnection: Upgrade\r\nUpgrade: " + 协议 + "\r\n\r\n"));
   const 取 = async () => (await 读.next()).value;
   const 首 = await 取();
   if (首 !== "HTTP/1.1 101 Switching Protocols") return null;
-  for (const h of ["Connection: Upgrade", "Upgrade: waybill-client-v1", "Cache-Control: no-store", ""]) {
+  for (const h of ["Connection: Upgrade", "Upgrade: " + 协议, "Cache-Control: no-store", ""]) {
     assert.equal(await 取(), h);
   }
-  const { clientId, credential, expiresAt } = JSON.parse(await 取());
+  const 欢迎 = JSON.parse(await 取());
+  if (协议 !== "waybill-client-v1") return { s, 取, 欢迎 };
+  const { clientId, credential, expiresAt } = 欢迎;
   assert.match(credential, /^[\w-]{43}$/);
   const 发 = async (x, key = credential) => {
     s.write(JSON.stringify({ ...x, credential: key }) + "\n");
@@ -3340,4 +3342,123 @@ test("D20 任务进度生成后写回前解绑，丢弃旧答复", async t => {
   assert.ok((await 解绑((await 已绑定())[0].actionId)).data.ok);
   assert.deepEqual(c.核对答复(派, 任务回执), { state: "unavailable" });
   assert.deepEqual(c.核对答复(查, 申请回执), { state: "inactive" });
+});
+
+// D21 每条命令一次独立 Upgrade。只使用本测试临时宿主签发的身份。
+async function 登记客户(t, origin) {
+  const c = await 客户连接(t, origin, undefined, "waybill-open-v1");
+  if (!c) return null;
+  assert.deepEqual(Object.keys(c.欢迎).sort(), ["clientId", "credential", "expiresAt", "instanceId"]);
+  c.s.write(JSON.stringify({ op: "ready", credential: c.欢迎.credential }) + "\n");
+  assert.deepEqual(JSON.parse(await c.取()), { state: "ready" });
+  assert.equal(await c.取(), undefined);
+  return c.欢迎;
+}
+
+async function 分次调用(t, origin, 身份, 命令, 丢弃 = false) {
+  const c = await 客户连接(t, origin, undefined, "waybill-call-v1");
+  if (!c) return null;
+  assert.deepEqual(Object.keys(c.欢迎), ["instanceId"]);
+  const { credential, clientId } = 身份;
+  c.s.write(JSON.stringify({ ...命令, clientId, credential }) + "\n");
+  if (丢弃) { c.s.end(); return; }
+  const raw = await c.取();
+  if (!raw) return null;
+  assert.ok(!raw.includes(credential));
+  assert.equal(await c.取(), undefined);
+  return JSON.parse(raw);
+}
+
+async function 分次环境(t) {
+  const e = await 复核站环境(t);
+  const a = await 登记客户(t, e.origin);
+  const 发 = (x, 身份 = a, 丢弃) => 分次调用(t, e.origin, 身份, x, 丢弃);
+  const code = 检查签发(await e.签发(await e.选定()));
+  const { requestId } = await 发({ op: "apply", code });
+  const 查 = { op: "status", requestId };
+  assert.equal((await 发(查)).state, "pending");
+  const 页 = (await e.核对((await e.待绑定())[0].reviewChoiceId)).data;
+  assert.equal(页.clientId, a.clientId);
+  assert.ok((await e.答复(页.reviewId)).data.approved);
+  const taskId = crypto.randomUUID();
+  const 派 = { op: "dispatch", requestId, taskId, body: Buffer.from("仅修改 sample.txt").toString("base64url") };
+  return { ...e, 身份: a, 发令: 发, 查, 派, 查单: { op: "task", taskId, requestId } };
+}
+
+test("D21 登记后离线保留授权，拒绝错配凭据、其他客户端和临时协议，不影响本人", async t => {
+  const { origin, 身份, 发令, 查, 派, 已绑定, 解绑, agent } = await 分次环境(t);
+  const 次数 = t.mock.method(agent, "followup");
+  const b = await 登记客户(t, origin), 临时 = await 客户连接(t, origin);
+  assert.equal((await 已绑定())[0].clientId, 身份.clientId);
+  for (const 错配 of [临时, { ...身份, credential: b.credential }, { ...b, credential: 身份.credential }]) {
+    assert.equal(await 发令(派, 错配), null);
+  }
+  assert.deepEqual(await 发令(查, b), { state: "unavailable" });
+  assert.deepEqual(await 发令(派, b), { state: "unavailable" });
+  assert.equal(await 临时.发(查, 身份.credential), null);
+  const r = await 发令(查);
+  assert.equal(r.state, "approved");
+  assert.ok(r.expiresAt <= 身份.expiresAt);
+  assert.ok((await 解绑((await 已绑定())[0].actionId)).data.ok);
+  assert.deepEqual(await 发令(查), { state: "inactive" });
+  assert.deepEqual(await 发令(派), { state: "unavailable" });
+  assert.equal(次数.mock.callCount(), 0);
+});
+
+test("D21 跨连接派单丢回执、并发重发、查询和终态去重，注销后不再可用", async t => {
+  const { 身份, 发令, 查, 派, 查单, agent, 已绑定, 宿主 } = await 分次环境(t);
+  const 次数 = t.mock.method(agent, "followup");
+  const 开始 = Promise.withResolvers(), 结束 = Promise.withResolvers();
+  agent.whenIdle = () => { 开始.resolve(); return 结束.promise; };
+  try {
+    await 发令(派, 身份, true);
+    await 开始.promise;
+    const r = await Promise.all([发令(派), 发令(派), 发令(查单)]);
+    for (const x of r) assert.deepEqual(x, { state: "running", taskId: 派.taskId });
+    assert.deepEqual(await 发令({ ...派, body: "YQ" }), { state: "conflict" });
+    assert.equal((await 已绑定()).length, 1);
+  } finally { 结束.resolve(); }
+  for (let i = 0; i < 150 && 宿主.待核查执行().length; i++) await 等待(20);
+  assert.deepEqual(await 发令(派), { state: "completed", taskId: 派.taskId });
+  assert.deepEqual(await 发令({ op: "logout" }), { state: "closed" });
+  assert.equal(await 发令(查), null);
+  assert.equal(await 发令(派), null);
+  assert.deepEqual(await 已绑定(), []);
+  assert.equal(次数.mock.callCount(), 1);
+});
+
+for (const 事件 of ["过期", "交接", "重启"]) test("D21 离线时" + 事件 + "，原凭据、申请和授权失效", async t => {
+  const { ctx, origin, 宿主, 入口, 挂载, 撤, 打开, 身份, 发令, 查, 派, 已绑定 } = await 分次环境(t);
+  if (事件 === "过期") {
+    const 时间 = t.mock.method(Date, "now", () => 身份.expiresAt);
+    try { assert.equal(await 发令(查), null); }
+    finally { 时间.mock.restore(); }
+  } else if (事件 === "交接") {
+    挂载();
+    撤();
+  } else {
+    await 宿主.关闭();
+    const 新 = await 打开(ctx, undefined, { 当前管理入口: 入口.当前管理入口, connection: ctx.get("connection") });
+    入口.挂载({ 管理: 新.m, 宿主: 新.宿主, 建立临时客户端: 新.建立临时客户端 });
+  }
+  const b = await 登记客户(t, origin);
+  if (事件 !== "过期") assert.notEqual(b.instanceId, 身份.instanceId);
+  assert.equal(await 发令(查), null);
+  assert.equal(await 发令(派), null);
+  assert.deepEqual(await 发令(查, b), { state: "unavailable" });
+  assert.deepEqual(await 已绑定(), []);
+});
+
+test("D21 登记需确认，限制离线身份数量，注销归还名额", async t => {
+  const { origin } = await 复核站环境(t);
+  const 未确认 = await 客户连接(t, origin, undefined, "waybill-open-v1");
+  未确认.s.end();
+  assert.equal(await 未确认.取(), undefined);
+  const 注销 = 身份 => 分次调用(t, origin, 身份, { op: "logout" });
+  assert.equal(await 注销(未确认.欢迎), null);
+  const 首位 = await 登记客户(t, origin);
+  for (let i = 1; i < 8; i++) assert.ok(await 登记客户(t, origin));
+  assert.equal(await 登记客户(t, origin), null);
+  assert.equal((await 注销(首位)).state, "closed");
+  assert.ok(await 登记客户(t, origin));
 });
