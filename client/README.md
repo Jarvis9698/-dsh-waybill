@@ -27,7 +27,7 @@ python client/it_master.py help tips
 | 变量 | 用途 |
 |---|---|
 | `DSH_WAYBILL_CLIENT` | 外部智能体使用的配套 `it_master.py` 绝对路径。先核实来源及版本。由 PowerShell 展开，脚本不按此变量加载其他文件。 |
-| `DSH_WAYBILL_PORT` | 目标 DSH 已确认的 HTTP 监听端口。只接受 1 到 65535 的 ASCII 十进制整数，不含前导零、空格、地址或 URL。仅握手命令读取。 |
+| `DSH_WAYBILL_PORT` | 目标 DSH 已确认的 HTTP 监听端口。只接受 1 到 65535 的 ASCII 十进制整数，不含前导零、空格、地址或 URL。本机握手和隔离试验的绑定会话使用此端口。 |
 
 在外部智能体实际使用的进程中确认设置已经生效。不要把临时终端中的设置当成其他已运行应用的配置。脚本路径缺失或不可信时停止。下列两条命令分步运行，先确认帮助成功且 `handshakeAvailable` 为真，再运行第二条。
 
@@ -44,6 +44,23 @@ python -I -B "$env:DSH_WAYBILL_CLIENT" handshake --json
 | 1 | `incompatible` | 服务标识匹配，协议版本不兼容。 |
 | 1 | `unreachable`、`timeout`、`denied`、`invalid_response` | 连接失败、超时、请求被拒绝或响应无效。按 `next` 说明停止并报告，不换端口尝试。 |
 | 2 | `not_configured`、`invalid_config`、`invalid_argument` | 端口缺失、端口无效或命令参数错误。未发起请求。 |
+
+## 临时绑定会话（仅隔离联调）
+
+仅适用于显式装配的 D-0.19 个人可信测试宿主。RC.1 和默认面板均未挂载此入口。公开帮助和握手不发起申请。此通道尚不能派单。配套脚本由构建清单单独校验，随源码提供，不在插件包内。
+
+测试启动器核实本机进程和端口后，通过管道运行 `python -I -B client/it_master.py binding-session --json`。保留这个子进程与连接，每次向标准输入写一行 ASCII JSON，等待标准输出的一行结果后再写下一条。不要把绑定码放入命令参数、环境变量、临时文件或日志。脚本拒绝直接从交互终端收码。以下仅列字段，原码由受控输入提供。
+
+| 时机 | 输入 | 返回 |
+|---|---|---|
+| 进程启动 | 无 | `ready`、公开的 `clientId` 和 `expiresAt`，将公开编号交给用户比对 |
+| 申请 | `op=apply`、`code` | `pending`、`requestId`、`confirmBy`，须等待用户确认 |
+| 查询本人申请 | `op=status`、`requestId` | `pending`、`rejected`、`inactive` 或 `approved`。批准时带允许动作和到期时间 |
+| 注销 | `op=logout` | `closed`，撤销本连接的全部申请和授权 |
+
+以上状态均在 `state` 字段。时间为 Unix 毫秒。`unavailable` 表示无法使用该码或查询该申请，`limit` 表示本连接的申请数已达上限。不要自动重新提交。输入结束、通信异常或连接到期均结束本次临时授权。在管理页核实状态，仍在执行的任务需要继续收尾。进程正常注销或输入结束返回 0，协议或通信错误返回 1，启动参数或端口错误返回 2。
+
+此试验需要一个持续维护管道的调用方，不能拆成多次独立的命令行调用。没有自动重连、凭据落盘或跨进程恢复。仅用于本人信任的同机程序，明文回环连接无法证明目标进程身份，也无法隔离同一账号的其他进程。
 
 ## 派单前确认目标
 
