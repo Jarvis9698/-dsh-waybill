@@ -67,7 +67,7 @@ const 假ctx = {
   },
 };
 const 处理器 = 面板.建面板处理器({ ctx: 假ctx, 包名: "dsh-waybill", 版本: 包版本,
-  管理能力: () => ({ dynamicBinding: !!状态.动态, projectScope: !!状态.动态?.projects }) });
+  管理能力: () => ({ dynamicBinding: !!状态.动态, projectScope: !!状态.动态?.projects, targetSelection: !!状态.动态?.targets }) });
 
 function 捕获调用(req) {
   return new Promise((resolve) => {
@@ -164,18 +164,19 @@ const 服务器 = createServer(async (req, res) => {
     if (u.pathname === "/plugin/client.js") { res.setHeader("content-type", "text/javascript; charset=utf-8"); res.end(readFileSync(join(仓库根, "lib", "client.js"), "utf8")); return; }
     if (u.pathname.indexOf("/dsh-ui-react/") === 0) { res.setHeader("content-type", "text/javascript; charset=utf-8"); res.end(readFileSync(join(uiReact目录, u.pathname.slice("/dsh-ui-react/".length)), "utf8")); return; }
     if (u.pathname.indexOf("/theme/") === 0) { res.setHeader("content-type", "text/css; charset=utf-8"); res.end(readFileSync(join(主题目录, u.pathname.slice("/theme/".length)), "utf8")); return; }
-    if (状态.动态 && (u.pathname.startsWith("/api/waybill/v1/grants/") || u.pathname.startsWith("/api/waybill/v1/projects/"))) {
+    if (状态.动态 && /^\/api\/waybill\/v1\/(grants|projects|targets|invitations)\//.test(u.pathname)) {
       const d = 状态.动态;
       let body = "";
       for await (const b of req) body += b;
       const op = u.pathname.split("/").at(-1);
-      d.calls.push([op, body]);
+      const 区 = u.pathname.split("/").at(-2);
+      d.calls.push([区 === "targets" || 区 === "invitations" ? 区 + "/" + op : op, body]);
       if (req.method !== "POST" || req.headers.origin !== 起源 || req.headers["sec-fetch-site"] !== "same-origin" ||
           req.headers["x-waybill-panel"] !== "1" || req.headers["content-type"] !== "application/json") {
         res.writeHead(403).end();
         return;
       }
-      const [status, data, delay] = u.pathname.includes("/projects/") ? d.projects(op, JSON.parse(body)) : d.respond(op);
+      const [status, data, delay] = 区 === "projects" || 区 === "targets" ? d[区](op, JSON.parse(body)) : d.respond(op);
       if (!status) { res.destroy(); return; }
       if (status === "cut") { 发截断响应(res, 200); return; }
       const text = JSON.stringify(data);
@@ -592,6 +593,218 @@ test("D2 项目失权清空总览，批准断流和旧决定不重试、不显�
     if (结果 === "失权") assert.doesNotMatch(await 页面文本(), /发布前检查/);
     assert.equal(d.请求().filter(([op]) => op === "decide").length, 1);
   }
+});
+
+function 对话样本() {
+  const d = 项目样本();
+  const p = d.list.items[1];
+  p.title = "运单插件";
+  p.rule.actions = ["dispatch", "status"];
+  const 行们 = [null, null, "legacy", "pending", "bound", "unfinished"].map((blocked, i) => ({
+    title: ["接口审计", "接口审计", "发布核对", "文档校对", "开发联调", "回归测试"][i],
+    sessionShort: ["aaaa0001", "bbbb0002", "cccc0003", "dddd0004", "eeee0005", "ffff0006"][i],
+    worktreeShort: "read", branch: "develop", blocked,
+  }));
+  d.targets = (op, body) => {
+    const targetView = crypto.randomUUID();
+    d.表.targetView = targetView;
+    const 头 = { ok: true, targetView, confirmBy: d.list.selectBy };
+    if (op === "list" && body.choiceId === p.targetsId) {
+      d.rows = 行们.map(x => x.blocked ? x : { ...x, choiceId: crypto.randomUUID() });
+      return [200, { ...头, items: d.rows }];
+    }
+    const x = d.rows?.find(r => !r.blocked && r.choiceId === body.choiceId);
+    if (op !== "preview" || !x) return [409, {}];
+    d.selection = { ...头, ...p.rule, title: x.title, sessionShort: x.sessionShort,
+      selectionId: crypto.randomUUID(), disableDynamicQuestions: true };
+    return [200, d.selection];
+  };
+  return d;
+}
+async function 选对话页(d) {
+  await 打开动态页(d);
+  await 选项目(1);
+  assert.deepEqual(d.请求(), [["list", {}]]);
+  await 点按钮("选择对话");
+  await 等待条件("!!document.querySelector('.wb-targets button')");
+}
+async function 点对话(i = 0) {
+  await 求值("document.querySelectorAll('.wb-targets button')[" + i + "].click()");
+}
+
+test("D3 仅查选中项目，同名短号、阻止原因、筛选、键盘预览和重选，不发码", async () => {
+  const d = 对话样本();
+  await 发("Emulation.setDeviceMetricsOverride", { width: 1000, height: 860, deviceScaleFactor: 1, mobile: false }, sid);
+  try {
+    await 选对话页(d);
+    const 文本 = await 求值("document.querySelector('.wb-targets').innerText");
+    for (const 词 of ["旧版队列仍在使用", "正在等待绑定", "已绑定", "旧任务尚未收尾", "aaaa0001", "bbbb0002"]) assert.ok(文本.includes(词), 词);
+    assert.equal(await 求值("document.querySelectorAll('.wb-targets button:disabled').length"), 4);
+    await 点对话(2);
+    await 截图("D3-list.png");
+    await 求值("document.querySelector('.wb-search').focus()");
+    await 发("Input.insertText", { text: "BBBB" }, sid);
+    await 等待条件("document.querySelectorAll('.wb-targets button').length===1");
+    const 旧 = d.rows[1].choiceId;
+    await 求值("document.querySelector('.wb-targets button').focus()");
+    for (const type of ["keyDown", "keyUp"]) await 发("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, ...(type === "keyDown" && { text: "\r" }) }, sid);
+    await 等待条件("!!window.__h.找弹窗('绑定预览')");
+    const 预览 = await 求值("document.querySelector('dialog').innerText");
+    for (const 词 of ["接口审计", "bbbb0002", "D:/Demo/read", "develop", "派单、查询任务状态", "选择有效至", "项目授权到期", "禁止动态提问", "权限审批"]) assert.ok(预览.includes(词), 词);
+    for (const id of [旧, d.selection.selectionId, d.selection.targetView, d.list.items[1].targetsId]) {
+      assert.equal(await 求值("document.body.innerHTML.includes(" + JSON.stringify(id) + ")"), false);
+    }
+    assert.doesNotMatch(预览, /aaaa0001/);
+    await 截图("D3-preview.png");
+    await 求值("document.body.setAttribute('data-ds-dark-theme','1')");
+    await 发("Emulation.setDeviceMetricsOverride", { width: 360, height: 800, deviceScaleFactor: 1, mobile: false }, sid);
+    await 截图("D3-narrow.png");
+    assert.ok(await 求值("document.querySelector('dialog').scrollHeight <= document.querySelector('dialog').clientHeight"));
+    const 无溢出 = "document.querySelector('dialog').scrollWidth <= document.querySelector('dialog').clientWidth";
+    assert.ok(await 求值(无溢出));
+    await 点按钮("重选对话");
+    await 等待条件("!!document.querySelector('.wb-targets button')");
+    assert.ok(await 求值(无溢出));
+    assert.notEqual(d.rows[1].choiceId, 旧);
+    await 点按钮("刷新对话");
+    await 等待条件("!!document.querySelector('.wb-targets button')");
+    const 取 = ["targets/list", { choiceId: d.list.items[1].targetsId }];
+    assert.deepEqual(d.请求(), [["list", {}], 取, ["targets/preview", { choiceId: 旧 }], 取, 取]);
+    await 点按钮("取消");
+    await 等待条件("!document.querySelector('dialog') && window.__h.活动文本().includes('新增绑定')");
+    assert.deepEqual(异常们, []);
+  } finally { await 发("Emulation.clearDeviceMetricsOverride", {}, sid); }
+});
+
+test("D3 长标题与长工作树路径在窄屏完整换行，早于选择期限的项目到期须停止预览", async () => {
+  const d = 对话样本(), 原 = d.targets;
+  d.list.items[1].rule.worktree = "D:/" + "project".repeat(18) + "/read";
+  d.list.items[1].rule.cwd = d.list.items[1].cwd = d.list.items[1].rule.worktree + "/docs";
+  d.list.items[1].rule.expiresAt = Date.now() + 2500;
+  const 长标题 = "Project".repeat(45);
+  d.targets = (op, b) => {
+    const r = 原(op, b);
+    if (op === "list") r[1].items[0].title = 长标题;
+    return r;
+  };
+  await 发("Emulation.setDeviceMetricsOverride", { width: 360, height: 800, deviceScaleFactor: 1, mobile: false }, sid);
+  try {
+    await 选对话页(d);
+    const 不溢出 = "[...document.querySelectorAll('dialog,.wb-targets,.wb-targets button,.wb-preview dd')].every(el=>el.scrollWidth<=el.clientWidth+1)";
+    assert.ok(await 求值(不溢出));
+    await 点对话();
+    await 等待条件("!!window.__h.找弹窗('绑定预览')");
+    assert.ok(await 求值(不溢出));
+    assert.ok((await 页面文本()).includes(长标题));
+    await 等待条件("document.body.innerText.includes('已到期')", 4000);
+    assert.ok(!(await 页面文本()).includes(长标题));
+  } finally { await 发("Emulation.clearDeviceMetricsOverride", {}, sid); }
+});
+
+test("D3 首次授权后主动重读并选择，不凭原项目名或目录跳转，宿主锁定不妨碍选对话", async () => {
+  const d = 对话样本();
+  await 核对项目(d);
+  await 点按钮("确认项目范围");
+  await 等待条件("!!window.__h.找弹窗('项目范围已确认')");
+  const id = crypto.randomUUID();
+  d.list.items[0] = { ...d.list.items[0], rule: d.preview.rule, targetsId: id };
+  d.targets = () => [200, { ok: true, targetView: crypto.randomUUID(), confirmBy: d.list.selectBy, items: [] }];
+  await 点按钮("重新读取项目");
+  await 等待条件("!!document.querySelector('.wb-projects button')");
+  assert.equal(d.请求().at(-1)[0], "list");
+  await 求值("document.querySelector('.wb-projects button').click()");
+  await 等待条件("!!window.__h.找弹窗('现有项目范围')");
+  await 点按钮("选择对话");
+  await 等待条件("document.body.innerText.includes('暂无符合范围的对话')");
+  assert.deepEqual(d.请求().at(-1), ["targets/list", { choiceId: id }]);
+  await 点按钮("取消");
+  await 等待条件("!document.querySelector('dialog')");
+  await 选项目(2);
+  await 点按钮("选择对话");
+  await 等待条件("document.body.innerText.includes('暂无符合范围的对话')");
+  assert.deepEqual(d.请求().at(-1), ["targets/list", { choiceId: d.list.items[2].targetsId }]);
+});
+
+test("D3 拒绝重复、错配、越权和延期的列表或预览，不把错误当作空列表", async () => {
+  for (const [op, 变体] of Object.entries({ list: [
+    x => x.items[1].sessionShort = x.items[0].sessionShort,
+    x => x.items[1].choiceId = x.items[0].choiceId,
+    x => x.items[2].choiceId = crypto.randomUUID(),
+    x => x.items[0].blocked = "unknown",
+  ], preview: [
+    x => x.sessionShort = "bbbb0002", x => x.title = "错配", x => x.cwd += "/new",
+    x => x.worktree += "/new", x => x.branch = "other", x => x.actions = ["status","cancel"],
+    x => x.expiresAt++, x => x.confirmBy++, x => x.disableDynamicQuestions = false, x => delete x.selectionId,
+  ] })) for (const 改 of 变体) {
+    const d = 对话样本(), 原 = d.targets;
+    const 列表 = op === "list";
+    d.targets = (op, body) => {
+      const r = 原(op, body);
+      if (op === (列表 ? "list" : "preview")) 改(r[1]);
+      return r;
+    };
+    await 打开动态页(d);
+    await 选项目(1);
+    await 点按钮("选择对话");
+    if (!列表) { await 等待条件("!!document.querySelector('.wb-targets button')"); await 点对话(); }
+    await 等待条件("!!window.__h.找弹窗('无法继续')");
+    assert.doesNotMatch(await 页面文本(), /暂无符合范围|绑定预览|错配/);
+  }
+});
+
+test("D3 预览失权、迟到与选择页交接，旧总览不会误关刚打开的预览", async () => {
+  const d = 对话样本();
+  await 选对话页(d);
+  let 已发 = false;
+  d.respond = () => { 已发 = true; return [200, d.表, 500]; };
+  await 点按钮("刷新");
+  for (let i = 0; !已发 && i < 150; i++) await 睡(10);
+  assert.ok(已发);
+  await 点对话();
+  await 等待条件("!!window.__h.找弹窗('绑定预览')");
+  await 睡(550);
+  assert.ok(await 求值("!!window.__h.找弹窗('绑定预览')"));
+  d.respond = () => [200, d.表];
+  d.表.targetView = crypto.randomUUID();
+  await 点按钮("刷新");
+  await 等待条件("document.body.innerText.includes('对话选择已更新')");
+  assert.doesNotMatch(await 页面文本(), /aaaa0001|D:\/Demo\/read/);
+  for (const 事件 of ["撤权", "关闭", "能力消失", "分支", "失权"]) {
+    const e = 对话样本(), 原 = e.targets;
+    await 选对话页(e);
+    e.targets = (op, body) => 事件 === "分支" ? [409, { reason: "branch" }] :
+      事件 === "失权" ? [403, {}] : [...原(op, body), 400];
+    await 点对话();
+    if (事件 === "分支") await 等待条件("document.body.innerText.includes('无法核实 Git')");
+    else if (事件 === "失权") await 等待条件("document.body.innerText.includes('权限不足')");
+    else {
+      await 等待条件("document.body.innerText.includes('正在核对对话')");
+      for (let i = 0; !e.selection && i < 100; i++) await 睡(10);
+      assert.ok(e.selection);
+      if (事件 === "关闭") await 点按钮("取消");
+      else {
+        if (事件 === "撤权") e.respond = () => [403, {}];
+        else delete e.targets;
+        await 点按钮("刷新");
+      }
+      await 等待条件("!document.querySelector('dialog')");
+      await 睡(450);
+    }
+    assert.doesNotMatch(await 页面文本(), /绑定预览|aaaa0001|D:\/Demo\/read/);
+    if (["撤权","失权"].includes(事件)) assert.doesNotMatch(await 页面文本(), /发布前检查/);
+    assert.deepEqual(异常们, []);
+  }
+});
+
+test("D3 项目页截止时收回对话预览，选择不能因重选或刷新续期", async () => {
+  const d = 对话样本();
+  d.list.selectBy = Date.now() + 2200;
+  await 选对话页(d);
+  await 点对话();
+  await 等待条件("!!window.__h.找弹窗('绑定预览')");
+  await 等待条件("document.body.innerText.includes('已到期')", 4000);
+  assert.doesNotMatch(await 页面文本(), /绑定预览|aaaa0001/);
+  assert.equal(d.请求().length, 3);
 });
 
 function 动态样本() {

@@ -2122,9 +2122,10 @@ test("D16 获准项目列出和预览，完整标识与许可留在宿主，不�
   const r = await 选对话(项.choiceId);
   assert.equal(r.status, 200, r.text);
   assert.equal(r.headers.get("cache-control"), "no-store");
-  const { confirmBy, selectionId } = r.data;
+  const { confirmBy, selectionId, targetView } = r.data;
   assert.ok(selectionId && confirmBy > Date.now() && confirmBy <= Date.now() + 300000);
-  assert.deepEqual(r.data, { ok: true, title: 项.title, sessionShort: 项.sessionShort, selectionId, worktree, cwd,
+  assert.ok(targetView && targetView !== selectionId);
+  assert.deepEqual(r.data, { ok: true, targetView, title: 项.title, sessionShort: 项.sessionShort, selectionId, worktree, cwd,
     branch: "develop", actions: ["dispatch", "status"], expiresAt: 行.rule.expiresAt, disableDynamicQuestions: true, confirmBy });
   for (const id of [a, 项目.id]) assert.ok(!(JSON.stringify(items) + r.text).includes(id));
   assert.equal((await 选对话(项.choiceId)).status, 409);
@@ -2132,6 +2133,41 @@ test("D16 获准项目列出和预览，完整标识与许可留在宿主，不�
   assert.equal(宿主.占用目标().size, 0);
   await 预览("status");
   assert.equal((await m.生成(owner, selectionId)).ok, false);
+});
+
+test("D3 对话页标识只供当前登录核对，轮询不重列，刷新、重新选择和交接使旧页失效", async t => {
+  const { 授权项目, 目标, 选对话, 请求, origin, owner, 切换, 登入, 列表, ctx, 撤, 挂载, m } = await 对话站环境(t);
+  const 总表 = async () => (await 请求("overview", {}, {}, origin + "/api/waybill/v1/grants/")).data;
+  const 列出 = async choiceId => (await 目标("list", { choiceId })).data;
+  const { targetsId } = await 授权项目();
+  const 页 = await 列出(targetsId);
+  assert.ok(页.targetView && 页.targetView !== targetsId && 页.targetView !== 页.items[0].choiceId);
+  assert.equal((await 选对话(页.targetView)).status, 409);
+  const 读 = t.mock.method(Object.getPrototypeOf(ctx.get("sessionQuery")), "listSessions");
+  try {
+    assert.equal((await 总表()).targetView, 页.targetView);
+    切换(登入());
+    assert.equal((await 总表()).targetView, undefined);
+    切换(owner);
+    assert.equal(读.mock.callCount(), 0);
+  } finally { 读.mock.restore(); }
+  const 新页 = await 列出(targetsId);
+  assert.notEqual(新页.targetView, 页.targetView);
+  assert.equal(新页.confirmBy, 页.confirmBy);
+  const 预览 = (await 选对话(新页.items[0].choiceId)).data;
+  assert.ok(预览.targetView && 预览.targetView !== 新页.targetView);
+  assert.equal(预览.confirmBy, 页.confirmBy);
+  const 表 = await 总表();
+  assert.equal(表.targetView, 预览.targetView);
+  assert.ok(!JSON.stringify(表).includes(预览.selectionId));
+  assert.equal((await m.签发绑定码(owner, 表.targetView)).ok, false);
+  const 重选 = await 列表();
+  assert.equal((await 总表()).targetView, undefined);
+  assert.ok((await 列出(重选.targetsId)).targetView);
+  挂载();
+  撤();
+  assert.equal((await 总表()).targetView, undefined);
+  assert.deepEqual(m.待绑定(owner), []);
 });
 
 test("D16 宿主规则只读仍可选对话，拒绝自报范围、会话 ID 以及跨入口编号", async t => {
@@ -2830,12 +2866,13 @@ test("D1 总表仅向本机管理登录声明，刷新不动申请，仅最新�
     (await (await fetch(origin + "/api/waybill/v1/overview", { headers })).json()).capabilities;
   assert.equal((await 能力({})).dynamicBinding, false);
   assert.equal((await 能力({})).projectScope, false);
+  assert.equal((await 能力({})).targetSelection, false);
   切换(连接());
   assert.equal((await 能力()).removeBinding, false);
   assert.equal((await 能力()).projectScope, false);
   切换(owner);
   const caps = await 能力();
-  assert.ok(caps.dynamicBinding && caps.removeBinding && caps.projectScope && !caps.addBinding);
+  assert.ok(caps.dynamicBinding && caps.removeBinding && caps.projectScope && caps.targetSelection && !caps.addBinding);
   const { id, code, 项 } = await 提交();
   const 总表 = async () => {
     const r = await 授权("overview");
