@@ -1140,8 +1140,8 @@ async function 执行环境(t, 托管 = false, 预设 = true) {
   };
   ctx.on("session/flush", session => assert.equal(session, live));
   const ref = 预设 ? await e.批准() : undefined;
-  const 记录 = () => {
-    const [项] = 宿主.待核查执行();
+  const 记录 = (当前宿主 = 宿主) => {
+    const [项] = 当前宿主.待核查执行();
     const id = 项.executionId, 路径 = join(根, "db", id);
     const 文件 = 后缀 => join(路径, id + "-" + 后缀);
     const 读 = 后缀 => JSON.parse(readFileSync(文件(后缀), "utf8"));
@@ -1853,7 +1853,7 @@ async function 管理站环境(t) {
     return r.data;
   };
   const 决定 = (reviewId, decision = "approve") => 请求("decide", { reviewId, decision });
-  return { ...e, ...端, web, hub, 设备, 入口, 挂载, 撤, owner, 连接, 登入, 切换: x => 当前 = x,
+  return { ...e, ...端, 记录: () => e.记录(端.宿主), web, hub, 设备, 入口, 挂载, 撤, owner, 连接, 登入, 切换: x => 当前 = x,
     origin, headers, 路径, 请求, 列表, 预览, 决定 };
 }
 
@@ -3420,6 +3420,7 @@ test("D21 跨连接派单丢回执、并发重发、查询和终态去重，注�
   } finally { 结束.resolve(); }
   for (let i = 0; i < 150 && 宿主.待核查执行().length; i++) await 等待(20);
   assert.deepEqual(await 发令(派), { state: "completed", taskId: 派.taskId });
+  assert.equal((await 已绑定())[0].callCount, 1);
   assert.deepEqual(await 发令({ op: "logout" }), { state: "closed" });
   assert.equal(await 发令(查), null);
   assert.equal(await 发令(派), null);
@@ -3461,4 +3462,205 @@ test("D21 登记需确认，限制离线身份数量，注销归还名额", asyn
   assert.equal(await 登记客户(t, origin), null);
   assert.equal((await 注销(首位)).state, "closed");
   assert.ok(await 登记客户(t, origin));
+});
+
+// D22 仅在关闭宿主后直接核对测试库。统计不得依赖试用日志、任务回复或代理调用次数。
+function 读领取库(根) {
+  const db = new DatabaseSync(join(根, "db", "reservations.sqlite"), { readOnly: true });
+  try {
+    const 快照 = JSON.parse(db.prepare("SELECT entries FROM reservations").get().entries);
+    return { 行: db.prepare("SELECT * FROM claims").all(), 待补: 快照.claims ?? [] };
+  } finally { db.close(); }
+}
+
+function 模拟计数故障(t) {
+  let 模式, 次数 = 0;
+  const 原 = DatabaseSync.prototype.prepare;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (sql) {
+    const stmt = 原.call(this, sql);
+    if (sql.startsWith("INSERT INTO claims")) return { run(...args) {
+      次数++;
+      if (模式 === "丢回执") stmt.run(...args);
+      if (模式 === "连续失败" || 模式 === "丢回执") throw new Error("模拟计数故障");
+      return stmt.run(...args);
+    } };
+    if (sql.startsWith("SELECT execution, checksum FROM claims")) return { all(...args) {
+      if (模式 === "读失败") throw new Error("模拟统计不可读");
+      const rows = stmt.all(...args);
+      if (模式 === "缺行") return [];
+      if (模式 === "损坏" && rows.length) rows[0].checksum = "bad";
+      return rows;
+    } };
+    return stmt;
+  });
+  return { 切换: x => 模式 = x, 写次数: () => 次数 };
+}
+
+test("D22 新绑定为零，领取前拒绝不计，领取后失败和下一单各计一次，换绑清零", async t => {
+  const 故障 = 模拟计数故障(t);
+  const { 确认申请, 已绑定, 解绑, 派工, 读取, agent, 控制器, 完成, 发, 宿主, 根 } = await 复核站环境(t);
+  const ref = await 确认申请();
+  const 次数 = async () => (await 已绑定())[0].callCount;
+  assert.equal(await 次数(), 0);
+  const 拒绝 = t.mock.method(控制器, "resolveAgent", async () => ({ error: "不可投递" }));
+  assert.equal((await 派工(ref, "不应投递")).ok, false);
+  拒绝.mock.restore();
+  assert.equal(await 次数(), 0);
+  const 收到 = Promise.withResolvers(), 放行 = Promise.withResolvers();
+  agent.followup = async 消息 => {
+    收到.resolve();
+    await 放行.promise;
+    发("turn/start", { turn: 3 });
+    发("user/message", { id: 消息.id });
+    发("turn/end", { turn: 3, reason: { kind: "failed" } });
+  };
+  const 第一单 = 派工(ref, "领取后失败");
+  try {
+    await 收到.promise;
+    assert.equal(await 次数(), 0);
+  } finally { 放行.resolve(); }
+  assert.ok((await 第一单).ok);
+  assert.equal(await 次数(), 1);
+  assert.ok((await 读取(ref)).ok);
+  assert.equal(await 次数(), 1);
+  agent.followup = 消息 => 完成(消息, 4);
+  assert.ok((await 派工(ref, "第二单")).ok);
+  assert.equal(await 次数(), 2);
+  for (const 情形 of ["读失败", "缺行", "损坏"]) {
+    故障.切换(情形);
+    const [行] = await 已绑定();
+    assert.equal(行.callCount, null);
+    assert.equal(行.callCountReason, "unverified");
+  }
+  故障.切换();
+  const [旧] = await 已绑定();
+  assert.equal(旧.callCount, 2);
+  assert.ok((await 解绑(旧.actionId)).data.ok);
+  await 确认申请();
+  assert.equal(await 次数(), 0);
+  await 宿主.关闭();
+  const { 行 } = 读领取库(根);
+  assert.equal(new Set(行.map(x => x.execution)).size, 2);
+  assert.equal(行.length, 2);
+  for (const x of 行) {
+    assert.deepEqual(Object.keys(x).sort(), ["binding", "checksum", "execution", "revision"]);
+    assert.equal(x.binding, ref.bindingId);
+    assert.equal(x.revision, ref.revision);
+  }
+});
+
+for (const 情形 of ["连续失败", "丢回执"]) test("D22 计数" + 情形 + "不影响执行或解绑，重启去重补记", async t => {
+  const 故障 = 模拟计数故障(t);
+  const { 确认申请, 已绑定, 解绑, 派工, agent, 宿主, 根, 打开 } = await 复核站环境(t);
+  const ref = await 确认申请();
+  const 投递 = t.mock.method(agent, "followup");
+  故障.切换(情形);
+  const r = await 派工(ref, "测试计数故障");
+  assert.ok(r.ok);
+  const [行] = await 已绑定();
+  assert.equal(行.callCount, 情形 === "丢回执" ? 1 : null);
+  assert.ok(故障.写次数() >= 2);
+  assert.deepEqual(宿主.待核查执行(), []);
+  assert.deepEqual((await 解绑(行.actionId)).data, { ok: true, pendingCleanup: false });
+  await 宿主.关闭();
+  const 快照 = 读领取库(根);
+  assert.deepEqual(快照.待补, [[ref.bindingId, ref.revision, r.value.executionId]]);
+  assert.equal(快照.行.length, 情形 === "丢回执" ? 1 : 0);
+  故障.切换();
+  for (let i = 0; i < 2; i++) {
+    const 新 = await 打开();
+    assert.deepEqual(新.宿主.待收尾(), []);
+    await 新.宿主.关闭();
+    const { 行 } = 读领取库(根);
+    assert.equal(行.length, 1);
+    assert.equal(行[0].execution, r.value.executionId);
+  }
+  assert.equal(投递.mock.callCount(), 1);
+});
+
+test("D22 在途撤权不丢失原授权的迟到领取记录，换绑后隔离", async t => {
+  const { 确认申请, 已绑定, 解绑, 派工, agent, 完成, 宿主, 根 } = await 复核站环境(t);
+  const ref = await 确认申请();
+  const 开始 = Promise.withResolvers(), 继续 = Promise.withResolvers();
+  agent.followup = async 消息 => { 开始.resolve(); await 继续.promise; 完成(消息); };
+  const 请求 = 派工(ref, "收尾期间领取");
+  try {
+    await 开始.promise;
+    const [行] = await 已绑定();
+    assert.equal(行.callCount, 0);
+    assert.ok((await 解绑(行.actionId)).data.pendingCleanup);
+    assert.deepEqual(await 请求, { ok: false });
+    assert.deepEqual(await 已绑定(), []);
+  } finally { 继续.resolve(); }
+  for (let i = 0; i < 150 && 宿主.待收尾().length; i++) await 等待(20);
+  assert.deepEqual(宿主.待收尾(), []);
+  await 确认申请();
+  assert.equal((await 已绑定())[0].callCount, 0);
+  await 宿主.关闭();
+  const { 行 } = 读领取库(根);
+  assert.equal(行.length, 1);
+  assert.equal(行[0].binding, ref.bindingId);
+});
+
+test("D22 领取状态落盘失败显示未知，后续投递回执不能成为领取依据", async t => {
+  const { renameSync, rmdirSync } = await import("node:fs");
+  const { 确认申请, 已绑定, 派工, agent, 发, 记录, 根, 宿主, 打开 } = await 复核站环境(t);
+  const ref = await 确认申请();
+  let 模拟 = false;
+  agent.followup = 消息 => {
+    发("turn/start", { turn: 3 });
+    const 状态 = 记录().文件("状态.json");
+    renameSync(状态, 状态 + ".old");
+    mkdirSync(状态);
+    try { 发("user/message", { id: 消息.id }); 模拟 = true; }
+    finally {
+      rmdirSync(状态);
+      renameSync(状态 + ".old", 状态);
+    }
+    发("turn/end", { turn: 3, reason: { kind: "failed" } });
+  };
+  assert.equal((await 派工(ref, "模拟状态写入失败")).ok, false);
+  assert.ok(模拟);
+  const [行] = await 已绑定();
+  assert.equal(行.callCount, null);
+  assert.equal(行.callCountReason, "unverified");
+  assert.equal(记录().读("状态.json").领取时间, null);
+  await 宿主.关闭();
+  const 新 = await 打开();
+  assert.equal(新.宿主.待核查执行().length, 1);
+  await 新.宿主.关闭();
+  assert.deepEqual(读领取库(根), { 行: [], 待补: [] });
+});
+
+for (const 错配 of [false, true]) test("D22 在领取写盘和计数之间停机，重启核对原执行" + (错配 ? "拒绝错配" : "补记一次"), async t => {
+  const 故障 = 模拟计数故障(t);
+  const { 确认申请, 已绑定, 派工, agent, 发, 记录, 根, 宿主, 打开 } = await 复核站环境(t);
+  const ref = await 确认申请();
+  const 开始 = Promise.withResolvers(), 继续 = Promise.withResolvers();
+  const 投递 = t.mock.method(agent, "followup", 消息 => {
+    发("turn/start", { turn: 3 });
+    发("user/message", { id: 消息.id });
+    开始.resolve();
+    return 继续.promise;
+  });
+  故障.切换("连续失败");
+  const 请求 = 派工(ref, "模拟中断");
+  await 开始.promise;
+  const { 文件, 读, id } = 记录();
+  try {
+    assert.ok(读("状态.json").领取时间);
+    assert.equal((await 已绑定())[0].callCount, null);
+    await 宿主.关闭();
+    assert.deepEqual(await 请求, { ok: false });
+  } finally { 继续.resolve(); }
+  assert.deepEqual(读领取库(根), { 行: [], 待补: [] });
+  if (错配) writeFileSync(文件("恢复.json"), JSON.stringify({ ...读("恢复.json"), revision: ref.revision + 1 }));
+  故障.切换();
+  for (let i = 0; i < 2; i++) {
+    const 新 = await 打开();
+    assert.equal(新.宿主.待核查执行().length, 1);
+    await 新.宿主.关闭();
+    assert.deepEqual(读领取库(根).行.map(x => x.execution), 错配 ? [] : [id]);
+  }
+  assert.equal(投递.mock.callCount(), 1);
 });
