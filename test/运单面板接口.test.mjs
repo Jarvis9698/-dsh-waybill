@@ -175,6 +175,8 @@ test("P1 总览：零绑定、多实例、旧版队列标记、字段白名单�
     assert.equal(r.json.capabilities.projectScope, false);
     assert.equal(r.json.capabilities.targetSelection, false);
     assert.equal(r.json.capabilities.invitationCodes, false);
+    assert.equal(r.json.capabilities.applicationReview, false);
+    assert.equal(r.json.capabilities.applicationApproval, false);
     assert.equal(r.json.capabilities.handshake, false);
     await 管理.纤维.dispose();
     await 停根(零.根);

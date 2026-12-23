@@ -2897,12 +2897,14 @@ test("D1 总表仅向本机管理登录声明，刷新不动申请，仅最新�
   assert.equal((await 能力({})).dynamicBinding, false);
   assert.equal((await 能力({})).projectScope, false);
   assert.equal((await 能力({})).targetSelection, false);
+  assert.equal((await 能力({})).applicationReview, false);
   切换(连接());
   assert.equal((await 能力()).removeBinding, false);
   assert.equal((await 能力()).projectScope, false);
+  assert.equal((await 能力()).applicationReview, false);
   切换(owner);
   const caps = await 能力();
-  assert.ok(caps.dynamicBinding && caps.removeBinding && caps.projectScope && caps.targetSelection && caps.invitationCodes && !caps.addBinding);
+  assert.ok(caps.dynamicBinding && caps.removeBinding && caps.projectScope && caps.targetSelection && caps.invitationCodes && caps.applicationReview && caps.applicationApproval && !caps.addBinding);
   const { id, code, 项 } = await 提交();
   const 总表 = async () => {
     const r = await 授权("overview");

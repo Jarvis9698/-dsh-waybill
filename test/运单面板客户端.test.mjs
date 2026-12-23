@@ -68,7 +68,8 @@ const 假ctx = {
 };
 const 处理器 = 面板.建面板处理器({ ctx: 假ctx, 包名: "dsh-waybill", 版本: 包版本,
   管理能力: () => ({ dynamicBinding: !!状态.动态, projectScope: !!状态.动态?.projects, targetSelection: !!状态.动态?.targets,
-    invitationCodes: !!状态.动态?.invitations }) });
+    invitationCodes: !!状态.动态?.invitations, applicationReview: !!状态.动态?.reviews,
+    applicationApproval: !!状态.动态?.reviews }) });
 
 function 捕获调用(req) {
   return new Promise((resolve) => {
@@ -900,7 +901,7 @@ test("D4 取消与重发须二次确认，返回不变更，已兑换不再提�
   assert.deepEqual(d.操作().at(-1), ["invitations/reissue", { actionId: id }]);
   assert.ok(!(await 页面文本()).includes(旧));
   const [新] = d.表.pending;
-  d.表.pending = [{ ...新, hasApplication: true, inviteView: undefined }];
+  d.表.pending = [{ ...新, hasApplication: true, inviteView: undefined, applicationView: crypto.randomUUID() }];
   await 点按钮("刷新");
   await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('待核对申请')");
   await 码详情();
@@ -1040,7 +1041,8 @@ function 动态样本() {
   const 表 = { ok: true, bound: [绑定, { ...绑定, sessionShort: "bbbb2222", clientId: crypto.randomUUID(),
     actionId: crypto.randomUUID(), rowId: crypto.randomUUID(), callCount: null, callCountReason: "unverified", actions: ["status"] }],
     pending: [false, true].map((hasApplication, i) => ({ ...对话, hasApplication, deadline: Date.now() + 60000,
-      title: ["文档校对", "问题复现"][i], sessionShort: "pending" + i })) };
+      title: ["文档校对", "问题复现"][i], sessionShort: "pending" + i,
+      ...(hasApplication ? { applicationView: crypto.randomUUID() } : {}) })) };
   return { 绑定, 表, calls: [], respond: () => [200, 表] };
 }
 
@@ -2421,4 +2423,515 @@ test("C19 关闭详情重开与总览断流恢复后重开同一目标：旧复�
   assert.ok(恢复详情文本.includes("绑定 ID") && !恢复详情文本.includes("复制失败") && !恢复详情文本.includes("已复制队列路径"));
   assert.deepEqual(await 求值JSON("JSON.stringify(window.__unhandled || [])"), []);
   assert.equal(异常们.length, 0);
+});
+
+function 审批样本() {
+  const d = 动态样本();
+  d.reviews = true;
+  d.申请 = { title: "问题复现", sessionShort: "pending1", branch: "develop", worktreeShort: "waybill",
+    deadline: Date.now() + 120000, hasApplication: true, applicationView: crypto.randomUUID() };
+  d.表.pending = [d.申请];
+  d.复核 = { clientName: "外部客户端", clientId: crypto.randomUUID(), identityScope: "client",
+    accessMode: "personal", worktree: "D:/Demo/waybill", actions: ["dispatch", "status"],
+    disableDynamicQuestions: true, expiresAt: Date.now() + 3600000 };
+  d.状态 = { choice: null, reviewId: null, 当前行: null, listCalls: 0, reviewCalls: 0, decideCalls: 0, decide请求数: 0, 最近决定: null };
+  d.列表修改 = null;
+  d.复核修改 = null;
+  d.复核处理 = null;
+  d.决定处理 = null;
+  d.respond = op => {
+    if (op === "revoke") {
+      const 最近 = d.calls.filter(([o]) => o === "revoke").at(-1);
+      let id = null;
+      try { if (最近) id = JSON.parse(最近[1]).actionId; } catch (e) {}
+      d.表.bound = d.表.bound.filter(x => x.actionId !== id);
+      return [200, { ok: true, pendingCleanup: false }];
+    }
+    return [200, d.表];
+  };
+  d.invitations = (op, body) => {
+    if (op === "list") {
+      d.状态.listCalls += 1;
+      const choice = crypto.randomUUID();
+      d.状态.choice = choice;
+      let items = d.表.pending.map(x => x.hasApplication
+        ? { ...x, reviewChoiceId: choice }
+        : { ...x, actionId: crypto.randomUUID() });
+      if (d.列表修改) items = d.列表修改(items, d);
+      return [200, { ok: true, items }];
+    }
+    if (op === "review") {
+      d.状态.reviewCalls += 1;
+      if (d.复核处理) return d.复核处理(body, d);
+      if (!d.状态.choice || body.reviewChoiceId !== d.状态.choice) return [409, {}];
+      d.状态.choice = null;
+      const 行 = d.表.pending.find(x => x.hasApplication) || d.申请;
+      d.状态.当前行 = 行;
+      d.状态.reviewId = crypto.randomUUID();
+      const 数据 = { ok: true, title: 行.title, sessionShort: 行.sessionShort, worktreeShort: 行.worktreeShort,
+        branch: 行.branch, clientName: d.复核.clientName, clientId: d.复核.clientId,
+        identityScope: d.复核.identityScope, accessMode: d.复核.accessMode, worktree: d.复核.worktree,
+        actions: d.复核.actions.slice(), disableDynamicQuestions: true,
+        confirmBy: 行.deadline, expiresAt: d.复核.expiresAt, reviewId: d.状态.reviewId };
+      if (d.复核修改) Object.assign(数据, d.复核修改(数据, d) || {});
+      return [200, 数据];
+    }
+    if (op === "decide") {
+      d.状态.decide请求数 += 1;
+      if (!d.状态.reviewId || body.reviewId !== d.状态.reviewId) return [409, {}];
+      d.状态.decideCalls += 1;
+      d.状态.最近决定 = body;
+      d.状态.reviewId = null;
+      if (d.决定处理) return d.决定处理(body, d);
+      const approved = body.decision === "approve";
+      const 行 = d.状态.当前行 || d.表.pending.find(x => x.hasApplication);
+      if (approved) {
+        if (行) {
+          d.表.pending = d.表.pending.filter(x => x !== 行);
+          const 新绑定 = { title: 行.title, worktreeShort: 行.worktreeShort, branch: 行.branch,
+            sessionShort: 行.sessionShort, rowId: crypto.randomUUID(), actionId: crypto.randomUUID(),
+            worktree: d.复核.worktree, clientId: d.复核.clientId, clientName: d.复核.clientName,
+            identityScope: "client", accessMode: d.复核.accessMode, actions: d.复核.actions.slice(),
+            disableDynamicQuestions: true, callCount: 0, expiresAt: d.复核.expiresAt };
+          d.表.bound.push(新绑定);
+          d.新绑定 = 新绑定;
+        }
+      } else {
+        d.拒绝 = true;
+        if (行) d.表.pending = d.表.pending.filter(x => x !== 行);
+      }
+      return [200, { ok: true, approved }];
+    }
+    return [400, {}];
+  };
+  return d;
+}
+
+async function 打开审批(d) {
+  await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+  await 等待条件("!!window.__h.找弹窗('核对绑定申请')", 4000, "打开申请复核");
+  await 等待条件("!!window.__h.找弹窗('核对绑定申请') && window.__h.找弹窗('核对绑定申请').innerText.includes('确认绑定')", 4000, "复核详情加载");
+}
+
+function 审批请求(d) {
+  return d.calls.filter(([op]) => op.startsWith("invitations/")).map(([op, body]) => [op, JSON.parse(body)]);
+}
+
+test("D5.2 主动打开申请：轮询不自动打开，展示核对信息，关闭不拒绝，确认绑定后可解绑", async () => {
+  const d = 审批样本();
+  await 发("Emulation.setDeviceMetricsOverride", { width: 980, height: 820, deviceScaleFactor: 1, mobile: false }, sid);
+  try {
+    await 打开动态页(d);
+    assert.equal(d.状态.listCalls, 0, "普通加载不得读取申请操作列表");
+    await 点按钮("刷新");
+    await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+    await 睡(120);
+    assert.equal(d.状态.listCalls, 0, "普通刷新与可见性恢复不得自动打开申请");
+    assert.equal(d.状态.reviewCalls, 0);
+
+    await 打开审批(d);
+    assert.equal(d.状态.listCalls, 1);
+    assert.equal(d.状态.reviewCalls, 1);
+    assert.equal(d.状态.decideCalls, 0);
+    const 请求 = 审批请求(d);
+    assert.deepEqual(请求.map(([op]) => op), ["invitations/list", "invitations/review"]);
+    assert.deepEqual(请求[0][1], {});
+    const reviewChoice = 请求[1][1].reviewChoiceId;
+    assert.match(reviewChoice, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.notEqual(reviewChoice, d.申请.applicationView);
+    const reviewId = d.状态.reviewId;
+    const 文本 = await 求值("document.querySelector('dialog').innerText");
+    for (const 词 of [d.复核.clientName, d.复核.clientId, "客户端级", d.申请.title, d.申请.sessionShort,
+      d.复核.worktree, d.申请.branch, "派单、查询任务状态", "动态提问", "始终禁止", "个人可信",
+      "确认期限", "授权期限", "关闭", "拒绝", "确认绑定"]) assert.ok(文本.includes(词), 词);
+    const 网页 = await 求值("document.querySelector('dialog').innerHTML");
+    assert.ok(!网页.includes(reviewId) && !网页.includes(reviewChoice) && !网页.includes(d.申请.applicationView));
+
+    await 点按钮("关闭", "window.__h.找弹窗('核对绑定申请')");
+    await 等待条件("!document.querySelector('dialog')", 3000);
+    assert.equal(d.状态.decideCalls, 0, "关闭不得拒绝或批准申请");
+    assert.ok(await 求值("!!document.querySelector('tr[data-binding-status=pending]')"));
+    assert.ok(await 求值("!document.body.innerText.includes('已拒绝该申请') && !document.body.innerText.includes('已确认绑定')"));
+
+    await 打开审批(d);
+    assert.equal(d.状态.listCalls, 2);
+    assert.equal(d.状态.reviewCalls, 2);
+    const 本次审查 = d.状态.reviewId;
+    await 点按钮("确认绑定", "window.__h.找弹窗('核对绑定申请')");
+    await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('已确认绑定')", 4000);
+    assert.equal(d.状态.decideCalls, 1);
+    assert.deepEqual(d.状态.最近决定, { reviewId: 本次审查, decision: "approve" });
+    await 等待条件("Array.from(document.querySelectorAll('tr[data-binding-status=bound]')).some(function(t){return t.innerText.includes('问题复现');})", 4000, "批准后出现已绑定行");
+    assert.ok((await 页面文本()).includes(d.复核.clientId.slice(0, 8).toUpperCase()));
+    assert.equal(d.表.pending.length, 0);
+    assert.ok(d.新绑定 && d.新绑定.callCount === 0);
+
+    // 页面解绑刚批准的目标
+    const 点击解绑 = await 求值("(function(){var tr=Array.from(document.querySelectorAll('tr[data-binding-status=bound]')).find(function(t){return t.innerText.includes('问题复现');});if(!tr)return false;var b=Array.from(tr.querySelectorAll('button')).find(function(x){return x.textContent.trim()==='解绑';});if(!b)return false;b.click();return true;})()", { userGesture: true });
+    assert.equal(点击解绑, true);
+    await 等待条件("!!window.__h.找弹窗('确认解绑')", 3000);
+    const 解绑文本 = await 求值("document.querySelector('dialog').innerText");
+    assert.ok(解绑文本.includes(d.复核.clientId) && 解绑文本.includes("派单、查询任务状态"));
+    await 点按钮("确认解绑", "window.__h.找弹窗('确认解绑')");
+    await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('已解绑')", 4000);
+    await 等待条件("!Array.from(document.querySelectorAll('tr[data-binding-status=bound]')).some(t => t.innerText.includes('问题复现'))", 4000);
+    const revoke = d.calls.filter(([op]) => op === "revoke").at(-1);
+    assert.deepEqual(JSON.parse(revoke[1]), { actionId: d.新绑定.actionId });
+    assert.deepEqual(d.表.bound.map(x => x.actionId).includes(d.新绑定.actionId), false);
+  } finally { await 发("Emulation.clearDeviceMetricsOverride", {}, sid); }
+});
+
+test("D5.2 申请匹配与版本：缺失/重复/换版/错配停止并提示，重开换决定，刷新保留有效复核", async () => {
+  // 同目标同期限换申请：旧页仍指向旧 applicationView，不能按标题、短号、期限回退匹配
+  {
+    const d = 审批样本();
+    await 打开动态页(d);
+    const 旧 = d.申请;
+    d.表.pending = [{ ...旧, applicationView: crypto.randomUUID() }];
+    await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+    await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('申请已变化、缺失或存在重复，请刷新后重新核对')", 4000);
+    assert.equal(d.状态.listCalls, 1);
+    assert.equal(d.状态.reviewCalls, 0, "缺失匹配不得按标题/短号/期限回退");
+    assert.equal(d.状态.decideCalls, 0);
+    const 前总览 = d.calls.filter(([op]) => op === "overview").length;
+    await 点按钮("刷新");
+    for (let i = 0; i < 100 && d.calls.filter(([op]) => op === "overview").length <= 前总览; i++) await 睡(20);
+    await 等待条件("!!document.querySelector('tr[data-binding-status=pending]')", 4000);
+    await 睡(60);
+    await 打开审批(d);
+    assert.equal(d.状态.listCalls, 2);
+    assert.equal(d.状态.reviewCalls, 1);
+    assert.notEqual(d.表.pending[0].applicationView, 旧.applicationView);
+    await 点按钮("关闭", "window.__h.找弹窗('核对绑定申请')");
+  }
+  // 重复 applicationView
+  {
+    const d = 审批样本();
+    d.列表修改 = items => [...items, { ...items[0], reviewChoiceId: crypto.randomUUID() }];
+    await 打开动态页(d);
+    await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+    await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('请刷新后重新核对')", 4000);
+    assert.equal(d.状态.reviewCalls, 0, "重复 applicationView 不得继续打开");
+    assert.equal(d.状态.decideCalls, 0);
+  }
+  // 复核响应错配
+  {
+    const d = 审批样本();
+    d.复核修改 = x => ({ ...x, title: "错配的对话" });
+    await 打开动态页(d);
+    await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+    await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('申请详情与当前列表不一致')", 4000);
+    assert.equal(d.状态.reviewCalls, 1);
+    assert.equal(d.状态.decideCalls, 0);
+  }
+  // 普通刷新不破坏有效复核；拒绝不恢复原码
+  {
+    const d = 审批样本();
+    await 打开动态页(d);
+    await 打开审批(d);
+    const reviewId = d.状态.reviewId;
+    const 前总览 = d.calls.filter(([op]) => op === "overview").length;
+    await 点按钮("刷新");
+    for (let i = 0; i < 80 && d.calls.filter(([op]) => op === "overview").length <= 前总览; i++) await 睡(20);
+    assert.ok(d.calls.filter(([op]) => op === "overview").length > 前总览, "刷新应完成");
+    assert.equal(d.状态.listCalls, 1, "普通刷新不重新读取操作列表");
+    assert.equal(d.状态.reviewCalls, 1);
+    assert.equal(d.状态.reviewId, reviewId);
+    assert.ok(await 求值("!!window.__h.找弹窗('核对绑定申请') && window.__h.找弹窗('核对绑定申请').innerText.includes('确认绑定')"));
+    await 点按钮("拒绝", "window.__h.找弹窗('核对绑定申请')");
+    await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('已拒绝该申请')", 4000);
+    assert.equal(d.状态.decideCalls, 1);
+    assert.deepEqual(d.状态.最近决定, { reviewId, decision: "reject" });
+    assert.equal(d.拒绝, true);
+    await 等待条件("!document.querySelector('tr[data-binding-status=pending]')", 4000);
+    assert.ok(!(await 页面文本()).includes("已确认绑定"));
+  }
+  // 重新打开同一申请使旧 reviewId 失效，提交只带新 reviewId
+  {
+    const d = 审批样本();
+    await 打开动态页(d);
+    await 打开审批(d);
+    const 旧决定 = d.状态.reviewId;
+    await 点按钮("关闭", "window.__h.找弹窗('核对绑定申请')");
+    await 等待条件("!document.querySelector('dialog')");
+    await 打开审批(d);
+    const 新决定 = d.状态.reviewId;
+    assert.notEqual(新决定, 旧决定);
+    assert.equal(d.状态.reviewCalls, 2);
+    await 点按钮("确认绑定", "window.__h.找弹窗('核对绑定申请')");
+    await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('已确认绑定')", 4000);
+    assert.equal(d.状态.decideCalls, 1);
+    assert.deepEqual(d.状态.最近决定, { reviewId: 新决定, decision: "approve" });
+  }
+});
+
+test("D5.2 审批防重、过期、断流与失权：不自动重提且不误批准", async () => {
+  // 双击确认只提交一次
+  {
+    const d = 审批样本();
+    const 原 = d.invitations;
+    d.invitations = (op, body) => {
+      const r = 原(op, body);
+      return op === "decide" ? [r[0], r[1], 90] : r;
+    };
+    await 打开动态页(d);
+    await 打开审批(d);
+    await 求值("(function(){var b=document.querySelector('dialog .wb-primary');b.click();b.click();return true;})()");
+    await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('已确认绑定')", 4000);
+    assert.equal(d.状态.decide请求数, 1, "双击不得重复提交");
+  }
+  // 提交结果不明确：断流 / 截断 / 409 不自动重提，刷新核实
+  for (const 状态 of [0, "cut", 409]) {
+    const d = 审批样本();
+    await 打开动态页(d);
+    await 打开审批(d);
+    const 前总览 = d.calls.filter(([op]) => op === "overview").length;
+    d.决定处理 = () => 状态 === 409 ? [409, {}] : [状态, {}];
+    await 点按钮(状态 === 409 ? "拒绝" : "确认绑定", "window.__h.找弹窗('核对绑定申请')");
+    const 期望 = 状态 === 409 ? "申请已变化、已过期或权限已变化" : 状态 === "cut" ? "未能确认审批结果" : null;
+    const 提示条件 = 期望 ? "document.body.innerText.includes(" + JSON.stringify(期望) + ")"
+      : "document.body.innerText.includes('未能确认审批结果') || document.body.innerText.includes('申请已变化、已过期或权限已变化')";
+    await 等待条件("!document.querySelector('dialog') && (" + 提示条件 + ")", 4000, String(状态));
+    for (let i = 0; i < 80 && d.calls.filter(([op]) => op === "overview").length <= 前总览; i++) await 睡(20);
+    assert.ok(d.calls.filter(([op]) => op === "overview").length > 前总览, "不明确结果后应刷新核实");
+    assert.equal(d.状态.decideCalls, 1);
+    await 睡(180);
+    assert.equal(d.状态.decideCalls, 1, "断流后不得自动重提");
+    assert.ok(await 求值("!!document.querySelector('tr[data-binding-status=pending]')"));
+  }
+  // 申请确认期限到期主动关闭，不提交决定
+  {
+    const d = 审批样本();
+    d.申请.deadline = Date.now() + 1200;
+    await 打开动态页(d);
+    await 打开审批(d);
+    const 清 = setTimeout(() => { d.表.pending = []; }, 800);
+    try {
+      await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('申请确认期限已过')", 4500);
+      assert.equal(d.状态.decideCalls, 0);
+    } finally { clearTimeout(清); }
+  }
+  // 权限失效：刷新失权清屏；决定失权清屏
+  for (const 方式 of ["刷新失权", "决定失权"]) {
+    const d = 审批样本();
+    await 打开动态页(d);
+    await 打开审批(d);
+    if (方式 === "刷新失权") {
+      d.respond = () => [403, {}];
+      await 点按钮("刷新");
+    } else {
+      d.决定处理 = () => [403, {}];
+      await 点按钮("确认绑定", "window.__h.找弹窗('核对绑定申请')");
+    }
+    await 等待条件("document.body.innerText.includes('权限不足') && !document.querySelector('dialog')", 4000, 方式);
+    assert.equal(await 求值("document.body.innerText.includes('问题复现')"), false);
+    assert.equal(d.状态.decideCalls, 方式 === "决定失权" ? 1 : 0);
+  }
+  // 审批能力撤回：关闭窗口并提示
+  {
+    const d = 审批样本();
+    await 打开动态页(d);
+    await 打开审批(d);
+    delete d.reviews;
+    await 点按钮("刷新");
+    await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('申请审批已关闭或权限已变化')", 4000);
+    assert.equal(d.状态.decideCalls, 0);
+  }
+  // 隐藏页面后丢弃迟到复核响应
+  {
+    const d = 审批样本();
+    const 原 = d.invitations;
+    d.invitations = (op, body) => [...原(op, body), 260];
+    await 打开动态页(d);
+    await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+    await 等待条件("!!window.__h.找弹窗('核对绑定申请')", 3000);
+    await 求值("Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});document.dispatchEvent(new Event('visibilitychange')); true");
+    await 等待条件("!document.querySelector('dialog')", 3000);
+    await 睡(400);
+    assert.equal(d.状态.listCalls, 1);
+    assert.equal(d.状态.reviewCalls, 0, "隐藏后迟到列表响应不得继续请求复核");
+    assert.equal(d.状态.decideCalls, 0);
+    assert.equal(await 求值("!document.querySelector('dialog')"), true);
+    await 求值("delete document.visibilityState;document.dispatchEvent(new Event('visibilitychange')); true");
+  }
+});
+
+test("D5.2 返修：提交等待期间刷新不误报，有效答复生效且不明结果不推断", async () => {
+  // 1) 批准回执延迟，期间刷新已看到新总览：仍须等待并处理有效答复
+  {
+    const d = 审批样本();
+    const 原 = d.invitations;
+    let 已提交 = false;
+    d.invitations = (op, body) => {
+      const r = 原(op, body);
+      if (op === "decide") { 已提交 = true; return [r[0], r[1], 450]; }
+      return r;
+    };
+    await 打开动态页(d);
+    await 打开审批(d);
+    await 点按钮("确认绑定", "window.__h.找弹窗('核对绑定申请')");
+    for (let i = 0; i < 100 && !已提交; i++) await 睡(10);
+    assert.equal(已提交, true);
+    await 点按钮("刷新");
+    await 等待条件("Array.from(document.querySelectorAll('tr[data-binding-status=bound]')).some(function(t){return t.innerText.includes('问题复现');})", 4000, "刷新先见到已绑定行");
+    await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('已确认绑定')", 4000, "迟到有效回执应显示成功");
+    assert.equal(d.状态.decide请求数, 1, "只提交一次");
+    const 文本 = await 页面文本();
+    assert.ok(!文本.includes("申请已变化或已失效"), "提交等待期间刷新不得误报申请失效");
+    assert.equal(d.表.pending.length, 0);
+  }
+  // 1b) 拒绝回执延迟，期间刷新已不见待绑定：仍须显示拒绝结果且只提交一次
+  {
+    const d = 审批样本();
+    const 原 = d.invitations;
+    let 已提交 = false;
+    d.invitations = (op, body) => {
+      const r = 原(op, body);
+      if (op === "decide") { 已提交 = true; return [r[0], r[1], 400]; }
+      return r;
+    };
+    await 打开动态页(d);
+    await 打开审批(d);
+    await 点按钮("拒绝", "window.__h.找弹窗('核对绑定申请')");
+    for (let i = 0; i < 100 && !已提交; i++) await 睡(10);
+    assert.equal(已提交, true);
+    await 点按钮("刷新");
+    await 等待条件("!document.querySelector('tr[data-binding-status=pending]')", 4000, "刷新先见到待绑定消失");
+    await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('已拒绝该申请')", 4000, "迟到拒绝回执应显示拒绝");
+    assert.equal(d.状态.decide请求数, 1);
+    assert.equal(d.状态.最近决定.decision, "reject");
+    assert.match(d.状态.最近决定.reviewId, /^[0-9a-f-]{36}$/);
+    assert.equal(d.拒绝, true);
+    assert.ok(!(await 页面文本()).includes("已确认绑定"));
+  }
+  // 2) 提交已生效但响应为空/丢失：不得凭行消失推断批准，提示待核实并刷新
+  {
+    const d = 审批样本();
+    d.决定处理 = (body, d) => {
+      const 行 = d.状态.当前行;
+      if (行) {
+        d.表.pending = d.表.pending.filter(x => x !== 行);
+        const 新绑定 = { title: 行.title, worktreeShort: 行.worktreeShort, branch: 行.branch,
+          sessionShort: 行.sessionShort, rowId: crypto.randomUUID(), actionId: crypto.randomUUID(),
+          worktree: d.复核.worktree, clientId: d.复核.clientId, clientName: d.复核.clientName,
+          identityScope: "client", accessMode: d.复核.accessMode, actions: d.复核.actions.slice(),
+          disableDynamicQuestions: true, callCount: 0, expiresAt: d.复核.expiresAt };
+        d.表.bound.push(新绑定);
+        d.新绑定 = 新绑定;
+      }
+      return [200, undefined, 300];
+    };
+    await 打开动态页(d);
+    await 打开审批(d);
+    await 点按钮("确认绑定", "window.__h.找弹窗('核对绑定申请')");
+    for (let i = 0; i < 100 && d.状态.decideCalls < 1; i++) await 睡(10);
+    await 点按钮("刷新");
+    await 等待条件("Array.from(document.querySelectorAll('tr[data-binding-status=bound]')).some(function(t){return t.innerText.includes('问题复现');})", 4000, "刷新先见到已绑定行");
+    await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('未能确认审批结果')", 5000, "结果不明应提示待核实");
+    const 文本 = await 页面文本();
+    assert.ok(文本.includes("不会自动重提"));
+    assert.ok(!文本.includes("已确认绑定") && !文本.includes("已拒绝该申请"));
+    assert.ok(!文本.includes("申请已变化或已失效"));
+    assert.equal(d.状态.decide请求数, 1);
+    await 睡(200);
+    assert.equal(d.状态.decide请求数, 1, "不得自动重提");
+  }
+});
+
+test("D5.2 返修：详情迟到与旧总览撤回申请/能力，关闭重开后迟到响应不干扰新窗口", async () => {
+  // 1) 复核详情先到、总览后到且申请已被另一窗口拒绝：旧窗口不得再提交
+  {
+    const d = 审批样本();
+    const 原 = d.invitations;
+    let 首次 = true;
+    d.invitations = (op, body) => {
+      const r = 原(op, body);
+      if (op === "review" && 首次) { 首次 = false; return [r[0], r[1], 160]; }
+      return r;
+    };
+    await 打开动态页(d);
+    await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+    for (let i = 0; i < 100 && d.状态.reviewCalls < 1; i++) await 睡(10);
+    assert.equal(d.状态.reviewCalls, 1);
+    // 详情尚未返回时，另一窗口已拒绝：总览延迟到详情之后才回来
+    d.表.pending = [];
+    d.respond = op => op === "overview" ? [200, d.表, 350] : [200, d.表];
+    await 点按钮("刷新");
+    await 等待条件("!!window.__h.找弹窗('核对绑定申请') && window.__h.找弹窗('核对绑定申请').innerText.includes('确认绑定')", 3000, "详情先返回");
+    await 等待条件("!document.querySelector('tr[data-binding-status=pending]')", 4000, "总览随后撤回申请");
+    const 点击 = await 求值("(function(){var d=window.__h.找弹窗('核对绑定申请');if(!d)return false;var b=Array.from(d.querySelectorAll('button')).find(function(x){return x.textContent.trim()==='确认绑定';});if(!b)return false;b.click();return true;})()", { userGesture: true });
+    await 睡(120);
+    assert.equal(d.状态.decide请求数, 0, "已撤回申请的旧窗口不得发出决定请求");
+    assert.equal(点击, false, "总览撤回申请后旧弹窗应停止操作");
+    assert.equal(await 求值("!!window.__h.找弹窗('核对绑定申请')"), false);
+    assert.ok((await 页面文本()).includes("申请已变化或已失效"));
+  }
+  // 2) 总览模拟显示审批能力已撤回：详情先到也不能继续提交
+  {
+    const d = 审批样本();
+    const 原 = d.invitations;
+    let 首次 = true;
+    d.invitations = (op, body) => {
+      const r = 原(op, body);
+      if (op === "review" && 首次) { 首次 = false; return [r[0], r[1], 160]; }
+      return r;
+    };
+    await 打开动态页(d);
+    await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+    for (let i = 0; i < 100 && d.状态.reviewCalls < 1; i++) await 睡(10);
+    delete d.reviews;
+    d.respond = op => op === "overview" ? [200, d.表, 300] : [200, d.表];
+    await 点按钮("刷新");
+    await 等待条件("!!window.__h.找弹窗('核对绑定申请') && window.__h.找弹窗('核对绑定申请').innerText.includes('确认绑定')", 3000, "详情先返回");
+    await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('申请审批已关闭或权限已变化')", 4000, "能力撤回后应停止操作");
+    assert.equal(d.状态.decide请求数, 0);
+  }
+  // 3) 关闭旧窗口后重开，旧复核响应迟到不得替换新窗口决定
+  {
+    const d = 审批样本();
+    const 原 = d.invitations;
+    let 首次审 = null;
+    d.invitations = (op, body) => {
+      const r = 原(op, body);
+      if (op === "review" && !首次审) {
+        首次审 = r[1].reviewId;
+        return [r[0], r[1], 350];
+      }
+      return r;
+    };
+    await 打开动态页(d);
+    await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+    for (let i = 0; i < 100 && d.状态.reviewCalls < 1; i++) await 睡(10);
+    await 等待条件("!!window.__h.找弹窗('核对绑定申请')", 2000);
+    await 点按钮("关闭", "window.__h.找弹窗('核对绑定申请')");
+    await 等待条件("!document.querySelector('dialog')", 2000);
+    await 打开审批(d);
+    const 新决定 = d.状态.reviewId;
+    assert.notEqual(新决定, 首次审);
+    await 睡(450);
+    assert.ok(await 求值("!!window.__h.找弹窗('核对绑定申请') && window.__h.找弹窗('核对绑定申请').innerText.includes('确认绑定')"), "旧响应不得替换或关闭新窗口");
+    await 点按钮("确认绑定", "window.__h.找弹窗('核对绑定申请')");
+    await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('已确认绑定')", 4000);
+    assert.equal(d.状态.decide请求数, 1);
+    assert.deepEqual(d.状态.最近决定, { reviewId: 新决定, decision: "approve" });
+  }
+  // 4) 旧窗口发起的延迟总览不得误关新窗口
+  {
+    const d = 审批样本();
+    await 打开动态页(d);
+    await 打开审批(d);
+    d.respond = op => op === "overview" ? [200, { ...d.表, pending: [] }, 280] : [200, d.表];
+    await 点按钮("刷新");
+    await 点按钮("关闭", "window.__h.找弹窗('核对绑定申请')");
+    await 等待条件("!document.querySelector('dialog')", 2000);
+    await 打开审批(d);
+    const 新决定 = d.状态.reviewId;
+    await 等待条件("!document.querySelector('tr[data-binding-status=pending]')", 4000);
+    await 睡(80);
+    assert.ok(await 求值("!!window.__h.找弹窗('核对绑定申请') && window.__h.找弹窗('核对绑定申请').innerText.includes('确认绑定')"), "旧窗口的延迟总览不得清除新窗口");
+    await 点按钮("确认绑定", "window.__h.找弹窗('核对绑定申请')");
+    await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('已确认绑定')", 5000);
+    assert.equal(d.状态.decide请求数, 1);
+    assert.deepEqual(d.状态.最近决定, { reviewId: 新决定, decision: "approve" });
+  }
 });
