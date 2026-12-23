@@ -30,6 +30,7 @@ r"""it_master.py —— dsh-it-master 的通用客户端。
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import math
 import os
@@ -880,11 +881,23 @@ def _绑定输出(**字段):
 
 
 def _绑定命令(raw):
-    if len(raw) > 512 or not raw.endswith(b"\n"):
+    if len(raw) > 131072 or not raw.endswith(b"\n"):
         raise ValueError()
-    x = json.loads(raw.decode("ascii"), object_pairs_hook=_握手读无重复对象)
-    if not isinstance(x, dict):
+    x = json.loads(raw.decode("utf-8"), object_pairs_hook=_握手读无重复对象)
+    if not isinstance(x, dict) or (x.get("op") != "dispatch" and len(raw) > 512):
         raise ValueError()
+    if x.get("op") in ("dispatch", "task"):
+        if not all(isinstance(x.get(k), str) and _绑定编号.fullmatch(x[k]) for k in ("requestId", "taskId")):
+            raise ValueError()
+        if x["op"] == "dispatch":
+            正文 = x.pop("text", None)
+            if not isinstance(正文, str) or not 正文.strip() or "\0" in 正文 or len(正文.encode()) > 16384:
+                raise ValueError()
+        if set(x) != {"op", "requestId", "taskId"}:
+            raise ValueError()
+        if x["op"] == "dispatch":
+            x["body"] = base64.urlsafe_b64encode(正文.encode()).rstrip(b"=").decode("ascii")
+        return x
     if x == {"op": "logout"}:
         return x
     if set(x) == {"op", "code"} and x["op"] == "apply" and isinstance(x["code"], str) and re.fullmatch(
@@ -895,15 +908,21 @@ def _绑定命令(raw):
     raise ValueError()
 
 
-def _绑定结果(op, x):
+def _绑定结果(命令, x):
     # 只交付固定字段，不透传远端文本、原码、凭据或内部定位。
     if not isinstance(x, dict):
         raise ValueError()
     状态 = x.get("state")
-    if x == {"state": "unavailable"} and op in ("apply", "status"):
+    op = 命令["op"]
+    if x == {"state": "unavailable"} and op in ("apply", "status", "dispatch", "task"):
         return x
-    if x == {"state": "limit"} and op == "apply":
+    if x == {"state": "limit"} and op in ("apply", "dispatch"):
         return x
+    if op == "dispatch" and x == {"state": "conflict"}:
+        return x
+    if op in ("dispatch", "task") and set(x) == {"state", "taskId"} and x["taskId"] == 命令["taskId"]:
+        if 状态 in ("accepted", "running", "completed", "failed", "interrupted", "not_sent", "needs_review"):
+            return x
     if op == "logout" and x == {"state": "closed"}:
         return x
     if op == "apply" and 状态 == "pending" and isinstance(x.get("requestId"), str) and _绑定编号.fullmatch(x["requestId"]):
@@ -967,11 +986,11 @@ def _绑定会话入口(args):
                 raise ValueError()
             _绑定输出(state="ready", clientId=欢迎["clientId"], expiresAt=欢迎["expiresAt"])
             while True:
-                raw = sys.stdin.buffer.readline(513)
+                raw = sys.stdin.buffer.readline(131073)
                 if not raw:
                     return 0
                 命令 = _绑定命令(raw)
-                结果 = _绑定结果(命令["op"], 请求(命令))
+                结果 = _绑定结果(命令, 请求(命令))
                 _绑定输出(**结果)
                 if 命令["op"] == "logout":
                     return 0

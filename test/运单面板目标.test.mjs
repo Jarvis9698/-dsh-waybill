@@ -3191,3 +3191,153 @@ test("D19 路由冲突保留原处理器，默认只读面板不会挂载客户�
   assert.equal(await 客户连接(t, origin), null);
   assert.deepEqual(await (await fetch(origin + "/api/waybill/handshake")).json(), { service: "dsh-waybill", protocol: 1 });
 });
+
+async function 任务站(t, 模式) {
+  const e = await 复核站环境(t);
+  if (模式) await e.授权项目(模式);
+  const client = await 客户连接(t, e.origin);
+  const { requestId } = await client.申请(检查签发(await e.签发(await e.选定())));
+  const taskId = crypto.randomUUID();
+  const 查 = { op: "task", requestId, taskId };
+  const 正文 = "仅修改 sample.txt\n中文🚀" + "a".repeat(16000);
+  const 派 = { ...查, op: "dispatch", body: Buffer.from(正文).toString("base64url") };
+  assert.deepEqual(await client.发(派), { state: "unavailable" });
+  const 页 = (await e.核对((await e.待绑定())[0].reviewChoiceId)).data;
+  assert.ok((await e.答复(页.reviewId)).data.approved);
+  async function 终态() {
+    for (let i = 0; i < 35; i++) {
+      const r = await client.发(查);
+      if (!["accepted", "running"].includes(r.state)) return r;
+      await 等待(60);
+    }
+    assert.fail("未收到终态");
+  }
+  return { ...e, client, 查, 派, taskId, 正文, 终态 };
+}
+
+test("D20 同连接同编号仅投一次，领取、忙时拒绝、完成、跨客户端和换分支", async t => {
+  const { agent, client, origin, 查, 派, taskId, 正文, 终态, git, 宿主 } = await 任务站(t);
+  const 别人 = await 客户连接(t, origin);
+  const 投递 = t.mock.method(agent, "followup");
+  const 开始 = Promise.withResolvers(), 结束 = Promise.withResolvers();
+  agent.whenIdle = () => { 开始.resolve(); return 结束.promise; };
+  const 另单 = { ...派, taskId: crypto.randomUUID() };
+  try {
+    assert.deepEqual(await client.发(查), { state: "unavailable" });
+    assert.deepEqual(await client.发(派), { taskId, state: "accepted" });
+    await 开始.promise;
+    assert.ok(投递.mock.calls[0].arguments[0].content[0].text.endsWith(正文));
+    assert.deepEqual(await client.发(查), { taskId, state: "running" });
+    assert.deepEqual(await client.发(派), { taskId, state: "running" });
+    assert.deepEqual(await client.发({ ...派, body: "YQ" }), { state: "conflict" });
+    assert.deepEqual(await client.发(另单), { taskId: 另单.taskId, state: "not_sent" });
+    for (const x of [查, 派]) assert.deepEqual(await 别人.发(x), { state: "unavailable" });
+  } finally { 结束.resolve(); }
+  assert.deepEqual(await 终态(), { taskId, state: "completed" });
+  assert.deepEqual(宿主.待核查执行(), []);
+  assert.deepEqual(await client.发(派), { taskId, state: "completed" });
+  assert.deepEqual(await client.发(另单), { taskId: 另单.taskId, state: "not_sent" });
+  git("switch", "-c", "other");
+  for (const x of [查, 派, { ...派, taskId: crypto.randomUUID() }]) assert.deepEqual(await client.发(x), { state: "unavailable" });
+  assert.equal(投递.mock.callCount(), 1);
+});
+
+test("D20 只查状态的授权无法投递或枚举其他任务", async t => {
+  const { client, 查, 派, 控制器 } = await 任务站(t, "status");
+  const 解析 = t.mock.method(控制器, "resolveAgent");
+  assert.deepEqual((await client.查(派.requestId)).actions, ["status"]);
+  for (const x of [查, 派]) assert.deepEqual(await client.发(x), { state: "unavailable" });
+  assert.equal(解析.mock.callCount(), 0);
+});
+
+for (const 方式 of ["断线", "解绑"]) test("D20 在途" + 方式 + "立即撤权，保留占位至安全收尾", async t => {
+  const { client, 查, 派, 已绑定, 解绑, agent, 检查, 宿主 } = await 任务站(t);
+  const 开始 = Promise.withResolvers(), 结束 = Promise.withResolvers();
+  agent.whenIdle = () => { 开始.resolve(); return 结束.promise; };
+  const 投递 = t.mock.method(agent, "followup");
+  try {
+    assert.equal((await client.发(派)).state, "accepted");
+    await 开始.promise;
+    if (方式 === "解绑") {
+      assert.deepEqual((await 解绑((await 已绑定())[0].actionId)).data, { ok: true, pendingCleanup: true });
+      for (const x of [查, 派]) assert.deepEqual(await client.发(x), { state: "unavailable" });
+    } else {
+      client.s.destroy();
+      for (let i = 0; i < 100 && !宿主.待收尾().length; i++) await 等待(20);
+    }
+    assert.deepEqual(await 已绑定(), []);
+    assert.equal(宿主.待核查执行().length, 1);
+    assert.match(检查().reason, /待确认事项/);
+  } finally { 结束.resolve(); }
+  for (let i = 0; i < 150 && 宿主.待收尾().length; i++) await 等待(20);
+  assert.deepEqual(宿主.待收尾(), []);
+  assert.equal(检查(), undefined);
+  assert.equal(投递.mock.callCount(), 1);
+});
+
+for (const state of ["not_sent", "needs_review", "failed", "interrupted"]) test("D20 终态不混淆 " + state, async t => {
+  const { client, 派, taskId, agent, 控制器, 发, 宿主, 终态 } = await 任务站(t);
+  if (state === "not_sent") 控制器.resolveAgent = async () => ({ error: "不可用" });
+  const 投递 = t.mock.method(agent, "followup", 消息 => {
+    if (state === "needs_review") throw new Error("投递结果未知");
+    发("turn/start", { turn: 3 });
+    发("user/message", { id: 消息.id });
+    发("turn/end", { turn: 3, reason: { kind: state === "failed" ? "failed" : "aborted" } });
+  });
+  assert.equal((await client.发(派)).state, "accepted");
+  assert.deepEqual(await 终态(), { taskId, state });
+  assert.deepEqual(await client.发(派), { taskId, state });
+  assert.equal(宿主.待核查执行().length, state === "needs_review" ? 1 : 0);
+  assert.equal(投递.mock.callCount(), state === "not_sent" ? 0 : 1);
+});
+
+test("D20 受理后尚未投递时撤权，原请求停止且换绑不沿用旧回执", async t => {
+  const { client, 查, 派, 已绑定, 解绑, 签发, 选定, 核对, 待绑定, 答复, agent, 控制器, 宿主 } = await 任务站(t);
+  const 开始 = Promise.withResolvers(), 继续 = Promise.withResolvers();
+  控制器.resolveAgent = async () => { 开始.resolve(); await 继续.promise; return { agent }; };
+  const 投递 = t.mock.method(agent, "followup");
+  try {
+    assert.equal((await client.发(派)).state, "accepted");
+    await 开始.promise;
+    assert.equal((await client.发(查)).state, "accepted");
+    assert.ok((await 解绑((await 已绑定())[0].actionId)).data.pendingCleanup);
+  } finally { 继续.resolve(); }
+  for (let i = 0; i < 150 && 宿主.待收尾().length; i++) await 等待(20);
+  assert.deepEqual(宿主.待收尾(), []);
+  const { requestId } = await client.申请(检查签发(await 签发(await 选定())));
+  const 页 = (await 核对((await 待绑定())[0].reviewChoiceId)).data;
+  assert.ok((await 答复(页.reviewId)).data.approved);
+  for (const x of [查, 派, { ...查, requestId }, { ...派, requestId }]) {
+    assert.deepEqual(await client.发(x), { state: "unavailable" });
+  }
+  assert.equal(投递.mock.callCount(), 0);
+});
+
+for (const [场景, 改] of [
+  ["越界字段", { branch: "main" }], ["非规范编码", { body: "YQ==" }],
+  ["非法 UTF8", { body: "_w" }], ["超长正文", { body: Buffer.alloc(16385, 97).toString("base64url") }],
+]) test("D20 宿主独立拒绝" + 场景, async t => {
+  const { client, 派, 控制器 } = await 任务站(t);
+  const 解析 = t.mock.method(控制器, "resolveAgent");
+  assert.equal(await client.发({ ...派, ...改 }), null);
+  assert.equal(解析.mock.callCount(), 0);
+});
+
+test("D20 任务进度生成后写回前解绑，丢弃旧答复", async t => {
+  const { 建立临时客户端, 签发, 选定, 核对, 待绑定, 已绑定, 答复, 解绑 } = await 复核站环境(t);
+  let credential;
+  const c = 建立临时客户端(b => { credential = b.toString("base64url"); return true; });
+  t.after(() => c.关闭());
+  const code = 检查签发(await 签发(await 选定()));
+  const { requestId } = await c.请求({ op: "apply", code, credential });
+  const 页 = (await 核对((await 待绑定())[0].reviewChoiceId)).data;
+  assert.ok((await 答复(页.reviewId)).data.approved);
+  const 派 = { op: "dispatch", requestId, credential, taskId: crypto.randomUUID(), body: "YQ" };
+  const 查 = { op: "status", requestId, credential };
+  const 任务回执 = await c.请求(派), 申请回执 = await c.请求(查);
+  assert.equal(c.核对答复(派, 任务回执).state, "accepted");
+  assert.equal(c.核对答复(查, 申请回执).state, "approved");
+  assert.ok((await 解绑((await 已绑定())[0].actionId)).data.ok);
+  assert.deepEqual(c.核对答复(派, 任务回执), { state: "unavailable" });
+  assert.deepEqual(c.核对答复(查, 申请回执), { state: "inactive" });
+});

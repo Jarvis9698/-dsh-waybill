@@ -889,6 +889,8 @@ class D19绑定管道测试(unittest.TestCase):
                     if not line:
                         return
                     服务.请求们.append(json.loads(line))
+                    if x is None:
+                        return
                     写(x)
         s = C41回环服务(处理)
         self.addCleanup(s.停)
@@ -907,6 +909,39 @@ class D19绑定管道测试(unittest.TestCase):
         self.assertEqual(s.请求们[0], (f"GET /api/waybill/client HTTP/1.1\r\nHost: 127.0.0.1:{s.端口}\r\n"
                                     "Connection: Upgrade\r\nUpgrade: waybill-client-v1\r\n\r\n").encode())
         self.assertEqual(s.请求们[1:], [dict(x, credential=self.密钥) for x in [{"op": "ready"}, *消息]])
+
+    def test_D20_派单管道保留正文和编号_区分任务与传输失败(self):
+        import base64
+        查 = dict(op="task", requestId=self.申请, taskId=self.客户)
+        正文 = "private\n🚀" + "中" * 5457 + "a"
+        self.assertEqual(len(正文.encode()), 16384)
+        派 = dict(查, op="dispatch", text=正文)
+        答复 = [dict(state=state, taskId=self.客户) for state in
+              ("accepted", "running", "completed", "failed", "interrupted", "needs_review", "not_sent")]
+        s = self.服务(答复)
+        rc, 输出 = self.运行(s, json.dumps(派, ensure_ascii=False).encode() + b"\n" +
+                         (json.dumps(查).encode() + b"\n") * (len(答复) - 1))
+        self.assertEqual(rc, 0)
+        self.assertEqual(输出[1:], 答复)
+        self.assertEqual(s.请求们[2], dict(查, op="dispatch", credential=self.密钥,
+                                       body=base64.urlsafe_b64encode(正文.encode()).decode().rstrip("=")))
+        self.assertEqual(s.请求们[3:], [dict(查, credential=self.密钥)] * (len(答复) - 1))
+
+    def test_D20_非法任务不发送(self):
+        派 = dict(op="dispatch", requestId=self.申请, taskId=self.客户, text="private")
+        for x in (dict(派, text="\0"), dict(派, text=" "), dict(派, text="中" * 5462),
+                  dict(派, branch="main"), dict(派, taskId=123), dict(派, op="task")):
+            s = self.服务([{"state": "unavailable"}])
+            rc, 输出 = self.运行(s, json.dumps(x).encode() + b"\n")
+            self.assertEqual((rc, 输出[-1], len(s.请求们)), (1, {"state": "failed"}, 2))
+
+    def test_D20_回执丢失错号或多余字段停止且不补投(self):
+        派 = dict(op="dispatch", requestId=self.申请, taskId=self.客户, text="private")
+        for x in (dict(state="completed", taskId=self.申请), dict(state="completed", taskId=self.客户, log="private"),
+                  dict(state="accepted"), None):
+            s = self.服务([x])
+            rc, 输出 = self.运行(s, (json.dumps(派).encode() + b"\n") * 2)
+            self.assertEqual((rc, 输出[-1], s.连接数, len(s.请求们)), (1, {"state": "failed"}, 1, 3))
 
     def test_D19_命令行不接收绑定码_不发起连接(self):
         s = self.服务([])
