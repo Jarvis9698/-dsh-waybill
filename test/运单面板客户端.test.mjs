@@ -66,7 +66,8 @@ const 假ctx = {
     return null;
   },
 };
-const 处理器 = 面板.建面板处理器({ ctx: 假ctx, 包名: "dsh-waybill", 版本: 包版本, 可管理绑定: () => !!状态.动态 });
+const 处理器 = 面板.建面板处理器({ ctx: 假ctx, 包名: "dsh-waybill", 版本: 包版本,
+  管理能力: () => ({ dynamicBinding: !!状态.动态, projectScope: !!状态.动态?.projects }) });
 
 function 捕获调用(req) {
   return new Promise((resolve) => {
@@ -163,7 +164,7 @@ const 服务器 = createServer(async (req, res) => {
     if (u.pathname === "/plugin/client.js") { res.setHeader("content-type", "text/javascript; charset=utf-8"); res.end(readFileSync(join(仓库根, "lib", "client.js"), "utf8")); return; }
     if (u.pathname.indexOf("/dsh-ui-react/") === 0) { res.setHeader("content-type", "text/javascript; charset=utf-8"); res.end(readFileSync(join(uiReact目录, u.pathname.slice("/dsh-ui-react/".length)), "utf8")); return; }
     if (u.pathname.indexOf("/theme/") === 0) { res.setHeader("content-type", "text/css; charset=utf-8"); res.end(readFileSync(join(主题目录, u.pathname.slice("/theme/".length)), "utf8")); return; }
-    if (状态.动态 && u.pathname.startsWith("/api/waybill/v1/grants/")) {
+    if (状态.动态 && (u.pathname.startsWith("/api/waybill/v1/grants/") || u.pathname.startsWith("/api/waybill/v1/projects/"))) {
       const d = 状态.动态;
       let body = "";
       for await (const b of req) body += b;
@@ -174,7 +175,7 @@ const 服务器 = createServer(async (req, res) => {
         res.writeHead(403).end();
         return;
       }
-      const [status, data, delay] = d.respond(op);
+      const [status, data, delay] = u.pathname.includes("/projects/") ? d.projects(op, JSON.parse(body)) : d.respond(op);
       if (!status) { res.destroy(); return; }
       if (status === "cut") { 发截断响应(res, 200); return; }
       const text = JSON.stringify(data);
@@ -416,6 +417,182 @@ async function 打开页(选项 = {}) {
   await 等待条件("document.querySelector('.wb-root') !== null", 3000);
 }
 async function 等待列表() { await 等待条件("document.querySelectorAll('tr[data-waybill-id]').length === " + (状态.条目们.length || 0), 5000, "列表行数"); }
+
+function 项目样本() {
+  const d = 动态样本();
+  const p = { title: "运单开发", cwd: "D:/Demo/waybill/plugin", choiceId: crypto.randomUUID(), rule: null };
+  const 规则 = { cwd: "D:/Demo/read", worktree: "D:/Demo/read", branch: "develop", actions: ["status"], expiresAt: Date.now() + 3600000 };
+  const 老 = { title: "使用说明", cwd: 规则.cwd, targetsId: crypto.randomUUID(), choiceId: crypto.randomUUID(), rule: 规则 };
+  const 固定 = { title: p.title, cwd: "D:/Demo/archive", blocked: "host-policy", targetsId: crypto.randomUUID(),
+    rule: { ...规则, cwd: "D:/Demo/archive", worktree: "D:/Demo/archive" } };
+  d.list = { ok: true, selectBy: Date.now() + 300000, items: [p, 老, 固定] };
+  d.projects = (op, b) => {
+    if (op === "list") return [200, d.list];
+    if (op === "preview") {
+      d.preview = { ok: true, reviewId: crypto.randomUUID(), title: p.title, cwd: p.cwd, previous: null, confirmBy: d.list.selectBy,
+        rule: { ...规则, cwd: p.cwd, worktree: "D:/Demo/waybill", actions: b.mode === "status" ? ["status"] : ["dispatch", "status"],
+          expiresAt: Date.now() + b.hours * 3600000 } };
+      return [200, d.preview];
+    }
+    if (op === "decide") return [200, { ok: true, applied: b.decision === "approve" }, 80];
+    return [400, {}];
+  };
+  d.请求 = () => d.calls.filter(([op]) => op !== "overview").map(([op, text]) => [op, JSON.parse(text)]);
+  return d;
+}
+
+async function 选项目(i = 0) {
+  await 点按钮("＋ 新增绑定");
+  await 等待条件("!!document.querySelector('.wb-projects button')");
+  await 求值("document.querySelectorAll('.wb-projects button')[" + i + "].click()");
+  await 等待条件(i ? "!!window.__h.找弹窗('现有项目范围')" : "!!window.__h.找弹窗('设置项目权限')");
+}
+async function 核对项目(d) {
+  await 打开动态页(d);
+  await 选项目();
+  await 点按钮("预览范围");
+  await 等待条件("!!window.__h.找弹窗('核对项目范围')");
+}
+
+test("D2 仅主动读取项目，核对目录和工作树、预设与期限，刷新总览不消耗决定，防重复批准", async () => {
+  const d = 项目样本();
+  await 发("Emulation.setDeviceMetricsOverride", { width: 1000, height: 760, deviceScaleFactor: 1, mobile: false }, sid);
+  try {
+    await 打开动态页(d);
+    assert.deepEqual(d.请求(), []);
+    await 点按钮("＋ 新增绑定");
+    await 等待条件("document.querySelectorAll('.wb-projects button').length===3");
+    await 截图("D2-list.png");
+    await 求值("document.querySelector('.wb-projects button').click()");
+    await 等待条件("!!window.__h.找弹窗('设置项目权限')");
+    assert.equal(await 求值("[...document.querySelectorAll('.wb-project :checked')].map(x=>x.parentElement.textContent).join()"), "仅查状态,1 小时");
+    await 求值("document.querySelectorAll('.wb-project input')[1].click()");
+    await 求值("document.querySelectorAll('.wb-project input')[3].click()");
+    await 截图("D2-options.png");
+    await 点按钮("预览范围");
+    await 等待条件("!!window.__h.找弹窗('核对项目范围')");
+    const 核对 = await 求值("document.querySelector('dialog').innerText");
+    for (const s of ["运单开发", "D:/Demo/waybill/plugin", "Git 工作树", "develop", "派单、查询任务状态", "授权到期", "确认期限", "未授权"]) assert.ok(核对.includes(s), s);
+    assert.ok(!核对.includes(d.preview.reviewId));
+    await 截图("D2-confirm.png");
+    await 求值("document.body.setAttribute('data-ds-dark-theme','1')");
+    await 发("Emulation.setDeviceMetricsOverride", { width: 360, height: 800, deviceScaleFactor: 1, mobile: false }, sid);
+    await 截图("D2-narrow.png");
+    assert.equal(await 求值("document.querySelector('dialog').scrollWidth <= document.querySelector('dialog').clientWidth"), true);
+    d.绑定.callCount = 4;
+    await 点按钮("刷新");
+    await 等待条件("document.querySelector('.wb-num').innerText==='4'");
+    await 求值("var b=document.querySelector('.wb-project .wb-primary');b.click();b.click()");
+    await 等待条件("!!window.__h.找弹窗('项目范围已确认')");
+    assert.deepEqual(d.请求(), [["list", {}], ["preview", { choiceId: d.list.items[0].choiceId, mode: "dispatch", hours: 8 }],
+      ["decide", { reviewId: d.preview.reviewId, decision: "approve" }]]);
+    await 点按钮("关闭");
+    await 等待条件("!document.querySelector('dialog') && window.__h.活动文本().includes('新增绑定')");
+  } finally { await 发("Emulation.clearDeviceMetricsOverride", {}, sid); }
+});
+
+test("D2 已有范围和宿主只读规则不申请覆盖，取消与 Esc 不授权，未声明能力不访问项目", async () => {
+  await 打开动态页(动态样本());
+  assert.equal(await 求值("document.querySelector('.wb-actions .wb-primary').disabled"), true);
+  const d = 项目样本();
+  await 打开动态页(d);
+  for (const i of [1, 2]) {
+    await 选项目(i);
+    const 文本 = await 求值("document.querySelector('dialog').innerText");
+    assert.match(文本, i === 1 ? /沿用已有范围/ : /沿用宿主指定/);
+    assert.doesNotMatch(文本, /派单|确认项目范围|预览范围/);
+    await 点按钮("关闭");
+    await 等待条件("!document.querySelector('dialog')");
+  }
+  assert.deepEqual(d.请求(), [["list", {}], ["list", {}]]);
+  await 选项目();
+  await 点按钮("预览范围");
+  await 等待条件("!!window.__h.找弹窗('核对项目范围')");
+  for (const type of ["keyDown", "keyUp"]) await 发("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }, sid);
+  await 等待条件("!document.querySelector('dialog')");
+  assert.deepEqual(d.请求().slice(-2), [["preview", { choiceId: d.list.items[0].choiceId, mode: "status", hours: 1 }],
+    ["decide", { reviewId: d.preview.reviewId, decision: "reject" }]]);
+});
+
+test("D2 项目筛选只在当前页进行，重名按目录区分，空列表和歧义分开提示", async () => {
+  const d = 项目样本();
+  await 打开动态页(d);
+  await 点按钮("＋ 新增绑定");
+  await 等待条件("!!document.querySelector('.wb-search')");
+  await 求值("document.querySelector('.wb-search').focus()");
+  await 发("Input.insertText", { text: "ARCHIVE" }, sid);
+  await 等待条件("document.querySelectorAll('.wb-projects button').length===1");
+  assert.match(await 求值("document.querySelector('.wb-projects').innerText"), /archive/);
+  await 发("Input.insertText", { text: "xyz" }, sid);
+  await 等待条件("document.body.innerText.includes('没有匹配的项目')");
+  assert.deepEqual(d.请求(), [["list", {}]]);
+  d.list.items.push({ ...d.list.items[0], choiceId: crypto.randomUUID() });
+  await 点按钮("重新读取项目");
+  await 等待条件("document.body.innerText.includes('无法核实项目列表')");
+  d.list.items = [];
+  await 点按钮("重新读取项目");
+  await 等待条件("document.body.innerText.includes('没有可选的本机项目')");
+  assert.equal(d.请求().length, 3);
+});
+
+test("D2 过期、预览身份不符或意外扩权，禁止确认", async () => {
+  const d = 项目样本();
+  d.list.selectBy = Date.now() + 1800;
+  await 核对项目(d);
+  await 等待条件("document.body.innerText.includes('已到期')", 3600);
+  assert.equal(d.请求().length, 2);
+  for (const 改 of [x => { x.cwd += "2"; }, x => { x.rule.actions.unshift("dispatch"); }, x => { x.previous = x.rule; },
+    x => { x.rule.expiresAt += 3600000; }, x => { x.confirmBy += 10; }]) {
+    const e = 项目样本();
+    const 原 = e.projects;
+    e.projects = (op, b) => {
+      const r = 原(op, b);
+      if (op === "preview") 改(r[1]);
+      return r;
+    };
+    await 打开动态页(e);
+    await 选项目();
+    await 点按钮("预览范围");
+    await 等待条件("document.body.innerText.includes('已停止确认')");
+    assert.equal(e.请求().length, 2);
+    assert.doesNotMatch(await 页面文本(), /确认项目范围/);
+  }
+});
+
+test("D2 旧预览迟到与失权清屏，能力消失、隐藏和卸载不恢复项目", async () => {
+  for (const 事件 of ["取消", "失权", "能力", "隐藏", "卸载"]) {
+    const d = 项目样本(), 原 = d.projects;
+    d.projects = (op, b) => [...原(op, b), op === "preview" ? 350 : 0];
+    await 打开动态页(d);
+    await 选项目();
+    await 点按钮("预览范围");
+    await 等待条件("document.body.innerText.includes('正在核实工作树')");
+    if (事件 === "取消") await 点按钮("取消");
+    if (事件 === "失权") { d.respond = () => [403, {}]; await 点按钮("刷新"); }
+    if (事件 === "能力") { delete d.projects; await 点按钮("刷新"); }
+    if (事件 === "隐藏") await 求值("Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});document.dispatchEvent(new Event('visibilitychange'))");
+    if (事件 === "卸载") await 求值("window.__harness.卸载()");
+    await 等待条件("!document.querySelector('dialog')");
+    await 睡(390);
+    assert.doesNotMatch(await 页面文本(), /核对项目范围|D:\/Demo\/waybill/);
+    if (事件 === "失权") assert.doesNotMatch(await 页面文本(), /发布前检查/);
+    assert.ok(!d.请求().some(([op]) => op === "decide"));
+    assert.deepEqual(异常们, []);
+  }
+});
+
+test("D2 项目失权清空总览，批准断流和旧决定不重试、不显示成功", async () => {
+  for (const 结果 of ["失权", "拒绝", "断流"]) {
+    const d = 项目样本();
+    await 核对项目(d);
+    d.projects = () => [结果 === "失权" ? 403 : 结果 === "拒绝" ? 409 : "cut", {}];
+    await 点按钮("确认项目范围");
+    await 等待条件(结果 === "失权" ? "document.body.innerText.includes('权限不足')" : "document.body.innerText.includes('无法确认项目授权结果')");
+    assert.doesNotMatch(await 页面文本(), /项目范围已确认|D:\/Demo\/waybill/);
+    if (结果 === "失权") assert.doesNotMatch(await 页面文本(), /发布前检查/);
+    assert.equal(d.请求().filter(([op]) => op === "decide").length, 1);
+  }
+});
 
 function 动态样本() {
   const 对话 = { title: "发布前检查", worktreeShort: "waybill", branch: "develop" };

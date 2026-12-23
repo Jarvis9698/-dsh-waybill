@@ -1857,6 +1857,22 @@ async function 管理站环境(t) {
     origin, headers, 路径, 请求, 列表, 预览, 决定 };
 }
 
+test("D2 选择和确认共用期限，刷新绑定总表不换项目页，并发确认只应用一次", async t => {
+  const { 请求, origin, cwd, 决定, 宿主, 列表 } = await 管理站环境(t);
+  const 起 = Date.now();
+  const { items, selectBy } = (await 请求("list")).data;
+  assert.ok(selectBy >= 起 + 300000 && selectBy <= Date.now() + 300000);
+  const { choiceId } = items.find(x => x.cwd === cwd);
+  const 页 = (await 请求("preview", { choiceId, mode: "status", hours: 1 })).data;
+  assert.equal(页.confirmBy, selectBy);
+  assert.equal(页.previous, null);
+  assert.deepEqual((await 请求("overview", {}, {}, origin + "/api/waybill/v1/grants/")).data, { ok: true, bound: [], pending: [] });
+  const 结果 = await Promise.all([决定(页.reviewId), 决定(页.reviewId)]);
+  assert.deepEqual(结果.map(x => x.status).sort(), [200, 409]);
+  assert.deepEqual((await 列表()).rule, 页.rule);
+  assert.equal(宿主.占用目标().size, 0);
+});
+
 test("D15 本机浏览器管理项目，明确确认后可缩减、拒绝和移除，仍无对话绑定", async t => {
   const { 列表, 预览, 决定, worktree, 宿主, git } = await 管理站环境(t);
   assert.equal((await 列表()).rule, null);
@@ -2813,11 +2829,13 @@ test("D1 总表仅向本机管理登录声明，刷新不动申请，仅最新�
   const 能力 = async (headers = { "Sec-Fetch-Site": "same-origin" }) =>
     (await (await fetch(origin + "/api/waybill/v1/overview", { headers })).json()).capabilities;
   assert.equal((await 能力({})).dynamicBinding, false);
+  assert.equal((await 能力({})).projectScope, false);
   切换(连接());
   assert.equal((await 能力()).removeBinding, false);
+  assert.equal((await 能力()).projectScope, false);
   切换(owner);
   const caps = await 能力();
-  assert.ok(caps.dynamicBinding && caps.removeBinding && !caps.addBinding);
+  assert.ok(caps.dynamicBinding && caps.removeBinding && caps.projectScope && !caps.addBinding);
   const { id, code, 项 } = await 提交();
   const 总表 = async () => {
     const r = await 授权("overview");
