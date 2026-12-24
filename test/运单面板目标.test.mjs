@@ -4166,12 +4166,22 @@ test("D6.1 摘要仅在显式装配管理入口开放，默认只读入口不增
 
 const 时限事件循环 = () => new Promise(resolve => setImmediate(resolve));
 
-async function 时限环境(t, 额外 = {}) {
+async function 时限环境(t, 额外 = {}, 选项 = {}) {
   const e = await 执行环境(t, true, false, 额外);
+  e.agent.status = "running";
+  const 代理登记 = { 当前: e.agent, 抛错: false };
+  if (选项.代理服务 !== false) {
+    e.ctx.provide("agents", {
+      get(id) {
+        if (代理登记.抛错) throw new Error("agents 查询失败");
+        return id === e.a ? 代理登记.当前 : undefined;
+      },
+    });
+  }
   const 规则 = { ...e.规则, actions: ["dispatch", "status"], expiresAt: Date.now() + 24 * 3600 * 1000 };
   assert.equal(e.配置(规则), true);
   const ref = await e.批准();
-  return { ...e, 规则, ref };
+  return { ...e, 规则, ref, 代理登记 };
 }
 
 async function 开始挂起执行(e) {
@@ -4198,14 +4208,39 @@ async function 完成挂起执行(e, 已收消息) {
   e.发("turn/end", { turn: 3, reason: { kind: "completed" } });
 }
 
+async function 取结果(结果P, 标签 = "到期处理未结束本地等待") {
+  let 已结束 = false, 结果;
+  const 观察 = 结果P.then(r => { 已结束 = true; 结果 = r; return r; });
+  for (let i = 0; i < 30 && !已结束; i++) await 时限事件循环();
+  assert.equal(已结束, true, 标签);
+  return 观察;
+}
+
+async function 等执行状态(e, 预期 = "已领取") {
+  for (let i = 0; i < 100; i++) {
+    const 项 = e.宿主.待核查执行()[0];
+    if (项) {
+      try {
+        const 状态 = JSON.parse(readFileSync(join(e.根, "db", 项.executionId, 项.executionId + "-状态.json"), "utf8"));
+        if (状态.阶段 === 预期) return 状态;
+      } catch { /* 等待状态落盘 */ }
+    }
+    await 时限事件循环();
+  }
+  assert.fail("等待执行状态超时：" + 预期);
+}
+
 test("D7.1 动态任务默认20分钟边界：1199秒正常完成，1200/1201秒超时保留占位与提问保护", async t => {
   for (const 秒 of [1199, 1200, 1201]) {
     const e = await 时限环境(t);
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
     t.mock.timers.enable({ apis: ["setTimeout"] });
     try {
       const 执行中 = await 开始挂起执行(e);
       assert.equal(执行中.已结束(), false);
       if (秒 === 1199) {
+        假时 = 1199 * 1000;
         t.mock.timers.tick(1199 * 1000);
         await 时限事件循环();
         assert.equal(执行中.已结束(), false, "1199秒不应提前超时");
@@ -4218,10 +4253,12 @@ test("D7.1 动态任务默认20分钟边界：1199秒正常完成，1200/1201秒
         assert.deepEqual(e.宿主.待核查执行(), []);
       } else {
         // 进度查询不得延长或重置原执行计时。
+        假时 = 1199 * 1000;
         t.mock.timers.tick(1199 * 1000);
         await 时限事件循环();
         assert.equal(执行中.已结束(), false, "1199秒前仍在执行");
         assert.equal((await e.读取(e.ref)).ok, true, "进度查询应可用");
+        假时 += (秒 - 1199) * 1000;
         t.mock.timers.tick((秒 - 1199) * 1000);
         await 时限事件循环();
         const 结果 = await 执行中.结果;
@@ -4248,15 +4285,19 @@ test("D7.1 动态任务默认20分钟边界：1199秒正常完成，1200/1201秒
       }
     } finally {
       t.mock.timers.reset();
+      性能.mock.restore();
     }
   }
 });
 
 test("D7.1 受信宿主显式长时限：运行4340秒后正常完成", async t => {
   const e = await 时限环境(t, { taskTimeoutMs: 4500 * 1000 });
+  let 假时 = 0;
+  const 性能 = t.mock.method(performance, "now", () => 假时);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   try {
     const 执行中 = await 开始挂起执行(e);
+    假时 = 4340 * 1000;
     t.mock.timers.tick(4340 * 1000);
     await 时限事件循环();
     assert.equal(执行中.已结束(), false, "显式长时限内4340秒仍在执行");
@@ -4269,6 +4310,7 @@ test("D7.1 受信宿主显式长时限：运行4340秒后正常完成", async t 
     assert.deepEqual(e.宿主.待核查执行(), []);
   } finally {
     t.mock.timers.reset();
+    性能.mock.restore();
   }
 });
 
@@ -4361,6 +4403,484 @@ test("D7.1 返修：任务领取后同步阻塞跨过5000ms截止，恢复即到
     const 状态 = JSON.parse(readFileSync(记录.文件("状态.json"), "utf8"));
     assert.notEqual(状态.状态, "已完成");
     assert.equal(existsSync(记录.文件("证据.json")), false);
+  } finally {
+    t.mock.timers.reset();
+    性能.mock.restore();
+  }
+});
+
+test("D7.1 到期请求停止：已领取任务到期只请求停止一次并保留占位", async t => {
+  const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+  let 假时 = 0;
+  const 性能 = t.mock.method(performance, "now", () => 假时);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const 取消记录 = [];
+  e.agent.cancel = (...参数) => { 取消记录.push(参数); return Promise.resolve(); };
+  try {
+    const 执行中 = await 开始挂起执行(e);
+    await 等执行状态(e);
+    assert.equal(执行中.已结束(), false);
+    // 正常领取后到达 5000ms 截止时刻。
+    假时 = 5000;
+    t.mock.timers.tick(5000);
+    await 时限事件循环();
+    const 结果 = await 执行中.结果;
+    assert.deepEqual(结果, { ok: false });
+    assert.equal(取消记录.length, 1, "到期只请求停止一次");
+    assert.equal(取消记录[0][0].kind, "hook");
+    assert.match(取消记录[0][0].reason, /任务超时/);
+    assert.deepEqual(取消记录[0][1], { keepInbox: true });
+    const 待 = e.宿主.待核查执行();
+    assert.equal(待.length, 1, "已领取到期后保留占位");
+    const 项 = 待[0];
+    assert.equal(e.宿主.核实结单(项), false);
+    assert.equal(e.宿主.释放(e.ref), false);
+    assert.match(e.检查().reason, /待确认事项/, "提问保护保留");
+    const 记录 = e.记录(e.宿主);
+    assert.notEqual(JSON.parse(readFileSync(记录.文件("状态.json"), "utf8")).状态, "已完成");
+    // 迟到事件与继续推进不能第二次请求停止，也不能误报成功。
+    e.发("assistant/message", { turn: 3, message: { content: [{ type: "text", text: "迟到" }] } });
+    e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+    假时 = 9000;
+    t.mock.timers.tick(5000);
+    await 时限事件循环();
+    assert.equal(取消记录.length, 1);
+    assert.equal(执行中.投递次数(), 1);
+    assert.equal(e.宿主.待核查执行().length, 1);
+    assert.equal(existsSync(记录.文件("证据.json")), false);
+  } finally {
+    t.mock.timers.reset();
+    性能.mock.restore();
+  }
+});
+
+test("D7.1 到期请求停止：定时器尚未回调时等待返回按截止请求停止", async t => {
+  const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+  let 假时 = 0;
+  const 性能 = t.mock.method(performance, "now", () => 假时);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const 取消记录 = [];
+  e.agent.cancel = (...参数) => { 取消记录.push(参数); return Promise.resolve(); };
+  try {
+    let 投递次数 = 0;
+    const 已取 = Promise.withResolvers(), 放行 = Promise.withResolvers();
+    e.agent.followup = m => {
+      投递次数 += 1;
+      e.发("turn/start", { turn: 3 });
+      e.发("user/message", { id: m.id });
+      已取.resolve();
+      return 放行.promise;
+    };
+    let 已结束 = false;
+    const 结果P = e.派工(e.ref, "仅修改 sample.txt").then(r => { 已结束 = true; return r; });
+    await 已取.promise;
+    await 等执行状态(e);
+    assert.equal(已结束, false);
+    // 定时器回调没有运行，但单调时钟已过截止；放行等待后必须复核截止。
+    假时 = 5200;
+    放行.resolve();
+    await 时限事件循环();
+    const 结果 = await 结果P;
+    assert.deepEqual(结果, { ok: false });
+    assert.equal(投递次数, 1);
+    assert.equal(取消记录.length, 1);
+    assert.deepEqual(取消记录[0][1], { keepInbox: true });
+    const 待 = e.宿主.待核查执行();
+    assert.equal(待.length, 1);
+    assert.equal(e.宿主.核实结单(待[0]), false);
+    assert.equal(e.宿主.释放(e.ref), false);
+    assert.match(e.检查().reason, /待确认事项/);
+  } finally {
+    t.mock.timers.reset();
+    性能.mock.restore();
+  }
+});
+
+test("D7.1 到期请求停止：已完成、轮次变化、会话替换时不误取消", async t => {
+  for (const 场景 of ["已完成", "轮次变化", "会话替换"]) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const 取消记录 = [];
+    e.agent.cancel = (...参数) => { 取消记录.push(参数); return Promise.resolve(); };
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      if (场景 === "已完成") {
+        假时 = 1000;
+        t.mock.timers.tick(1000);
+        await 完成挂起执行(e, 执行中.已收消息);
+        const 结果 = await 执行中.结果;
+        assert.equal(结果.ok, true, "截止前完成应正常成功");
+      } else if (场景 === "轮次变化") {
+        假时 = 5200;
+        e.发("turn/start", { turn: 4 });
+        await 时限事件循环();
+        assert.deepEqual(await 执行中.结果, { ok: false });
+      } else {
+        e.离开();
+        e.上线(e.rows[0].header);
+        假时 = 5200;
+        t.mock.timers.tick(5000);
+        await 时限事件循环();
+        assert.deepEqual(await 执行中.结果, { ok: false });
+      }
+      assert.equal(取消记录.length, 0, 场景 + "不得请求停止");
+      if (场景 !== "已完成") {
+        const 待 = e.宿主.待核查执行();
+        assert.equal(待.length, 1, 场景 + "仍保留占位");
+        assert.equal(e.宿主.核实结单(待[0]), false);
+        assert.equal(e.宿主.释放(e.ref), false);
+        assert.match(e.检查().reason, /待确认事项/);
+      }
+    } finally {
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+test("D7.1 到期请求停止：cancel 缺失、抛错或异步失败时安全保留占位", async t => {
+  for (const 模式 of ["缺失", "抛错", "异步失败"]) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let 调用次数 = 0;
+    if (模式 === "抛错") e.agent.cancel = () => { 调用次数 += 1; throw new Error("cancel boom"); };
+    if (模式 === "异步失败") e.agent.cancel = () => { 调用次数 += 1; return Promise.reject(new Error("async boom")); };
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      await 时限事件循环();
+      assert.deepEqual(await 执行中.结果, { ok: false });
+      if (模式 !== "缺失") assert.equal(调用次数, 1);
+      await 时限事件循环();
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1, 模式 + "保留占位");
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+      assert.equal(执行中.投递次数(), 1);
+    } finally {
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+test("D7.1 到期请求停止：到期与结束事件竞争不重复取消、不误伤后续任务", async t => {
+  for (const 顺序 of ["结束先到", "到期先到"]) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const 取消记录 = [];
+    e.agent.cancel = (...参数) => { 取消记录.push(参数); return Promise.resolve(); };
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      假时 = 5000;
+      if (顺序 === "结束先到") {
+        // 截止已到但定时器回调未运行，原轮次完成事件同步先到：不得按成功结单，也不得取消。
+        e.发("assistant/message", { turn: 3, message: { content: [{ type: "text", text: "完成" }] } });
+        e.发("turn/end", { turn: 3, reason: { kind: "completed" } });
+      } else {
+        t.mock.timers.tick(5000);
+        e.发("turn/end", { turn: 3, reason: { kind: "completed" } });
+      }
+      await 时限事件循环();
+      assert.deepEqual(await 执行中.结果, { ok: false });
+      assert.equal(取消记录.length, 顺序 === "结束先到" ? 0 : 1, 顺序 + "取消次数不正确");
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1);
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+      // 后续新轮次事件不能触发第二次取消或改变原占位。
+      e.发("turn/start", { turn: 4 });
+      e.发("turn/end", { turn: 4, reason: { kind: "completed" } });
+      await 时限事件循环();
+      assert.equal(取消记录.length, 顺序 === "结束先到" ? 0 : 1);
+      assert.equal(e.宿主.待核查执行().length, 1);
+    } finally {
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+
+test("D7.1 到期请求停止返修：当前代理替换、移除、空闲、服务缺失或无法核实时不得取消", async t => {
+  for (const 模式 of ["替换", "移除", "空闲", "服务缺失", "无法核实"]) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 }, 模式 === "服务缺失" ? { 代理服务: false } : {});
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const 取消记录 = [], 新取消记录 = [];
+    e.agent.cancel = (...参数) => { 取消记录.push(参数); };
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      if (模式 === "替换") {
+        e.代理登记.当前 = {
+          session: e.agent.session, status: "running", whenIdle: async () => {}, followup: () => {},
+          cancel: (...参数) => { 新取消记录.push(参数); },
+        };
+      } else if (模式 === "移除") {
+        e.代理登记.当前 = undefined;
+      } else if (模式 === "空闲") {
+        e.agent.status = "idle";
+      } else if (模式 === "无法核实") {
+        e.代理登记.抛错 = true;
+      }
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      const 结果 = await 取结果(执行中.结果, 模式 + "到期未结束本地等待");
+      assert.deepEqual(结果, { ok: false });
+      assert.equal(取消记录.length, 0, 模式 + "不得取消原代理");
+      assert.equal(新取消记录.length, 0, 模式 + "不得取消新代理");
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1, 模式 + "保留占位");
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+    } finally {
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+test("D7.1 到期请求停止返修：状态消息身份或助手轮次冲突时禁止取消并保留待核查", async t => {
+  {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const 取消记录 = [];
+    e.agent.cancel = (...参数) => { 取消记录.push(参数); };
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      const 记录 = e.记录(e.宿主);
+      const 状态文件 = 记录.文件("状态.json");
+      const 状态 = JSON.parse(readFileSync(状态文件, "utf8"));
+      writeFileSync(状态文件, JSON.stringify({ ...状态, 消息ID: "other-message" }), "utf8");
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      assert.deepEqual(await 取结果(执行中.结果), { ok: false });
+      assert.equal(取消记录.length, 0, "状态消息身份不一致不得取消");
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1);
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+      assert.notEqual(JSON.parse(readFileSync(状态文件, "utf8")).状态, "已完成");
+      assert.equal(existsSync(记录.文件("证据.json")), false);
+    } finally {
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+  for (const 时机 of ["截止前", "截止后定时器未回调"]) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const 取消记录 = [];
+    e.agent.cancel = (...参数) => { 取消记录.push(参数); };
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      if (时机 === "截止前") {
+        假时 = 1000;
+      } else {
+        假时 = 5200;
+      }
+      e.发("assistant/message", { turn: 4, message: { content: [{ type: "text", text: "其他轮次" }] } });
+      assert.deepEqual(await 取结果(执行中.结果), { ok: false });
+      assert.equal(取消记录.length, 0, 时机 + "助手轮次冲突不得取消");
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1);
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+      const 记录 = e.记录(e.宿主);
+      assert.notEqual(JSON.parse(readFileSync(记录.文件("状态.json"), "utf8")).状态, "已完成");
+      assert.equal(existsSync(记录.文件("证据.json")), false);
+    } finally {
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+test("D7.1 到期请求停止返修：到期核验异常不逃出定时器或微任务且结束等待", async t => {
+  {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const 取消记录 = [];
+    e.agent.cancel = (...参数) => { 取消记录.push(参数); };
+    const 会话服务 = e.ctx.get("sessions");
+    const 原get = 会话服务.get;
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      let 剩余抛错 = 1;
+      会话服务.get = function (id) {
+        if (剩余抛错 > 0) { 剩余抛错 -= 1; throw new Error("sessions 查询失败"); }
+        return 原get.call(this, id);
+      };
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      assert.deepEqual(await 取结果(执行中.结果, "到期核验异常后仍未结束本地等待"), { ok: false });
+      assert.equal(取消记录.length, 0);
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1);
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+    } finally {
+      会话服务.get = 原get;
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+  {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const 取消记录 = [];
+    e.agent.cancel = (...参数) => { 取消记录.push(参数); };
+    e.代理登记.抛错 = true;
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      // 定时器不推进，由到期事件微任务触发核验；agents.get 抛错不得逃出微任务。
+      假时 = 5200;
+      e.发("assistant/message", { turn: 3, message: { content: [{ type: "text", text: "部分" }] } });
+      assert.deepEqual(await 取结果(执行中.结果, "到期微任务异常后仍未结束本地等待"), { ok: false });
+      assert.equal(取消记录.length, 0);
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1);
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+    } finally {
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+
+test("D7.1 到期请求停止返修：持久领取事实与完整执行范围核验", async t => {
+  const 场景们 = [
+    ["正常对照", null, 1],
+    ["领取时间清空", { 文件: "状态", 改: s => ({ ...s, 领取时间: null }) }, 0],
+    ["领取时间空串", { 文件: "状态", 改: s => ({ ...s, 领取时间: "" }) }, 0],
+    ["领取时间无效", { 文件: "状态", 改: s => ({ ...s, 领取时间: "not-a-time" }) }, 0],
+    ["阶段采集证据", { 文件: "状态", 改: s => ({ ...s, 阶段: "采集证据" }) }, 0],
+    ["阶段未知", { 文件: "状态", 改: s => ({ ...s, 阶段: "未知阶段" }) }, 0],
+    ["阶段已投递", { 文件: "状态", 改: s => ({ ...s, 阶段: "已投递" }) }, 0],
+    ["阶段等待停止", { 文件: "状态", 改: s => ({ ...s, 阶段: "等待停止" }) }, 0],
+    ["状态等待核查", { 文件: "状态", 改: s => ({ ...s, 阶段: "等待核查" }) }, 0],
+    ["状态已结束", { 文件: "状态", 改: s => ({ ...s, 状态: "已完成", 阶段: "已结束" }) }, 0],
+    ["恢复执行身份", { 文件: "恢复", 改: r => ({ ...r, executionId: r.executionId + "-other" }) }, 0],
+    ["恢复会话", { 文件: "恢复", 改: r => ({ ...r, sessionId: "other-session" }) }, 0],
+    ["恢复绑定", { 文件: "恢复", 改: r => ({ ...r, bindingId: r.bindingId + "-other" }) }, 0],
+    ["恢复版本", { 文件: "恢复", 改: r => ({ ...r, revision: r.revision + 1 }) }, 0],
+    ["恢复生命周期", { 文件: "恢复", 改: r => ({ ...r, life: "other-life" }) }, 0],
+    ["恢复工作树", { 文件: "恢复", 改: r => ({ ...r, tree: r.tree + "-other" }) }, 0],
+    ["恢复工作区", { 文件: "恢复", 改: (r, e) => ({ ...r, 工作区: e.cwd }) }, 0],
+    ["恢复消息编号", { 文件: "恢复", 改: r => ({ ...r, 消息ID: "other-message" }) }, 0],
+    ["状态队列", { 文件: "状态", 改: s => ({ ...s, 队列: "other-queue" }) }, 0],
+    ["状态执行ID", { 文件: "状态", 改: s => ({ ...s, 执行ID: "other-execution" }) }, 0],
+  ];
+  for (const [名, 改法, 期望取消] of 场景们) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const 取消记录 = [];
+    e.agent.cancel = (...参数) => { 取消记录.push(参数); return Promise.resolve(); };
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      if (改法) {
+        const 记录 = e.记录(e.宿主);
+        const 文件 = 记录.文件(改法.文件 + ".json");
+        const 原 = JSON.parse(readFileSync(文件, "utf8"));
+        writeFileSync(文件, JSON.stringify(改法.改(原, e)), "utf8");
+      }
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      const 结果 = await 取结果(执行中.结果, 名 + "到期未结束本地等待");
+      assert.deepEqual(结果, { ok: false }, 名);
+      assert.equal(取消记录.length, 期望取消, 名 + "取消次数不符");
+      if (期望取消) assert.deepEqual(取消记录[0][1], { keepInbox: true });
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1, 名 + "应保留占位");
+      assert.equal(e.宿主.核实结单(待[0]), false, 名 + "不得结单");
+      assert.equal(e.宿主.释放(e.ref), false, 名 + "不得提前释放");
+      assert.match(e.检查().reason, /待确认事项/, 名 + "应保留提问保护");
+    } finally {
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+test("D7.1 到期请求停止返修：领取落盘失败时即使投递回执成功也不得取消", async t => {
+  const { renameSync, rmdirSync } = await import("node:fs");
+  const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+  let 假时 = 0;
+  const 性能 = t.mock.method(performance, "now", () => 假时);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const 取消记录 = [];
+  e.agent.cancel = (...参数) => { 取消记录.push(参数); return Promise.resolve(); };
+  try {
+    const 已取 = Promise.withResolvers();
+    e.agent.followup = 消息 => {
+      e.发("turn/start", { turn: 3 });
+      const 记录 = e.记录(e.宿主);
+      const 状态文件 = 记录.文件("状态.json");
+      renameSync(状态文件, 状态文件 + ".old");
+      mkdirSync(状态文件);
+      try {
+        e.发("user/message", { id: 消息.id });
+      } finally {
+        rmdirSync(状态文件);
+        renameSync(状态文件 + ".old", 状态文件);
+      }
+      已取.resolve();
+    };
+    let 已结束 = false;
+    const 结果P = e.派工(e.ref, "仅修改 sample.txt").then(r => { 已结束 = true; return r; });
+    await 已取.promise;
+    await 等执行状态(e, "已投递");
+    assert.equal(已结束, false);
+    假时 = 5000;
+    t.mock.timers.tick(5000);
+    assert.deepEqual(await 取结果(结果P, "领取落盘失败到期未结束本地等待"), { ok: false });
+    assert.equal(取消记录.length, 0, "领取落盘失败不得取消");
+    const 待 = e.宿主.待核查执行();
+    assert.equal(待.length, 1);
+    assert.equal(e.宿主.核实结单(待[0]), false);
+    assert.equal(e.宿主.释放(e.ref), false);
+    assert.match(e.检查().reason, /待确认事项/);
+    const 记录 = e.记录(e.宿主);
+    const 状态 = JSON.parse(readFileSync(记录.文件("状态.json"), "utf8"));
+    assert.equal(状态.状态, "执行中");
+    assert.equal(状态.阶段, "已投递");
+    assert.equal(状态.领取时间, null);
   } finally {
     t.mock.timers.reset();
     性能.mock.restore();
