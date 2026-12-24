@@ -1105,7 +1105,7 @@ test("D11 遗留占位不能通过替换协调目录或跳过宿主收尾判断�
   assert.equal(检查(), undefined);
 });
 
-async function 执行环境(t, 托管 = false, 预设 = true) {
+async function 执行环境(t, 托管 = false, 预设 = true, 额外 = {}) {
   const hook = registerHooks({
     resolve: (名, ctx, next) => 名 === "@deepseek-ai/dsh-llm"
       ? { shortCircuit: true, url: 模块地址("dsh-llm") } : next(名, ctx),
@@ -1117,7 +1117,7 @@ async function 执行环境(t, 托管 = false, 预设 = true) {
   let 卸载控制器;
   function 创建(ctx, 库, 选项) {
     if (!卸载控制器) 卸载控制器 = ctx.provide("sessionController", 控制器);
-    return (托管 ? 内核.启动执行宿主 : 内核.创建执行接入端)(ctx, 库, 选项);
+    return (托管 ? 内核.启动执行宿主 : 内核.创建执行接入端)(ctx, 库, { ...选项, ...额外 });
   }
   const e = 预设 ? await 派工环境(t, 创建) : await 提问环境(t, 创建, false);
   const { ctx, a, live, 宿主, 根, git, worktree } = e;
@@ -4162,4 +4162,207 @@ test("D6.1 摘要仅在显式装配管理入口开放，默认只读入口不增
   assert.ok(!文本.includes("items") && !文本.includes("nonce"));
   const g = await fetch(e.origin + "/api/waybill/v1/grants/indicators", { headers: e.headers, signal: AbortSignal.timeout(8000) });
   assert.notEqual(g.status, 200);
+});
+
+const 时限事件循环 = () => new Promise(resolve => setImmediate(resolve));
+
+async function 时限环境(t, 额外 = {}) {
+  const e = await 执行环境(t, true, false, 额外);
+  const 规则 = { ...e.规则, actions: ["dispatch", "status"], expiresAt: Date.now() + 24 * 3600 * 1000 };
+  assert.equal(e.配置(规则), true);
+  const ref = await e.批准();
+  return { ...e, 规则, ref };
+}
+
+async function 开始挂起执行(e) {
+  let 已收消息, 投递次数 = 0;
+  const 已取 = Promise.withResolvers();
+  e.agent.followup = 消息 => {
+    投递次数 += 1;
+    已收消息 = 消息;
+    e.发("turn/start", { turn: 3 });
+    e.发("user/message", { id: 消息.id });
+    已取.resolve();
+  };
+  let 已结束 = false;
+  const 结果 = e.派工(e.ref, "仅修改 sample.txt");
+  const 观察 = 结果.then(r => { 已结束 = true; return r; });
+  await 已取.promise;
+  await 时限事件循环();
+  return { 已收消息, 结果: 观察, 已结束: () => 已结束, 投递次数: () => 投递次数 };
+}
+
+async function 完成挂起执行(e, 已收消息) {
+  writeFileSync(join(e.worktree, "sample.txt"), "中文交付\n");
+  e.发("assistant/message", { turn: 3, message: { content: [{ type: "text", text: "完成" }] } });
+  e.发("turn/end", { turn: 3, reason: { kind: "completed" } });
+}
+
+test("D7.1 动态任务默认20分钟边界：1199秒正常完成，1200/1201秒超时保留占位与提问保护", async t => {
+  for (const 秒 of [1199, 1200, 1201]) {
+    const e = await 时限环境(t);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      assert.equal(执行中.已结束(), false);
+      if (秒 === 1199) {
+        t.mock.timers.tick(1199 * 1000);
+        await 时限事件循环();
+        assert.equal(执行中.已结束(), false, "1199秒不应提前超时");
+        await 完成挂起执行(e, 执行中.已收消息);
+        const 结果 = await 执行中.结果;
+        assert.equal(结果.ok, true, "1199秒应正常完成");
+        const id = 结果.value.executionId;
+        assert.ok(id);
+        for (let i = 0; i < 20 && e.宿主.待核查执行().length; i++) await 时限事件循环();
+        assert.deepEqual(e.宿主.待核查执行(), []);
+      } else {
+        // 进度查询不得延长或重置原执行计时。
+        t.mock.timers.tick(1199 * 1000);
+        await 时限事件循环();
+        assert.equal(执行中.已结束(), false, "1199秒前仍在执行");
+        assert.equal((await e.读取(e.ref)).ok, true, "进度查询应可用");
+        t.mock.timers.tick((秒 - 1199) * 1000);
+        await 时限事件循环();
+        const 结果 = await 执行中.结果;
+        assert.deepEqual(结果, { ok: false }, 秒 + "秒应已超时");
+        const 待 = e.宿主.待核查执行();
+        assert.equal(待.length, 1, "已投递超时后保留待核查占位");
+        const 项 = 待[0];
+        assert.equal(e.宿主.核实结单(项), false);
+        assert.equal(e.宿主.释放(e.ref), false);
+        assert.match(e.检查().reason, /待确认事项/, "提问保护保留");
+        const 记录 = e.记录(e.宿主);
+        const 状态前 = readFileSync(记录.文件("状态.json"));
+        // 迟到结果不能补写回复、结单或释放占位。
+        e.发("assistant/message", { turn: 3, message: { content: [{ type: "text", text: "迟到" }] } });
+        e.发("turn/end", { turn: 3, reason: { kind: "completed" } });
+        await 时限事件循环();
+        assert.deepEqual(readFileSync(记录.文件("状态.json")), 状态前);
+        assert.equal(e.宿主.核实结单(项), false);
+        assert.equal(e.宿主.待核查执行().length, 1);
+        assert.equal(e.宿主.释放(e.ref), false);
+        assert.match(e.检查().reason, /待确认事项/);
+        assert.equal(existsSync(记录.文件("证据.json")), false);
+        assert.equal(执行中.投递次数(), 1);
+      }
+    } finally {
+      t.mock.timers.reset();
+    }
+  }
+});
+
+test("D7.1 受信宿主显式长时限：运行4340秒后正常完成", async t => {
+  const e = await 时限环境(t, { taskTimeoutMs: 4500 * 1000 });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const 执行中 = await 开始挂起执行(e);
+    t.mock.timers.tick(4340 * 1000);
+    await 时限事件循环();
+    assert.equal(执行中.已结束(), false, "显式长时限内4340秒仍在执行");
+    assert.equal(e.宿主.待核查执行().length, 1);
+    await 完成挂起执行(e, 执行中.已收消息);
+    const 结果 = await 执行中.结果;
+    assert.equal(结果.ok, true, "长时限任务应正常完成");
+    assert.ok(结果.value.executionId);
+    for (let i = 0; i < 20 && e.宿主.待核查执行().length; i++) await 时限事件循环();
+    assert.deepEqual(e.宿主.待核查执行(), []);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("D7.1 动态任务执行时限参数校验：非法值和非安全上界拒绝装配", async t => {
+  for (const 坏 of [0, -1, 4999, 1200.5, NaN, Infinity, "1200000", null, true, 2147483648, Number.MAX_SAFE_INTEGER]) {
+    await assert.rejects(执行环境(t, true, false, { taskTimeoutMs: 坏 }), /动态任务执行时限|时限/, String(坏));
+  }
+  await assert.rejects(执行环境(t, false, false, { taskTimeoutMs: 0 }), /动态任务执行时限|时限/);
+  // 只有受信宿主的 taskTimeoutMs 生效；通用 timeoutMs 等无关字段不改变默认20分钟时限。
+  const e = await 时限环境(t, {
+    timeoutMs: 5000, timeout: 5000, taskTimeout: 5000,
+    任务超时毫秒: 5000, 任务执行时限: 5000, 执行时限: 5000, 单任务超时: 5000,
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const 执行中 = await 开始挂起执行(e);
+    t.mock.timers.tick(6000);
+    await 时限事件循环();
+    assert.equal(执行中.已结束(), false, "无关字段不得把时限改为5000ms");
+    await 完成挂起执行(e, 执行中.已收消息);
+    assert.equal((await 执行中.结果).ok, true, "默认20分钟时限下仍可正常完成");
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("D7.1 返修：解析代理同步阻塞跨过5000ms截止，恢复后不得调用followup", async t => {
+  const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+  let 假时 = 0;
+  const 性能 = t.mock.method(performance, "now", () => 假时);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const 投递 = t.mock.method(e.agent, "followup");
+  t.mock.method(e.控制器, "resolveAgent", async () => { 假时 = 5220; return { agent: e.agent }; });
+  try {
+    const 结果 = await e.派工(e.ref, "仅修改 sample.txt");
+    assert.deepEqual(结果, { ok: false });
+    assert.equal(投递.mock.callCount(), 0, "截止已到不得调用 followup");
+    for (let i = 0; i < 20 && e.宿主.待核查执行().length; i++) await 时限事件循环();
+    assert.deepEqual(e.宿主.待核查执行(), [], "明确未投递按原机制安全收尾并清除占位");
+  } finally {
+    t.mock.timers.reset();
+    性能.mock.restore();
+  }
+});
+
+test("D7.1 返修：任务领取后同步阻塞跨过5000ms截止，恢复即到完成事件不得成功结单", async t => {
+  const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+  let 假时 = 0;
+  const 性能 = t.mock.method(performance, "now", () => 假时);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let 消息, 投递次数 = 0;
+    const 已取 = Promise.withResolvers();
+    e.agent.followup = m => {
+      投递次数 += 1;
+      消息 = m;
+      e.发("turn/start", { turn: 3 });
+      e.发("user/message", { id: m.id });
+      已取.resolve();
+    };
+    let 已结束 = false;
+    const 结果P = e.派工(e.ref, "仅修改 sample.txt").then(r => { 已结束 = true; return r; });
+    await 已取.promise;
+    for (let i = 0; i < 50; i++) {
+      const 检查点 = e.宿主.待核查执行()[0];
+      if (检查点) {
+        try {
+          const 状态 = JSON.parse(readFileSync(join(e.根, "db", 检查点.executionId, 检查点.executionId + "-状态.json"), "utf8"));
+          if (状态.阶段 === "已投递") break;
+        } catch { /* 等待状态落盘 */ }
+      }
+      await 时限事件循环();
+    }
+    assert.equal(已结束, false, "领取后截止前仍在等待");
+    // 宿主同步阻塞5200ms：性能时钟已过截止，但定时器回调尚未运行。
+    假时 = 5200;
+    e.发("assistant/message", { turn: 3, message: { content: [{ type: "text", text: "完成" }] } });
+    e.发("turn/end", { turn: 3, reason: { kind: "completed" } });
+    await 时限事件循环();
+    const 结果 = await 结果P;
+    assert.deepEqual(结果, { ok: false }, "截止后收到完成事件不得按正常成功结单");
+    assert.equal(投递次数, 1);
+    const 待 = e.宿主.待核查执行();
+    assert.equal(待.length, 1, "已投递无法确认停止时保留占位");
+    const 项 = 待[0];
+    assert.equal(e.宿主.核实结单(项), false);
+    assert.equal(e.宿主.释放(e.ref), false);
+    assert.match(e.检查().reason, /待确认事项/, "提问保护保留");
+    const 记录 = e.记录(e.宿主);
+    const 状态 = JSON.parse(readFileSync(记录.文件("状态.json"), "utf8"));
+    assert.notEqual(状态.状态, "已完成");
+    assert.equal(existsSync(记录.文件("证据.json")), false);
+  } finally {
+    t.mock.timers.reset();
+    性能.mock.restore();
+  }
 });
