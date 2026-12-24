@@ -4457,7 +4457,13 @@ test("D7.1 到期请求停止：已领取任务到期只请求停止一次并保
   const 性能 = t.mock.method(performance, "now", () => 假时);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const 取消记录 = [];
-  e.agent.cancel = (...参数) => { 取消记录.push(参数); return Promise.resolve(); };
+  e.agent.inbox = 创建模拟收件箱().盒;
+  e.agent.cancel = (...参数) => {
+    取消记录.push(参数);
+    e.agent.status = "idle";
+    e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+    return Promise.resolve();
+  };
   try {
     const 执行中 = await 开始挂起执行(e);
     await 等执行状态(e);
@@ -4502,7 +4508,13 @@ test("D7.1 到期请求停止：定时器尚未回调时等待返回按截止请
   const 性能 = t.mock.method(performance, "now", () => 假时);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const 取消记录 = [];
-  e.agent.cancel = (...参数) => { 取消记录.push(参数); return Promise.resolve(); };
+  e.agent.inbox = 创建模拟收件箱().盒;
+  e.agent.cancel = (...参数) => {
+    取消记录.push(参数);
+    e.agent.status = "idle";
+    e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+    return Promise.resolve();
+  };
   try {
     let 投递次数 = 0;
     const 已取 = Promise.withResolvers(), 放行 = Promise.withResolvers();
@@ -4852,7 +4864,15 @@ test("D7.1 到期请求停止返修：持久领取事实与完整执行范围核
     const 性能 = t.mock.method(performance, "now", () => 假时);
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const 取消记录 = [];
-    e.agent.cancel = (...参数) => { 取消记录.push(参数); return Promise.resolve(); };
+    if (期望取消 === 1) e.agent.inbox = 创建模拟收件箱().盒;
+    e.agent.cancel = (...参数) => {
+      取消记录.push(参数);
+      if (期望取消 === 1) {
+        e.agent.status = "idle";
+        e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+      }
+      return Promise.resolve();
+    };
     try {
       const 执行中 = await 开始挂起执行(e);
       await 等执行状态(e);
@@ -5586,15 +5606,15 @@ test("D7.1 摘除后停止依据返修：摘除后原消息短暂重现不得确
         盒[目标] = 盒[目标].filter(x => String(x?.id ?? "") !== 投递.原消息.id);
         e.发("agent/inbox/spliced", { target: 目标 === "nextTurn" ? "next-turn" : "next-step", start: 0, removedCount: 1, inserted: [] });
       } else {
-        // 仅事件提示重现，队列随后再被清理，仍不得确认。
-        盒[目标] = 盒[目标].filter(x => String(x?.id ?? "") !== 投递.原消息.id);
-        e.发("agent/inbox/spliced", { target: 目标 === "nextTurn" ? "next-turn" : "next-step", start: 0, removedCount: 1, inserted: [] });
+        // 原消息确实留在队列中，仍不得确认停止。
+        assert.ok(盒[目标].some(x => String(x?.id ?? "") === 投递.原消息.id));
       }
       刷新.放行(true);
       assert.deepEqual(await 取结果(投递.结果P, 名 + "未结束本地等待"), { ok: false });
       assert.deepEqual(记录.摘除, [投递.原消息.id]);
       const 记 = e.记录(e.宿主);
       assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), false, 名 + "不得确认停止");
+      if (!是否清除) assert.ok(盒[目标].some(x => String(x?.id ?? "") === 投递.原消息.id), 名 + "原消息仍保留");
       const 待 = e.宿主.待核查执行();
       assert.equal(待.length, 1);
       assert.equal(e.宿主.核实结单(待[0]), false);
@@ -5676,6 +5696,572 @@ test("D7.1 摘除返修：原消息仍在待领取时无关助手消息不阻止
       assert.equal(e.宿主.释放(e.ref), false);
       assert.match(e.检查().reason, /待确认事项/);
     } finally {
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+
+test("D7.1 已领取停止依据：同步回调经取消、中断结束、空闲和刷新确认后保存", async t => {
+  const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+  let 假时 = 0;
+  const 性能 = t.mock.method(performance, "now", () => 假时);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { 盒 } = 创建模拟收件箱({ nextTurn: [{ id: "keep-next" }] });
+  e.agent.inbox = 盒;
+  const 会话服务 = e.ctx.get("sessions");
+  const 原flush = 会话服务.flush;
+  const 取消记录 = [];
+  let 空闲次数 = 0, 刷新次数 = 0;
+  try {
+    const 执行中 = await 开始挂起执行(e);
+    await 等执行状态(e);
+    会话服务.flush = async () => { 刷新次数 += 1; return true; };
+    e.agent.whenIdle = async () => { 空闲次数 += 1; return undefined; };
+    e.agent.cancel = (...参数) => {
+      取消记录.push(参数);
+      e.agent.status = "idle";
+      e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+      return Promise.resolve();
+    };
+    假时 = 5000;
+    t.mock.timers.tick(5000);
+    assert.deepEqual(await 取结果(执行中.结果), { ok: false });
+    assert.equal(取消记录.length, 1);
+    assert.deepEqual(取消记录[0][1], { keepInbox: true });
+    assert.equal(空闲次数, 1);
+    assert.equal(刷新次数, 1);
+    const 记 = e.记录(e.宿主);
+    const 管理 = join(记.路径, "admin");
+    const 依据路径 = join(管理, "stop-basis.json");
+    assert.ok(existsSync(依据路径), "同步中断与空闲刷新后应保存停止依据");
+    const 依据 = JSON.parse(readFileSync(依据路径, "utf8"));
+    const 状态 = 记.读("状态.json");
+    assert.equal(依据.停止依据, "原轮次已中断");
+    assert.equal(依据.停止确认, "已确认");
+    assert.equal(依据.结束原因, "aborted");
+    assert.equal(依据.已取消, true);
+    assert.equal(依据.已确认停止, true);
+    assert.equal(依据.已领取, true);
+    assert.equal(依据.未开始执行, false);
+    assert.equal(依据.轮次, 3);
+    assert.equal(依据.领取时间, 状态.领取时间);
+    assert.equal(依据.投递时间, 状态.投递时间);
+    assert.equal(依据.空闲确认, "已完成");
+    assert.equal(依据.刷新确认, true);
+    assert.ok(!existsSync(join(管理, "stop.json")));
+    assert.equal(状态.状态, "执行中");
+    assert.equal(状态.阶段, "已领取");
+    assert.equal(existsSync(记.文件("证据.json")), false);
+    const 待 = e.宿主.待核查执行();
+    assert.equal(待.length, 1);
+    assert.equal(e.宿主.核实结单(待[0]), false);
+    assert.equal(e.宿主.释放(e.ref), false);
+    assert.match(e.检查().reason, /待确认事项/);
+    assert.ok(盒.nextTurn.some(x => x.id === "keep-next"));
+  } finally {
+    会话服务.flush = 原flush;
+    t.mock.timers.reset();
+    性能.mock.restore();
+  }
+});
+
+test("D7.1 已领取停止依据：异步中断结束和延迟空闲、刷新在共用时限内确认", async t => {
+  const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+  let 假时 = 0;
+  const 性能 = t.mock.method(performance, "now", () => 假时);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { 盒 } = 创建模拟收件箱();
+  e.agent.inbox = 盒;
+  const 会话服务 = e.ctx.get("sessions");
+  const 原flush = 会话服务.flush;
+  const 取消记录 = [];
+  const 空闲 = Promise.withResolvers(), 刷新 = Promise.withResolvers();
+  let 空闲次数 = 0, 刷新次数 = 0;
+  try {
+    const 执行中 = await 开始挂起执行(e);
+    await 等执行状态(e);
+    会话服务.flush = () => { 刷新次数 += 1; return 刷新.promise; };
+    e.agent.whenIdle = () => { 空闲次数 += 1; e.agent.status = "idle"; return 空闲.promise; };
+    e.agent.cancel = (...参数) => { 取消记录.push(参数); return Promise.resolve(); };
+    假时 = 5000;
+    t.mock.timers.tick(5000);
+    for (let i = 0; i < 30 && !取消记录.length; i++) await 时限事件循环();
+    assert.equal(取消记录.length, 1);
+    假时 = 6000;
+    e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+    for (let i = 0; i < 30 && !空闲次数; i++) await 时限事件循环();
+    assert.equal(空闲次数, 1);
+    假时 = 7000;
+    空闲.resolve();
+    for (let i = 0; i < 30 && !刷新次数; i++) await 时限事件循环();
+    assert.equal(刷新次数, 1);
+    假时 = 8000;
+    刷新.resolve(true);
+    assert.deepEqual(await 取结果(执行中.结果), { ok: false });
+    const 记 = e.记录(e.宿主);
+    assert.ok(existsSync(join(记.路径, "admin", "stop-basis.json")), "异步证据齐备后应保存依据");
+    const 待 = e.宿主.待核查执行();
+    assert.equal(待.length, 1);
+    assert.equal(e.宿主.核实结单(待[0]), false);
+    assert.equal(e.宿主.释放(e.ref), false);
+    assert.match(e.检查().reason, /待确认事项/);
+  } finally {
+    会话服务.flush = 原flush;
+    t.mock.timers.reset();
+    性能.mock.restore();
+  }
+});
+
+
+test("D7.1 已领取停止依据：取消、中断结束、空闲和刷新共用5秒单调截止", async t => {
+  const 场景们 = [
+    ["取消调用跨过截止", "取消", 5000, false],
+    ["中断结束4999", "结束", 4999, true],
+    ["中断结束5000", "结束", 5000, false],
+    ["中断结束5001", "结束", 5001, false],
+    ["whenIdle跨过截止", "空闲", 5000, false],
+    ["flush跨过截止", "刷新", 5000, false],
+    ["各步累计4999", "累计", 4999, true],
+    ["各步累计5000", "累计", 5000, false],
+  ];
+  for (const [名, 模式, 偏移, 应确认] of 场景们) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒 } = 创建模拟收件箱();
+    e.agent.inbox = 盒;
+    const 会话服务 = e.ctx.get("sessions");
+    const 原flush = 会话服务.flush;
+    const 取消记录 = [];
+    let 空闲次数 = 0, 刷新次数 = 0;
+    const 空闲 = Promise.withResolvers(), 刷新 = Promise.withResolvers();
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      会话服务.flush = () => { 刷新次数 += 1; return 刷新.promise; };
+      e.agent.whenIdle = () => { 空闲次数 += 1; e.agent.status = "idle"; return 空闲.promise; };
+      e.agent.cancel = (...参数) => {
+        取消记录.push(参数);
+        if (模式 === "取消") {
+          假时 += 5000;
+          e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+        } else if (模式 !== "结束") {
+          e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+        }
+        return Promise.resolve();
+      };
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      for (let i = 0; i < 30 && !取消记录.length; i++) await 时限事件循环();
+      assert.equal(取消记录.length, 1, 名 + "应只取消一次");
+      if (模式 === "取消") {
+        // 取消调用同步跨过截止，后续不应再执行。
+      } else if (模式 === "结束") {
+        假时 = 5000 + 偏移;
+        e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+        for (let i = 0; i < 30 && !空闲次数; i++) await 时限事件循环();
+        if (空闲次数) 空闲.resolve();
+        for (let i = 0; i < 30 && !刷新次数; i++) await 时限事件循环();
+        if (刷新次数) 刷新.resolve(true);
+      } else if (模式 === "空闲") {
+        for (let i = 0; i < 30 && !空闲次数; i++) await 时限事件循环();
+        assert.equal(空闲次数, 1);
+        假时 = 5000 + 偏移;
+        空闲.resolve();
+      } else if (模式 === "刷新") {
+        for (let i = 0; i < 30 && !空闲次数; i++) await 时限事件循环();
+        assert.equal(空闲次数, 1);
+        假时 = 6000;
+        空闲.resolve();
+        for (let i = 0; i < 30 && !刷新次数; i++) await 时限事件循环();
+        assert.equal(刷新次数, 1);
+        假时 = 5000 + 偏移;
+        刷新.resolve(true);
+      } else {
+        for (let i = 0; i < 30 && !空闲次数; i++) await 时限事件循环();
+        assert.equal(空闲次数, 1);
+        假时 = 8000;
+        空闲.resolve();
+        for (let i = 0; i < 30 && !刷新次数; i++) await 时限事件循环();
+        assert.equal(刷新次数, 1);
+        假时 = 5000 + 偏移;
+        刷新.resolve(true);
+      }
+      assert.deepEqual(await 取结果(执行中.结果, 名 + "未结束本地等待"), { ok: false });
+      const 记 = e.记录(e.宿主);
+      assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), 应确认, 名 + "确认结果");
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1);
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+    } finally {
+      会话服务.flush = 原flush;
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+test("D7.1 已领取停止依据：证据缺失、轮次冲突、身份或记录变化及迟到结果均不确认", async t => {
+  const 模式们 = [
+    "取消缺失", "取消抛错", "取消异步失败", "缺少中断结束", "结束原因错误", "结束轮次错误",
+    "空闲拒绝", "空闲无承诺", "空闲悬挂", "刷新失败", "刷新抛错", "刷新悬挂迟到",
+    "代理替换", "会话替换", "状态记录变化", "原消息重现", "新轮次冲突",
+  ];
+  for (const 模式 of 模式们) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒, 记录 } = 创建模拟收件箱({ nextTurn: [{ id: "keep-next" }] });
+    e.agent.inbox = 盒;
+    const 会话服务 = e.ctx.get("sessions");
+    const 原flush = 会话服务.flush;
+    const 取消记录 = [];
+    let 空闲次数 = 0, 刷新次数 = 0;
+    let 空闲释放 = null, 刷新释放 = null;
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      if (模式 === "刷新失败") 会话服务.flush = async () => false;
+      else if (模式 === "刷新抛错") 会话服务.flush = async () => { throw new Error("flush boom"); };
+      else if (模式 === "刷新悬挂迟到") {
+        会话服务.flush = () => {
+          刷新次数 += 1;
+          return new Promise(resolve => { 刷新释放 = resolve; });
+        };
+      } else 会话服务.flush = async () => true;
+      if (模式 === "空闲拒绝") e.agent.whenIdle = async () => { throw new Error("idle boom"); };
+      else if (模式 === "空闲无承诺") e.agent.whenIdle = () => undefined;
+      else if (模式 === "空闲悬挂") {
+        e.agent.whenIdle = () => {
+          空闲次数 += 1;
+          return new Promise(resolve => { 空闲释放 = resolve; });
+        };
+      } else if (模式 === "代理替换") {
+        e.agent.whenIdle = async () => {
+          e.agent.status = "idle";
+          e.代理登记.当前 = {
+            session: e.agent.session, status: "idle", whenIdle: async () => {}, followup: () => {},
+            inbox: 盒,
+          };
+          return undefined;
+        };
+      } else if (模式 === "会话替换") {
+        e.agent.whenIdle = async () => {
+          e.agent.status = "idle";
+          e.离开();
+          e.上线(e.rows[0].header);
+          return undefined;
+        };
+      } else if (模式 === "状态记录变化") {
+        e.agent.whenIdle = async () => {
+          e.agent.status = "idle";
+          const 路径 = e.记录(e.宿主).文件("状态.json");
+          const 状态 = JSON.parse(readFileSync(路径, "utf8"));
+          writeFileSync(路径, JSON.stringify({ ...状态, 阶段: "已投递" }), "utf8");
+          return undefined;
+        };
+      } else if (模式 === "原消息重现") {
+        e.agent.whenIdle = async () => {
+          e.agent.status = "idle";
+          const 重现 = structuredClone(执行中.已收消息);
+          盒.nextStep.push(重现);
+          e.发("agent/inbox/spliced", { target: "next-step", start: 0, inserted: [重现] });
+          return undefined;
+        };
+      } else if (模式 === "新轮次冲突") {
+        e.agent.whenIdle = async () => {
+          e.agent.status = "idle";
+          e.发("turn/start", { turn: 4 });
+          return undefined;
+        };
+      } else {
+        e.agent.whenIdle = async () => { e.agent.status = "idle"; };
+      }
+      if (模式 === "取消缺失") {
+        delete e.agent.cancel;
+      } else if (模式 === "取消抛错") {
+        e.agent.cancel = (...参数) => { 取消记录.push(参数); throw new Error("cancel boom"); };
+      } else if (模式 === "取消异步失败") {
+        e.agent.cancel = (...参数) => { 取消记录.push(参数); return Promise.reject(new Error("cancel async boom")); };
+      } else {
+        e.agent.cancel = (...参数) => {
+          取消记录.push(参数);
+          if (模式 === "缺少中断结束") return Promise.resolve();
+          if (模式 === "结束原因错误") {
+            e.发("turn/end", { turn: 3, reason: { kind: "completed" } });
+            return Promise.resolve();
+          }
+          if (模式 === "结束轮次错误") {
+            e.发("turn/end", { turn: 4, reason: { kind: "aborted" } });
+            return Promise.resolve();
+          }
+          e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+          return Promise.resolve();
+        };
+      }
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      if (模式 === "缺少中断结束") {
+        for (let i = 0; i < 30 && !取消记录.length; i++) await 时限事件循环();
+        for (let i = 0; i < 5; i++) await 时限事件循环();
+        假时 = 10000;
+        t.mock.timers.tick(5000);
+        assert.deepEqual(await 取结果(执行中.结果, "缺少中断结束未结束本地等待"), { ok: false });
+        e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+        await 时限事件循环();
+      } else if (模式 === "空闲悬挂") {
+        for (let i = 0; i < 30 && !空闲次数; i++) await 时限事件循环();
+        assert.equal(空闲次数, 1);
+        假时 = 10000;
+        t.mock.timers.tick(5000);
+        assert.deepEqual(await 取结果(执行中.结果, "空闲悬挂未结束本地等待"), { ok: false });
+        空闲释放?.();
+        await 时限事件循环();
+      } else if (模式 === "刷新悬挂迟到") {
+        for (let i = 0; i < 30 && !刷新次数; i++) await 时限事件循环();
+        assert.equal(刷新次数, 1);
+        假时 = 10000;
+        t.mock.timers.tick(5000);
+        assert.deepEqual(await 取结果(执行中.结果, "刷新悬挂未结束本地等待"), { ok: false });
+        刷新释放?.(true);
+        await 时限事件循环();
+      } else {
+        assert.deepEqual(await 取结果(执行中.结果, 模式 + "未结束本地等待"), { ok: false });
+      }
+      if (模式 !== "取消缺失") assert.equal(取消记录.length, 1, 模式 + "取消次数");
+      const 记 = e.记录(e.宿主);
+      assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), false, 模式 + "不得确认停止");
+      assert.equal(existsSync(join(记.路径, "admin", "stop.json")), false);
+      assert.notEqual(记.读("状态.json").状态, "已完成");
+      assert.equal(existsSync(记.文件("证据.json")), false);
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1, 模式 + "应保留占位");
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+    } finally {
+      会话服务.flush = 原flush;
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+
+test("D7.1 已领取停止依据返修：收件箱缺失或队列无法核实时不写入依据", async t => {
+  const 场景们 = [
+    ["正常", true], ["收件箱缺失", false], ["收件箱null", false],
+    ["nextTurn缺失", false], ["nextStep缺失", false],
+    ["nextTurn非数组", false], ["nextStep非数组", false],
+    ["nextTurn读取异常", false], ["nextStep读取异常", false],
+  ];
+  for (const [场景, 应确认] of 场景们) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const 会话服务 = e.ctx.get("sessions");
+    const 原flush = 会话服务.flush;
+    const 取消记录 = [];
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      会话服务.flush = async () => true;
+      e.agent.whenIdle = async () => { e.agent.status = "idle"; };
+      e.agent.cancel = (...参数) => {
+        取消记录.push(参数);
+        e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+        return Promise.resolve();
+      };
+      if (场景 === "正常") e.agent.inbox = 创建模拟收件箱().盒;
+      else if (场景 === "收件箱缺失") delete e.agent.inbox;
+      else if (场景 === "收件箱null") e.agent.inbox = null;
+      else if (场景 === "nextTurn缺失") e.agent.inbox = { nextStep: [] };
+      else if (场景 === "nextStep缺失") e.agent.inbox = { nextTurn: [] };
+      else if (场景 === "nextTurn非数组") e.agent.inbox = { nextTurn: null, nextStep: [] };
+      else if (场景 === "nextStep非数组") e.agent.inbox = { nextTurn: [], nextStep: "bad" };
+      else if (场景 === "nextTurn读取异常") {
+        const 盒 = { nextStep: [] };
+        Object.defineProperty(盒, "nextTurn", { configurable: true, get() { throw new Error("nextTurn boom"); } });
+        e.agent.inbox = 盒;
+      } else {
+        const 盒 = { nextTurn: [] };
+        Object.defineProperty(盒, "nextStep", { configurable: true, get() { throw new Error("nextStep boom"); } });
+        e.agent.inbox = 盒;
+      }
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      assert.deepEqual(await 取结果(执行中.结果, 场景 + "未结束本地等待"), { ok: false });
+      assert.equal(取消记录.length, 1);
+      const 记 = e.记录(e.宿主);
+      assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), 应确认, 场景 + "确认结果");
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1);
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+    } finally {
+      会话服务.flush = 原flush;
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+test("D7.1 已领取停止依据返修：whenIdle 后和 flush 后均须核实同一登记代理 idle", async t => {
+  const 场景们 = [
+    ["正常", true],
+    ["whenIdle后仍运行", false],
+    ["whenIdle后状态缺失", false],
+    ["whenIdle后读取异常", false],
+    ["flush后重新运行", false],
+    ["flush后状态缺失", false],
+    ["flush后读取异常", false],
+  ];
+  for (const [场景, 应确认] of 场景们) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const 盒 = 创建模拟收件箱().盒;
+    e.agent.inbox = 盒;
+    const 会话服务 = e.ctx.get("sessions");
+    const 原flush = 会话服务.flush;
+    let 刷新次数 = 0;
+    let 原状态描述 = null;
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      原状态描述 = Object.getOwnPropertyDescriptor(e.agent, "status");
+      e.agent.cancel = (...参数) => {
+        e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+        return Promise.resolve();
+      };
+      if (场景 === "正常") e.agent.whenIdle = async () => { e.agent.status = "idle"; };
+      else if (场景 === "whenIdle后仍运行") e.agent.whenIdle = async () => {};
+      else if (场景 === "whenIdle后状态缺失") e.agent.whenIdle = async () => { delete e.agent.status; };
+      else if (场景 === "whenIdle后读取异常") {
+        e.agent.whenIdle = async () => {
+          Object.defineProperty(e.agent, "status", {
+            configurable: true, get() { throw new Error("status boom"); },
+          });
+        };
+      } else if (场景 === "flush后重新运行") {
+        e.agent.whenIdle = async () => { e.agent.status = "idle"; };
+      } else if (场景 === "flush后状态缺失") {
+        e.agent.whenIdle = async () => { e.agent.status = "idle"; };
+      } else {
+        e.agent.whenIdle = async () => { e.agent.status = "idle"; };
+      }
+      if (场景 === "flush后重新运行") {
+        会话服务.flush = async () => { 刷新次数 += 1; e.agent.status = "running"; return true; };
+      } else if (场景 === "flush后状态缺失") {
+        会话服务.flush = async () => { 刷新次数 += 1; delete e.agent.status; return true; };
+      } else if (场景 === "flush后读取异常") {
+        会话服务.flush = async () => {
+          刷新次数 += 1;
+          Object.defineProperty(e.agent, "status", {
+            configurable: true, get() { throw new Error("status flush boom"); },
+          });
+          return true;
+        };
+      } else {
+        会话服务.flush = async () => { 刷新次数 += 1; return true; };
+      }
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      assert.deepEqual(await 取结果(执行中.结果, 场景 + "未结束本地等待"), { ok: false });
+      const 记 = e.记录(e.宿主);
+      assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), 应确认, 场景 + "确认结果");
+      if (场景 === "whenIdle后仍运行" || 场景 === "whenIdle后状态缺失" || 场景 === "whenIdle后读取异常") {
+        assert.equal(刷新次数, 0, 场景 + "不应进入刷新");
+      }
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1);
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+    } finally {
+      if (原状态描述) Object.defineProperty(e.agent, "status", 原状态描述);
+      else delete e.agent.status;
+      会话服务.flush = 原flush;
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+test("D7.1 已领取停止依据返修：取消与 whenIdle 在超时或冲突后拒绝承诺不泄漏", async t => {
+  for (const 场景 of ["取消超时拒绝", "取消冲突拒绝", "空闲超时拒绝", "空闲冲突拒绝"]) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const 盒 = 创建模拟收件箱().盒;
+    e.agent.inbox = 盒;
+    const 会话服务 = e.ctx.get("sessions");
+    const 原flush = 会话服务.flush;
+    const 取消记录 = [];
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      会话服务.flush = async () => true;
+      if (场景 === "取消超时拒绝") {
+        e.agent.whenIdle = async () => { e.agent.status = "idle"; };
+        e.agent.cancel = (...参数) => {
+          取消记录.push(参数);
+          假时 += 5000;
+          return Promise.reject(new Error("cancel reject after deadline"));
+        };
+      } else if (场景 === "取消冲突拒绝") {
+        e.agent.whenIdle = async () => { e.agent.status = "idle"; };
+        e.agent.cancel = (...参数) => {
+          取消记录.push(参数);
+          e.发("turn/start", { turn: 4 });
+          return Promise.reject(new Error("cancel reject after conflict"));
+        };
+      } else if (场景 === "空闲超时拒绝") {
+        e.agent.cancel = (...参数) => {
+          取消记录.push(参数);
+          e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+          return Promise.resolve();
+        };
+        e.agent.whenIdle = () => {
+          假时 += 5000;
+          return Promise.reject(new Error("whenIdle reject after deadline"));
+        };
+      } else {
+        e.agent.cancel = (...参数) => {
+          取消记录.push(参数);
+          e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+          return Promise.resolve();
+        };
+        e.agent.whenIdle = () => {
+          e.发("turn/start", { turn: 4 });
+          return Promise.reject(new Error("whenIdle reject after conflict"));
+        };
+      }
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      assert.deepEqual(await 取结果(执行中.结果, 场景 + "未结束本地等待"), { ok: false });
+      for (let i = 0; i < 10; i++) await 时限事件循环();
+      assert.equal(取消记录.length, 1);
+      const 记 = e.记录(e.宿主);
+      assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), false, 场景 + "不得确认停止");
+      assert.equal(existsSync(join(记.路径, "admin", "stop.json")), false);
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1);
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+    } finally {
+      会话服务.flush = 原flush;
       t.mock.timers.reset();
       性能.mock.restore();
     }
