@@ -5254,3 +5254,430 @@ test("D7.1 未领取到期返修：同 ID 编辑正文或来源不得摘除，�
     }
   }
 });
+
+
+function 拦截刷新(e) {
+  const 会话服务 = e.ctx.get("sessions");
+  const 原flush = 会话服务.flush;
+  let 放行 = null;
+  const 调用 = [];
+  会话服务.flush = function (session) {
+    调用.push(session);
+    return new Promise(resolve => { 放行 = (值 = true) => resolve(值); });
+  };
+  return {
+    调用,
+    已开始: () => 调用.length > 0,
+    放行: (值 = true) => 放行?.(值),
+    还原: () => { 会话服务.flush = 原flush; },
+  };
+}
+
+test("D7.1 摘除后停止依据：flush 成功后原子保存，保留占位与提问保护", async t => {
+  const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+  let 假时 = 0;
+  const 性能 = t.mock.method(performance, "now", () => 假时);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const 取消记录 = [];
+  e.agent.cancel = (...参数) => { 取消记录.push(参数); };
+  const { 盒, 记录 } = 创建模拟收件箱({ nextTurn: [{ id: "keep-next" }], nextStep: [{ id: "keep-step" }] });
+  e.agent.inbox = 盒;
+  const 会话服务 = e.ctx.get("sessions");
+  const 原flush = 会话服务.flush;
+  const 刷新调用 = [];
+  try {
+    const 投递 = await 开始未领取投递(e, 盒);
+    会话服务.flush = function (session) {
+      刷新调用.push(session);
+      return 原flush.call(this, session);
+    };
+    假时 = 5000;
+    t.mock.timers.tick(5000);
+    assert.deepEqual(await 取结果(投递.结果P), { ok: false });
+    assert.deepEqual(记录.摘除, [投递.原消息.id]);
+    assert.equal(记录.清空, 0);
+    assert.equal(取消记录.length, 0);
+    assert.equal(刷新调用.length, 1, "摘除成功后调用一次 flush");
+    assert.equal(刷新调用[0], e.live);
+    assert.ok(盒.nextTurn.some(x => x.id === "keep-next"));
+    assert.ok(盒.nextStep.some(x => x.id === "keep-step"));
+    const 待 = e.宿主.待核查执行();
+    assert.equal(待.length, 1, "确认停止依据也保留占位");
+    assert.equal(e.宿主.核实结单(待[0]), false);
+    assert.equal(e.宿主.释放(e.ref), false);
+    assert.match(e.检查().reason, /待确认事项/);
+    const 记 = e.记录(e.宿主);
+    const 管理 = join(记.路径, "admin");
+    const 依据路径 = join(管理, "stop-basis.json");
+    assert.ok(existsSync(依据路径), "应保存内部停止依据");
+    const 依据 = JSON.parse(readFileSync(依据路径, "utf8"));
+    assert.equal(依据.编号, 记.id);
+    assert.equal(依据.执行ID, 记.id);
+    assert.equal(依据.执行生命周期, 记.读("恢复.json").life);
+    assert.equal(typeof 依据.执行生命周期, "string");
+    assert.equal(依据.消息ID, 投递.原消息.id);
+    assert.equal(依据.停止依据, "消息已摘除");
+    assert.equal(依据.消息已摘除, true);
+    assert.equal(依据.未开始执行, true);
+    assert.equal(依据.已领取, false);
+    assert.equal(依据.轮次, null);
+    assert.equal(依据.领取时间, null);
+    assert.ok(!existsSync(join(管理, "stop.json")), "不得提前写最终 stop.json");
+    const 状态 = JSON.parse(readFileSync(记.文件("状态.json"), "utf8"));
+    assert.equal(状态.状态, "执行中");
+    assert.equal(状态.阶段, "已投递");
+    assert.equal(状态.领取时间, null);
+    assert.equal(existsSync(记.文件("证据.json")), false);
+  } finally {
+    会话服务.flush = 原flush;
+    t.mock.timers.reset();
+    性能.mock.restore();
+  }
+});
+
+test("D7.1 摘除后停止依据：flush 失败、抛错或悬挂均不确认且迟到回调不补写", async t => {
+  for (const 模式 of ["返回false", "异步抛错", "同步抛错", "悬挂超时"]) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const 取消记录 = [];
+    e.agent.cancel = (...参数) => { 取消记录.push(参数); };
+    const { 盒, 记录 } = 创建模拟收件箱({ nextTurn: [{ id: "keep-next" }] });
+    e.agent.inbox = 盒;
+    let 刷新;
+    try {
+      const 投递 = await 开始未领取投递(e, 盒);
+      const 会话服务 = e.ctx.get("sessions");
+      const 原flush = 会话服务.flush;
+      if (模式 === "返回false") 会话服务.flush = async () => false;
+      else if (模式 === "异步抛错") 会话服务.flush = async () => { throw new Error("flush async boom"); };
+      else if (模式 === "同步抛错") 会话服务.flush = () => { throw new Error("flush sync boom"); };
+      else 刷新 = 拦截刷新(e);
+      try {
+        假时 = 5000;
+        t.mock.timers.tick(5000);
+        if (模式 === "悬挂超时") {
+          for (let i = 0; i < 30 && !刷新.已开始(); i++) await 时限事件循环();
+          assert.equal(刷新.已开始(), true, "摘除成功后应发起 flush");
+          assert.equal(投递.已结束(), false, "flush 悬挂期间本地等待尚未被无限阻塞判定");
+          假时 = 10000;
+          t.mock.timers.tick(5000);
+          assert.deepEqual(await 取结果(投递.结果P, "flush 悬挂应在有界等待后结束"), { ok: false });
+          assert.equal(刷新.调用.length, 1);
+          刷新.放行();
+          await 时限事件循环();
+        } else {
+          assert.deepEqual(await 取结果(投递.结果P, 模式 + "后未结束本地等待"), { ok: false });
+        }
+        assert.deepEqual(记录.摘除, [投递.原消息.id], "摘除本身已发生");
+        assert.equal(记录.清空, 0);
+        assert.equal(取消记录.length, 0);
+        const 记 = e.记录(e.宿主);
+        assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), false, 模式 + "不得确认停止");
+        assert.equal(existsSync(join(记.路径, "admin", "stop.json")), false);
+        assert.ok(记.读("状态.json").领取时间 === null);
+        const 待 = e.宿主.待核查执行();
+        assert.equal(待.length, 1);
+        assert.equal(e.宿主.核实结单(待[0]), false);
+        assert.equal(e.宿主.释放(e.ref), false);
+        assert.match(e.检查().reason, /待确认事项/);
+        assert.equal(existsSync(记.文件("证据.json")), false);
+      } finally {
+        if (刷新) 刷新.还原(); else 会话服务.flush = 原flush;
+      }
+    } finally {
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+test("D7.1 摘除后停止依据：flush 期间身份变化、消息重现或领取竞争时不确认", async t => {
+  for (const 场景 of ["代理替换", "会话替换", "原消息重现", "领取事件竞争", "状态领取竞争"]) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const 取消记录 = [];
+    e.agent.cancel = (...参数) => { 取消记录.push(参数); };
+    const { 盒, 记录 } = 创建模拟收件箱({ nextTurn: [{ id: "keep-next" }], nextStep: [{ id: "keep-step" }] });
+    e.agent.inbox = 盒;
+    let 刷新;
+    try {
+      const 投递 = await 开始未领取投递(e, 盒, { 加上轮次: true });
+      刷新 = 拦截刷新(e);
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      for (let i = 0; i < 30 && !刷新.已开始(); i++) await 时限事件循环();
+      assert.equal(刷新.已开始(), true);
+      if (场景 === "代理替换") {
+        e.代理登记.当前 = {
+          session: e.agent.session, status: "running", whenIdle: async () => {}, followup: () => {},
+          inbox: e.agent.inbox,
+        };
+      } else if (场景 === "会话替换") {
+        e.离开();
+        e.上线(e.rows[0].header);
+      } else if (场景 === "原消息重现") {
+        盒.nextStep.push(structuredClone(投递.原消息));
+      } else if (场景 === "领取事件竞争") {
+        e.发("user/message", { id: 投递.原消息.id });
+      } else {
+        const 状态路径 = e.记录(e.宿主).文件("状态.json");
+        const 状态 = JSON.parse(readFileSync(状态路径, "utf8"));
+        writeFileSync(状态路径, JSON.stringify({ ...状态, 阶段: "已领取", 领取时间: new Date().toISOString() }), "utf8");
+      }
+      刷新.放行();
+      assert.deepEqual(await 取结果(投递.结果P, 场景 + "后未结束本地等待"), { ok: false });
+      assert.deepEqual(记录.摘除, [投递.原消息.id]);
+      assert.equal(记录.清空, 0);
+      assert.equal(取消记录.length, 0);
+      const 记 = e.记录(e.宿主);
+      assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), false, 场景 + "不得确认停止");
+      assert.equal(existsSync(join(记.路径, "admin", "stop.json")), false);
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1);
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+    } finally {
+      if (刷新) 刷新.还原();
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+
+test("D7.1 摘除后停止依据返修：flush 回执按单调截止时刻判定", async t => {
+  for (const [名, 偏移, 应确认] of [
+    ["4999毫秒返回", 4999, true],
+    ["恰好5000毫秒", 5000, false],
+    ["5001毫秒返回", 5001, false],
+  ]) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒, 记录 } = 创建模拟收件箱({ nextTurn: [{ id: "keep-next" }] });
+    e.agent.inbox = 盒;
+    let 刷新;
+    try {
+      const 投递 = await 开始未领取投递(e, 盒);
+      刷新 = 拦截刷新(e);
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      for (let i = 0; i < 30 && !刷新.已开始(); i++) await 时限事件循环();
+      assert.equal(刷新.已开始(), true);
+      假时 = 5000 + 偏移;
+      刷新.放行(true);
+      assert.deepEqual(await 取结果(投递.结果P, 名 + "未结束本地等待"), { ok: false });
+      assert.deepEqual(记录.摘除, [投递.原消息.id]);
+      const 记 = e.记录(e.宿主);
+      const 依据路径 = join(记.路径, "admin", "stop-basis.json");
+      assert.equal(existsSync(依据路径), 应确认, 名 + "确认结果");
+      if (应确认) {
+        const 依据 = JSON.parse(readFileSync(依据路径, "utf8"));
+        assert.equal(依据.停止依据, "消息已摘除");
+        assert.equal(依据.未开始执行, true);
+      }
+      assert.equal(e.宿主.待核查执行().length, 1);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+    } finally {
+      if (刷新) 刷新.还原();
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+  for (const [名, 同步阻塞, 预期] of [
+    ["flush 调用本身跨过5000毫秒", 5000, false],
+    ["flush 同步阻塞5200毫秒", 5200, false],
+    ["flush 立即返回", 0, true],
+  ]) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒, 记录 } = 创建模拟收件箱();
+    e.agent.inbox = 盒;
+    const 会话服务 = e.ctx.get("sessions");
+    const 原flush = 会话服务.flush;
+    try {
+      const 投递 = await 开始未领取投递(e, 盒);
+      会话服务.flush = function () {
+        假时 += 同步阻塞;
+        return Promise.resolve(true);
+      };
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      assert.deepEqual(await 取结果(投递.结果P, 名 + "未结束本地等待"), { ok: false });
+      assert.deepEqual(记录.摘除, [投递.原消息.id]);
+      const 记 = e.记录(e.宿主);
+      assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), 预期, 名);
+    } finally {
+      会话服务.flush = 原flush;
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+  // 回执返回后、落盘前的复核跨过截止时刻。
+  {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒 } = 创建模拟收件箱();
+    e.agent.inbox = 盒;
+    let 刷新;
+    const 代理服务 = e.ctx.get("agents");
+    const 原get = 代理服务.get;
+    let 推进核验时钟 = false;
+    代理服务.get = function (id) {
+      if (推进核验时钟) { 推进核验时钟 = false; 假时 = 10000; }
+      return 原get.call(this, id);
+    };
+    try {
+      const 投递 = await 开始未领取投递(e, 盒);
+      刷新 = 拦截刷新(e);
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      for (let i = 0; i < 30 && !刷新.已开始(); i++) await 时限事件循环();
+      推进核验时钟 = true;
+      刷新.放行(true);
+      assert.deepEqual(await 取结果(投递.结果P), { ok: false });
+      const 记 = e.记录(e.宿主);
+      assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), false);
+      assert.equal(e.宿主.待核查执行().length, 1);
+      assert.match(e.检查().reason, /待确认事项/);
+    } finally {
+      代理服务.get = 原get;
+      if (刷新) 刷新.还原();
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+test("D7.1 摘除后停止依据返修：摘除后原消息短暂重现不得确认，无关消息变化不干扰", async t => {
+  for (const [名, 目标, 是否清除] of [
+    ["nextStep 重现后领取", "nextStep", true],
+    ["nextTurn 重现后再移除", "nextTurn", true],
+    ["nextTurn 重现后保留", "nextTurn", false],
+  ]) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒, 记录 } = 创建模拟收件箱({ nextTurn: [{ id: "keep-next" }], nextStep: [{ id: "keep-step" }] });
+    e.agent.inbox = 盒;
+    let 刷新;
+    try {
+      const 投递 = await 开始未领取投递(e, 盒);
+      刷新 = 拦截刷新(e);
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      for (let i = 0; i < 30 && !刷新.已开始(); i++) await 时限事件循环();
+      const 重现 = structuredClone(投递.原消息);
+      盒[目标].push(重现);
+      e.发("agent/inbox/spliced", { target: 目标 === "nextTurn" ? "next-turn" : "next-step", start: 盒[目标].length - 1, inserted: [重现] });
+      if (是否清除) {
+        盒[目标] = 盒[目标].filter(x => String(x?.id ?? "") !== 投递.原消息.id);
+        e.发("agent/inbox/spliced", { target: 目标 === "nextTurn" ? "next-turn" : "next-step", start: 0, removedCount: 1, inserted: [] });
+      } else {
+        // 仅事件提示重现，队列随后再被清理，仍不得确认。
+        盒[目标] = 盒[目标].filter(x => String(x?.id ?? "") !== 投递.原消息.id);
+        e.发("agent/inbox/spliced", { target: 目标 === "nextTurn" ? "next-turn" : "next-step", start: 0, removedCount: 1, inserted: [] });
+      }
+      刷新.放行(true);
+      assert.deepEqual(await 取结果(投递.结果P, 名 + "未结束本地等待"), { ok: false });
+      assert.deepEqual(记录.摘除, [投递.原消息.id]);
+      const 记 = e.记录(e.宿主);
+      assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), false, 名 + "不得确认停止");
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1);
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+    } finally {
+      if (刷新) 刷新.还原();
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+  // 无关消息插入和移除不阻止确认。
+  {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒 } = 创建模拟收件箱({ nextTurn: [{ id: "keep-next" }] });
+    e.agent.inbox = 盒;
+    let 刷新;
+    try {
+      const 投递 = await 开始未领取投递(e, 盒);
+      刷新 = 拦截刷新(e);
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      for (let i = 0; i < 30 && !刷新.已开始(); i++) await 时限事件循环();
+      const 无关 = { id: "other-message", role: "user", content: [{ type: "text", text: "无关" }], source: { kind: "user" } };
+      盒.nextTurn.push(无关);
+      e.发("agent/inbox/spliced", { target: "next-turn", start: 盒.nextTurn.length - 1, inserted: [无关] });
+      盒.nextTurn = 盒.nextTurn.filter(x => String(x?.id ?? "") !== "other-message");
+      e.发("agent/inbox/spliced", { target: "next-turn", start: 0, removedCount: 1, inserted: [] });
+      刷新.放行(true);
+      assert.deepEqual(await 取结果(投递.结果P), { ok: false });
+      const 记 = e.记录(e.宿主);
+      assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), true, "无关消息不应阻止确认");
+      assert.equal(e.宿主.待核查执行().length, 1);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+    } finally {
+      if (刷新) 刷新.还原();
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+test("D7.1 摘除返修：原消息仍在待领取时无关助手消息不阻止摘除", async t => {
+  for (const 场景 of ["截止前1毫秒", "截止时定时器未回调", "计时器与摘除微任务之间"]) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒, 记录 } = 创建模拟收件箱({ nextTurn: [{ id: "keep-next" }] });
+    e.agent.inbox = 盒;
+    try {
+      const 投递 = await 开始未领取投递(e, 盒);
+      if (场景 === "截止前1毫秒") {
+        假时 = 4999;
+        e.发("assistant/message", { turn: 4, message: { content: [{ type: "text", text: "无关助手" }] } });
+        await 时限事件循环();
+        假时 = 5000;
+        t.mock.timers.tick(5000);
+      } else if (场景 === "截止时定时器未回调") {
+        假时 = 5000;
+        e.发("assistant/message", { turn: 4, message: { content: [{ type: "text", text: "无关助手" }] } });
+      } else {
+        假时 = 5000;
+        t.mock.timers.tick(5000);
+        e.发("assistant/message", { turn: 4, message: { content: [{ type: "text", text: "无关助手" }] } });
+      }
+      assert.deepEqual(await 取结果(投递.结果P, 场景 + "未结束本地等待"), { ok: false });
+      assert.deepEqual(记录.摘除, [投递.原消息.id], 场景 + "应正常摘除");
+      const 记 = e.记录(e.宿主);
+      assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), true, 场景 + "应保存停止依据");
+      assert.ok(盒.nextTurn.some(x => x.id === "keep-next"));
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1);
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+    } finally {
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
