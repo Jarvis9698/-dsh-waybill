@@ -8886,7 +8886,9 @@ test("D7.2 单调时钟 899/900/901 秒，等待截止不结束任务，续等�
   const 命令 = { ...查, op: "wait", waitSeconds: 900 };
   assert.equal((await client.发(派)).state, "accepted");
   await 开始.promise;
-  const 起点 = performance.now();
+  // 只在整毫秒边界驱动模拟时钟。带小数的起点加减 900000 后向上取整可能多 1ms，
+  // 导致下面按精确毫秒拦截的模拟定时器漏接，实际任务并未提前结束。
+  const 起点 = Math.ceil(performance.now());
   let 现在 = 起点, 回调, 定时数 = 0;
   const 定时们 = [];
   const 时钟 = t.mock.method(performance, "now", () => 现在);
@@ -8999,7 +9001,7 @@ test("D8 首采摘要、中文跨页和按文件取证均来自原件，撤权�
     do {
       const cmd = { ...页, ...参数, offset };
       p = await client.发(cmd);
-      assert.equal(p.state, "page");
+      assert.equal(p.state, "page", `取证 ${cmd.part} 第 ${chunks.length + 1} 页，偏移 ${offset}，返回 ${p.state}`);
       assert.ok(Buffer.byteLength(JSON.stringify(p) + "\n") <= 16384);
       assert.deepEqual(await client.发(cmd), p);
       const chunk = Buffer.from(p.data, "base64");
