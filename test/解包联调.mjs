@@ -10,9 +10,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as 等待 } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
-import { 创建项目管理入口 } from "../lib/panel.js";
-import { 初始化占位库 } from "../lib/panel-reservations.js";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { 取管理站摘要, 取宿主登记表, 登记运行快照 } from "../lib/panel-host.js";
+import { 初始化个人面板 } from "../lib/panel-reservations.js";
 
 const 依赖 = 名 => pathToFileURL(join(process.env.DSH_RUNTIME_NODE_MODULES, "@deepseek-ai", 名, "lib/index.js")).href;
 const 加载 = 名 => import(依赖(名));
@@ -41,7 +41,8 @@ async function 启动(ctx, 树, agent, id) {
   ctx.provide("storageDomain", new DomainFacility(ctx, { backend: "memory" }));
   ctx.provide("fs", {});
   ctx.provide("sessionPersistence", { list: async () => [] });
-  ctx.provide("configEditor", { entries: () => [] });
+  const entries = [];
+  ctx.provide("configEditor", { entries: () => entries });
   ctx.provide("systemPrompt", { tools() {}, section() {}, getSectionOrder: () => 0 });
   ctx.provide("sessionController", { resolveAgent: async key => key === id ? { agent } : { error: "wrong target" } });
   ctx.plugin((await 加载("dsh-tools")).ToolsService);
@@ -80,14 +81,18 @@ async function 启动(ctx, 树, agent, id) {
   const owner = ctx.get("connection").createPeer({ principal: { kind: "owner" }, interactions: "answer" });
   hub.bindLogin(owner, { id: randomUUID(), kind: "browser", secure: false, loginAt: Date.now() });
   auth.register({ authenticate: () => owner });
-  return { origin, 停写 };
+  return { origin, 停写, entries };
 }
 
 // 按客户端每行 JSON 加一个 LF 计字节。只传入本次创建的端口与目录，绑定码只走标准输入。
 function 客户端(t, origin, 目录) {
-  const env = { ...process.env, DSH_WAYBILL_PORT: new URL(origin).port, DSH_WAYBILL_PROFILE: 目录 };
+  const 脚本 = fileURLToPath(包内("client/it_master.py"));
+  // 与本轮独立核对过的配套单文件对应。脚本更新时需复审来源和摘要。
+  assert.equal(createHash("sha256").update(readFileSync(脚本)).digest("hex"),
+    "d9c55e1d75acad1ef3be684aac878a2d26c1d51001fc97217752a9744a35f1f2");
+  const env = { ...process.env, DSH_WAYBILL_CLIENT: 脚本, DSH_WAYBILL_PORT: new URL(origin).port, DSH_WAYBILL_PROFILE: 目录 };
   function 运行(op, args = []) {
-    const p = spawn("python", ["-I", "-B", "it_master.py", op, "--json", ...args], {
+    const p = spawn("python", ["-I", "-B", env.DSH_WAYBILL_CLIENT, op, "--json", ...args], {
       env, cwd: 包内("client/"), windowsHide: true, stdio: ["pipe", "pipe", "ignore"], signal: t.signal,
     });
     p.stdin.on("error", () => p.kill());
@@ -120,16 +125,14 @@ function 客户端(t, origin, 目录) {
   return { 单次, 临时 };
 }
 
-test("解包联调：默认只读、路由交接、双客户端派单与撤权", { timeout: 120000 }, async t => {
+test("解包联调：同一包入口默认只读、显式启用、双客户端派单、撤权与重启保护", { timeout: 120000 }, async t => {
   const 根 = realpathSync.native(mkdtempSync(join(tmpdir(), "waybill-unpack-")));
   const 树 = join(根, "临时 工作树"), 目录 = join(根, "库"), 协调目录 = join(根, "coord"), 身份 = join(根, "client");
   const { Context } = await 加载("cordis");
   const ctx = new Context();
   const 收尾 = Promise.withResolvers(), 到达空闲检查 = Promise.withResolvers();
-  let 执行;
   t.after(async () => {
     收尾.resolve();
-    await 执行?.宿主.关闭();
     await ctx.fiber.dispose();
     rmSync(根, { recursive: true, force: true });
   });
@@ -154,21 +157,22 @@ test("解包联调：默认只读、路由交接、双客户端派单与撤权",
     },
     whenIdle() { 到达空闲检查.resolve(); return 收尾.promise; },
   };
-  const { origin, 停写 } = await 启动(ctx, 树, agent, id);
+  const { origin, 停写, entries } = await 启动(ctx, 树, agent, id);
   const { 单次, 临时 } = 客户端(t, origin, 身份);
   const headers = { Origin: origin, "Sec-Fetch-Site": "same-origin", "X-Waybill-Panel": "1", "Content-Type": "application/json" };
-  async function 请求(path, data) {
+  async function 请求(path, data, 预期 = 200) {
     const r = await fetch(origin + "/api/waybill/v1/" + path, {
       headers, signal: AbortSignal.timeout(10000), redirect: "error",
       ...data && { method: "POST", body: JSON.stringify(data) },
     });
-    assert.equal(r.status, 200, path);
+    assert.equal(r.status, 预期, path);
     return r.json();
   }
   const 能力 = async () => (await 请求("overview")).capabilities;
-  const { parseEntryYaml } = await 加载("cordis-plugin-include");
+  const { parseEntryYaml, applyEntryPatches } = await 加载("cordis-plugin-include");
   const patch = parseEntryYaml(readFileSync(包内(声明.dsh.bundle.patch), "utf8"));
-  const [行] = patch[0].insert;
+  const [行] = applyEntryPatches([], patch).data;
+  assert.equal(行.id, "waybill-panel");
   assert.equal(行.name, 声明.name);
   assert.deepEqual(行.config, { mode: "panel" });
   const hook = registerHooks({
@@ -185,23 +189,50 @@ test("解包联调：默认只读、路由交接、双客户端派单与撤权",
   assert.equal((await 单次("binding-open", null, null, 1)).state, "failed");
   assert.deepEqual(readdirSync(身份), []);
 
-  // 只交给内部入口所需的实际服务，不沿用其他测试的许可、审批或结单回调。
-  const 库 = { 目录, 库号: await 初始化占位库(目录) };
-  // 这个成员由测试临时提供。包自身只有上面的只读条目。
-  const 动态 = await 加载插件(ctx, {
-    name: "waybill-test-only",
-    inject: [...插件.inject, "webServer", "deviceHub", "connection", "configEditor", "sessionQuery",
-      "workingDirectory", "workspaceRegistry", "sessionProjections"],
-    async apply(站) {
-      const 入口 = 创建项目管理入口(站);
-      执行 = await 插件.启动执行宿主(站, 库, {
-        协调目录, connection: 站.get("connection"), 当前管理入口: 入口.当前管理入口,
-      });
-      入口.挂载(执行);
-    },
-  }, {});
-  assert.equal((await 能力()).dynamicBinding, false, "后加入的成员不能覆盖先到的只读路由");
+  assert.ok(!readdirSync(根).includes("库"));
   await 默认.dispose();
+  const config = await 初始化个人面板(目录, 协调目录);
+  await assert.rejects(初始化个人面板(目录, 协调目录));
+  const 宿主覆盖 = { id: 行.id, name: 行.name, config };
+  const 结果 = applyEntryPatches([], [...patch, ...parseEntryYaml(JSON.stringify([宿主覆盖]))]).data;
+  assert.equal(结果.length, 1);
+  assert.deepEqual(结果[0].config, config);
+  async function 等到(判断) {
+    for (let i = 0; i < 300 && !判断(); i++) await 等待(10);
+    assert.ok(判断(), 判断.toString());
+  }
+  async function 启用() {
+    const 实例 = await 加载插件(ctx, 插件, 结果[0].config);
+    await 等到(() => 取管理站摘要(ctx).有路由);
+    assert.equal(取管理站摘要(ctx).成员数, 1);
+    return 实例;
+  }
+  async function 退出(实例) {
+    await 实例.dispose();
+    await 等到(() => !取宿主登记表(ctx).个人入口 && !取管理站摘要(ctx).成员数);
+  }
+  const 首启 = await 启用();
+  assert.equal((await 能力()).invitationCodes, true);
+  await 退出(首启);
+  const 回退 = await 加载插件(ctx, 插件, 行.config);
+  assert.equal((await 能力()).dynamicBinding, false);
+  assert.equal((await 单次("handshake")).ok, true);
+  await 回退.dispose();
+  const 动态 = await 启用();
+  const 重复 = await 加载插件(ctx, 插件, config);
+  const 多余只读 = await 加载插件(ctx, 插件, 行.config);
+  assert.equal(取管理站摘要(ctx).成员数, 1);
+  await 多余只读.dispose();
+  await 重复.dispose();
+  const 旧队列 = { options: { name: 行.name, id: "old", config: { queueDir: 树, sessionId: "old", coordDir: 根 } } };
+  entries.push(旧队列);
+  assert.equal((await 能力()).coordinationConflict, true);
+  assert.equal((await 能力()).invitationCodes, false);
+  assert.equal((await 能力()).applicationApproval, false);
+  entries.pop();
+  const 撤 = 登记运行快照(ctx, "old", () => assert.fail(), { 会话: "old", 协调目录: 根 });
+  assert.equal((await 能力()).coordinationConflict, true);
+  撤();
   const 开放 = await 能力();
   for (const key of ["handshake", "dynamicBinding", "projectScope", "targetSelection", "invitationCodes", "applicationReview", "rebind"])
     assert.equal(开放[key], true, key);
@@ -211,6 +242,9 @@ test("解包联调：默认只读、路由交接、双客户端派单与撤权",
   assert.ok((await 请求("projects/decide", { reviewId: 预览.reviewId, decision: "approve" })).applied);
   const [目标] = (await 请求("targets/list", { choiceId: (await 项目()).targetsId })).items;
   const { selectionId } = await 请求("targets/preview", { choiceId: 目标.choiceId });
+  entries.push(旧队列);
+  await 请求("invitations/issue", { selectionId }, 503);
+  entries.pop();
   const 码 = await 请求("invitations/issue", { selectionId });
   const 已绑定 = async () => (await 请求("grants/list", {})).items;
   const 标记数 = async () => (await 请求("grants/indicators", {})).items.length;
@@ -218,6 +252,10 @@ test("解包联调：默认只读、路由交接、双客户端派单与撤权",
     const [申请] = (await 请求("invitations/list", {})).items;
     const 页 = await 请求("invitations/review", { reviewChoiceId: 申请.reviewChoiceId });
     assert.equal(页.clientId, clientId);
+    entries.push(旧队列);
+    await 请求("invitations/decide", { reviewId: 页.reviewId, decision: "approve" }, 503);
+    entries.pop();
+    assert.equal(await 标记数(), 0);
     assert.ok((await 请求("invitations/decide", { reviewId: 页.reviewId, decision: "approve" })).approved);
     assert.equal(await 标记数(), 1);
     assert.equal((await 已绑定())[0].callCount, 0);
@@ -264,6 +302,10 @@ test("解包联调：默认只读、路由交接、双客户端派单与撤权",
   t.diagnostic(JSON.stringify({ 经过, 摘要: 摘要.字节, 原件: 原件.length, 页数: 分页.length, 总计 }));
 
   const [{ actionId, rowId }] = (await 请求("grants/overview", {})).bound;
+  entries.push(旧队列);
+  await 请求("grants/rebind", { actionId, rowId }, 503);
+  entries.pop();
+  assert.equal(await 标记数(), 1);
   const 换绑 = await 请求("grants/rebind", { actionId, rowId });
   assert.equal(换绑.pendingCleanup, false);
   assert.equal(await 标记数(), 0);
@@ -298,7 +340,6 @@ test("解包联调：默认只读、路由交接、双客户端派单与撤权",
   assert.equal(异常摘要.delivery, null);
   assert.equal((await 调用(异常单)).state, "needs_review");
   assert.equal(投递, 3);
-  assert.equal(执行.宿主.待核查执行().length, 1);
   const [行B] = await 已绑定();
   await 请求("grants/revoke", { actionId: 行B.actionId });
   assert.equal(await 标记数(), 0);
@@ -306,11 +347,17 @@ test("解包联调：默认只读、路由交接、双客户端派单与撤权",
   assert.equal((await 调用({ op: "logout" })).state, "closed");
   assert.deepEqual(readdirSync(身份), []);
   assert.equal((await 问({ op: "logout" })).state, "closed");
-  assert.equal(执行.宿主.待核查执行().length, 1);
-  await 加载插件(ctx, 插件, 行.config);
+  assert.equal((await 能力()).pendingCleanup, true);
+  await 退出(动态);
+  await 启用();
   assert.equal((await 能力()).dynamicBinding, true);
-  await 动态.dispose();
-  await 执行.宿主.已关闭;
-  assert.equal((await 能力()).dynamicBinding, false);
-  assert.equal((await 单次("handshake")).ok, true);
+  assert.equal((await 能力()).pendingCleanup, true);
+  assert.deepEqual(await 已绑定(), []);
+  assert.match(ctx.get("tools").checkGuards({ name: "ask_user_question", agent }).reason, /待确认事项/);
+  const 重审 = await 请求("projects/preview", { choiceId: (await 项目()).choiceId, mode: "delivery", hours: 1 });
+  assert.ok((await 请求("projects/decide", { reviewId: 重审.reviewId, decision: "approve" })).applied);
+  const [遗留] = (await 请求("targets/list", { choiceId: (await 项目()).targetsId })).items;
+  assert.equal(遗留.blocked, "unfinished");
+  assert.equal(遗留.choiceId, undefined);
+  assert.equal(投递, 3);
 });

@@ -13,7 +13,7 @@ import { setTimeout as 等待 } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { 创建目标接入端, 创建目标许可源, 创建项目接入端 } from "../lib/panel-targets.js";
 import { 登记运行快照, 规范化路径 } from "../lib/panel-host.js";
-import { 初始化占位库 } from "../lib/panel-reservations.js";
+import { 初始化占位库, 初始化个人面板, 核对个人面板 } from "../lib/panel-reservations.js";
 import { 取协调器 } from "../lib/coordinator.js";
 
 function 模块地址(名) {
@@ -1859,6 +1859,94 @@ async function 管理站环境(t) {
   return { ...e, ...端, 记录: () => e.记录(端.宿主), web, hub, 设备, 入口, 挂载, 撤, owner, 连接, 登入, 切换: x => 当前 = x,
     origin, headers, 路径, 请求, 列表, 预览, 决定 };
 }
+
+test("F1 离线初始化只接受新目录，重开核对原路径与物理目录，不推断库号或混用消费者配置", async t => {
+  const 根 = realpathSync.native(mkdtempSync(join(tmpdir(), "wb-personal-")));
+  t.after(() => rmSync(根, { recursive: true, force: true }));
+  const 库 = join(根, "state"), 协调 = join(根, "coord");
+  await assert.rejects(初始化个人面板(库, 协调));
+  assert.equal(existsSync(库), false);
+  mkdirSync(协调);
+  await assert.rejects(初始化个人面板(join(协调, "nested"), 协调));
+  assert.deepEqual(readdirSync(协调), []);
+  const config = await 初始化个人面板(库, 协调);
+  assert.deepEqual(核对个人面板(config), { 目录: 库, 库号: config.storeId, 协调目录: 协调 });
+  await assert.rejects(初始化个人面板(库, 协调));
+  for (const patch of [{ mode: "panel" }, { storeId: randomUUID() }, { storeId: undefined }, { locationId: "" },
+    { coordDir: 根 }, { queueDir: 库 }, { sessionId: "other" }, { disableDynamicQuestions: false }]) {
+    assert.throws(() => 核对个人面板({ ...config, ...patch }));
+  }
+  fs.renameSync(协调, join(根, "old"));
+  mkdirSync(协调);
+  assert.throws(() => 核对个人面板(config));
+  assert.deepEqual(readdirSync(协调), []);
+});
+
+test("F1 入口遇到冲突、原库缺失、异库、独占失败不建库不挂载，恢复后仅一套管理路由", async t => {
+  const e = await 管理站环境(t);
+  const { ctx, 根, 协调目录 } = e;
+  e.撤();
+  await e.宿主.关闭();
+  const 插件 = await import("../lib/index.js");
+  const { 取宿主登记表, 取管理站摘要 } = await import("../lib/panel-host.js");
+  const state = join(根, "personal"), 路径 = join(state, "reservations.sqlite");
+  const config = await 初始化个人面板(state, 协调目录);
+  const 表 = 取宿主登记表(ctx);
+  async function 加载配置(配置) {
+    const 端 = ctx.plugin(插件, 配置);
+    for (let i = 0; i < 300 && 端.state !== 2; i++) await 等待(10);
+    assert.equal(端.state, 2);
+    return 端;
+  }
+  async function 拒绝(配置) {
+    const 端 = await 加载配置(配置);
+    await 等待(30);
+    assert.equal(取管理站摘要(ctx).成员数, 0);
+    assert.equal(表.个人入口, undefined);
+    assert.equal(表.快照们.size, 0);
+    await 端.dispose();
+  }
+  await 拒绝({ ...config, mode: "panel" });
+  const queueDir = join(根, "not-a-queue");
+  await 拒绝({ ...config, queueDir, sessionId: e.a });
+  assert.equal(existsSync(queueDir), false);
+  const 原 = join(根, "preserved.sqlite");
+  fs.renameSync(路径, 原);
+  await 拒绝(config);
+  assert.equal(existsSync(路径), false);
+  const 异库 = join(根, "other");
+  await 初始化占位库(异库);
+  fs.copyFileSync(join(异库, "reservations.sqlite"), 路径);
+  await 拒绝(config);
+  fs.unlinkSync(路径);
+  fs.renameSync(原, 路径);
+  const 锁 = new DatabaseSync(路径);
+  try {
+    锁.exec("BEGIN EXCLUSIVE");
+    await 拒绝(config);
+  } finally { 锁.close(); }
+  const 端 = await 加载配置(config);
+  for (let i = 0; i < 300 && !取管理站摘要(ctx).有路由; i++) await 等待(10);
+  assert.equal(取管理站摘要(ctx).成员数, 1);
+  assert.ok(await e.列表());
+  await e.web.dispose();
+  assert.equal(取管理站摘要(ctx).成员数, 0);
+  assert.ok(表.个人入口, "失去网服仍持有执行宿主");
+  const 争用 = new DatabaseSync(路径);
+  try { assert.throws(() => 争用.exec("BEGIN EXCLUSIVE"), /locked/); } finally { 争用.close(); }
+  const 假服 = ctx.provide("webServer", { host: "0.0.0.0", port: 80, protocol: "http:",
+    getOrigin: () => "http://127.0.0.1:80", register: () => assert.fail("非回环不能注册") });
+  await 等待(30);
+  assert.equal(取管理站摘要(ctx).成员数, 0);
+  假服();
+  await 启动测试网服(ctx, (await 加载("dsh-host-webserver")).WebServer);
+  for (let i = 0; i < 300 && !取管理站摘要(ctx).有路由; i++) await 等待(10);
+  assert.equal(取管理站摘要(ctx).成员数, 1);
+  await 端.dispose();
+  for (let i = 0; i < 300 && 表.个人入口; i++) await 等待(10);
+  assert.equal(表.个人入口, undefined);
+  assert.equal(取管理站摘要(ctx).成员数, 0);
+});
 
 test("D2 选择和确认共用期限，刷新绑定总表不换项目页，并发确认只应用一次", async t => {
   const { 请求, origin, cwd, 决定, 宿主, 列表 } = await 管理站环境(t);

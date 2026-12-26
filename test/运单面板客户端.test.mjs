@@ -70,8 +70,8 @@ const 假ctx = {
 const 处理器 = 面板.建面板处理器({ ctx: 假ctx, 包名: "dsh-waybill", 版本: 包版本,
   管理能力: () => ({ dynamicBinding: !!状态.动态, projectScope: !!状态.动态?.projects, targetSelection: !!状态.动态?.targets,
     invitationCodes: !!状态.动态?.invitations && !状态.动态?.仅取消, invitationCancelOnly: !!状态.动态?.仅取消,
-    applicationReview: !!状态.动态?.reviews,
-    applicationApproval: !!状态.动态?.reviews, rebind: !!状态.动态?.rebind }) });
+    applicationReview: !!状态.动态?.reviews, pendingCleanup: !!状态.动态?.待核查, coordinationConflict: !!状态.动态?.协调冲突,
+    applicationApproval: !!状态.动态?.reviews && !状态.动态?.协调冲突, rebind: !!状态.动态?.rebind }) });
 
 function 捕获调用(req) {
   return new Promise((resolve) => {
@@ -1458,7 +1458,7 @@ test("C3 使用说明：教程文案、握手指令与文档一致、复制不�
   await 点按钮("使用说明", "document.querySelector('.wb-root')");
   await 等待条件("!!window.__h.找弹窗('使用说明')", 3000, "使用说明弹窗");
   const 说明 = await 求值("window.__h.找弹窗('使用说明').innerText");
-  for (const 词 of ["握手", "绑定", "派单", "解绑", "换绑", "待确认事项", "始终禁止动态提问", "旧版文件队列", "规划中", "暂不可用", "权限审批"]) {
+  for (const 词 of ["握手", "绑定", "派单", "解绑", "换绑", "待确认事项", "始终禁止动态提问", "旧版文件队列", "当前入口只读", "暂不可用", "权限审批"]) {
     assert.ok(说明.includes(词), "教程应包含：" + 词);
   }
   const 文案 = await 求值("window.__h.找弹窗('使用说明').querySelector('textarea').value");
@@ -1517,7 +1517,7 @@ test("C5 旧版详情、配置查看、复制接入信息、旧版说明与新�
   await 点行标题("waybill-a");
   await 等待条件("!!window.__h.找弹窗('绑定详情') && window.__h.找弹窗('绑定详情').innerText.includes('绑定 ID')", 5000, "详情弹窗");
   const 详情文本 = await 求值("window.__h.找弹窗('绑定详情').innerText");
-  for (const 词 of ["旧版文件队列", "未验证", "调用次数", "动态提问", "已限制", "配置来源", "旧版静态配置", "查看配置（只读）", "复制队列路径", "复制接入信息", "复制不会派单", "规划", "后续版本"]) {
+  for (const 词 of ["旧版文件队列", "未验证", "调用次数", "动态提问", "已限制", "配置来源", "旧版静态配置", "查看配置（只读）", "复制队列路径", "复制接入信息", "复制不会派单", "按原流程处理停用", "动态解绑不会停用旧队列"]) {
     assert.ok(详情文本.includes(词), "详情应包含：" + 词);
   }
   assert.ok(详情文本.includes(甲配置.queueDir));
@@ -2695,6 +2695,20 @@ async function 打开审批(d) {
 function 审批请求(d) {
   return d.calls.filter(([op]) => op.startsWith("invitations/")).map(([op, body]) => [op, JSON.parse(body)]);
 }
+
+test("F1 待核查和协调冲突分别提示，禁止新增与批准但保留拒绝", async () => {
+  const d = 审批样本();
+  d.待核查 = d.协调冲突 = d.仅取消 = true;
+  await 打开动态页(d);
+  const 文本 = await 页面文本();
+  assert.ok(文本.includes("仍有对话待核查") && 文本.includes("协调目录未核对通过"));
+  assert.equal(await 求值("[...document.querySelectorAll('button')].find(b => b.textContent.includes('新增绑定')).disabled"), true);
+  await 打开审批(d);
+  assert.equal(await 求值("[...document.querySelectorAll('dialog button')].find(b => b.textContent === '确认绑定').disabled"), true);
+  await 点按钮("拒绝", "window.__h.找弹窗('核对绑定申请')");
+  await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('已拒绝该申请')");
+  assert.equal(审批请求(d).at(-1)[1].decision, "reject");
+});
 
 test("D5.2 主动打开申请：轮询不自动打开，展示核对信息，关闭不拒绝，确认绑定后可解绑", async () => {
   const d = 审批样本();
