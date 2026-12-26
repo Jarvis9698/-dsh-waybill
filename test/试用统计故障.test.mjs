@@ -424,24 +424,34 @@ test("U8 连续多次写盘失败 + 多次重启：去重键从未被错误提�
   await 用临时家(async (家) => {
     const 原open = fsmod.promises.open;
     for (let i = 0; i < 2; i++) {
+      const { 句柄: s, 警告 } = 建句柄(家);
+      let 命中 = false;
       fsmod.promises.open = async (路, flags, ...余) => {
-        if (String(路).endsWith(".jsonl") && String(flags).includes("+")) { const e = new Error("EIO"); e.code = "EIO"; throw e; }
+        if (String(路).endsWith(".jsonl") && String(flags).includes("+")) {
+          命中 = true;
+          throw Object.assign(new Error("EIO"), { code: "EIO" });
+        }
         return 原open(路, flags, ...余);
       };
       try {
-        const { 句柄: s } = 建句柄(家);
         s.确认环境();
         s.记录("终态", { 执行: "e", 去重: "终态|U8", 结果: "已完成" });
-        await 等(250);
+        // 初始化期间也会返回未启用，必须真正走到写入故障和停用通知。
+        const 止 = performance.now() + 4000;
+        while (!撞停用(警告) && performance.now() < 止) await 等(20);
+        assert.ok(命中, "本轮应在追加日文件时触发 EIO");
+        assert.equal(撞停用(警告), 1);
         assert.equal(s.是否启用(), false);
-      } finally { fsmod.promises.open = 原open; }
+        assert.equal(读统计行(家).length, 0);
+      } finally {
+        try { await s.关闭(); } finally { fsmod.promises.open = 原open; }
+      }
     }
     const { 句柄: s末 } = 建句柄(家);
     s末.确认环境();
     s末.记录("终态", { 执行: "e", 去重: "终态|U8", 结果: "已完成" });
-    const 行们 = await 等行(家, 1);
     await s末.关闭();
-    assert.equal(行们.length, 1);
+    assert.deepEqual(读统计行(家).map(x => x.event), ["终态"]);
   });
 });
 
