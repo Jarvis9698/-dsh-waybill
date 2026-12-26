@@ -1807,6 +1807,253 @@ test("D17 隔离网服仅在 fetch 拒绝临时端口时重新分配，其他错
   assert.equal(失败, 1);
 });
 
+// 真正的 ConfigEditor 锁、解析、原子写和失败恢复，Loader 的重组结果由临时条目模拟。
+async function 旧配置环境(t, 真加载 = false) {
+  const e = await 对话站环境(t);
+  const { Context } = await 加载("cordis");
+  const { ConfigEditor } = await 加载("dsh-config-editor");
+  const { 配置修订, 服务身份 } = await import("../lib/panel-host.js");
+  const dir = join(e.根, "profile"), home = join(e.根, "home"), patchPath = join(dir, "cordis.patch.yml");
+  const config = { sessionId: e.a, queueDir: join(e.根, "old"), adminDir: join(e.根, "admin"),
+    worktree: e.worktree, expectedBranch: "develop", coordDir: e.协调目录 };
+  for (const p of [dir, home, config.queueDir, config.adminDir, config.coordDir]) mkdirSync(p, { recursive: true });
+  writeFileSync(join(dir, "package.json"), "{}");
+  const id = "waybill-old";
+  const row = { id, name: "dsh-waybill", disabled: true, config };
+  const other = { id: "other", name: "unrelated", disabled: true, config: { keep: "keep" } };
+  const patch = [{ insert: [row, other] }];
+  const 原文 = JSON.stringify(patch);
+  writeFileSync(patchPath, 原文);
+  const entry = { id: "include:" + id, options: row, disabled: true,
+    parent: { tree: { ctx: { fiber: { entry: { id: "include" } } } } } };
+  e.entries.push(entry);
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  if (真加载) {
+    const { Loader } = await 加载("cordis-plugin-loader");
+    const { mountRootInclude } = await 加载("dsh-app-boot");
+    const base = join(dir, "cordis.yml");
+    writeFileSync(base, "[]\n");
+    await root.plugin(Loader, { baseUrl: pathToFileURL(dir + "/").href });
+    await mountRootInclude(root, base, structuredClone(patch));
+  } else root.provide("loader", { entries: () => e.entries });
+  root.provide("profileContext", { dir, home, patchPath, installAnchor: dir, overlayPaths: [] });
+  root.plugin(ConfigEditor);
+  for (let i = 0; i < 100 && !root.get("configEditor"); i++) await 等待(10);
+  const ce = 服务身份(root.get("configEditor"));
+  const 控制 = {};
+  if (!真加载) ce.reconcile = async patches => {
+    const 存在 = patches.some(x => x.insert?.some(y => y.id === id));
+    e.entries.splice(0, e.entries.length, ...(存在 ? [entry] : []));
+    if (!存在 && 控制.拒绝) throw new Error("模拟重组失败");
+  };
+  const 编辑 = e.服务.configEditor;
+  for (const k of ["entries", "load", "configuration", "exclusive", "synchronize", "commit"]) 编辑[k] = ce[k].bind(ce);
+  编辑.documentPath = patchPath;
+  const 发 = (op, x, opt) => e.请求(op, x, opt, e.origin + "/api/waybill/v1/legacy/");
+  const 参数 = { target: id, revision: 配置修订(config) };
+  assert.notEqual((await 发("preview", 参数)).status, 200, "普通挂载不开放维护");
+  e.撤();
+  const 撤 = e.入口.挂载({ 管理: e.m, 宿主: e.宿主, 旧配置维护目录: e.协调目录 });
+  t.after(撤);
+  const 预览 = async () => {
+    const r = await 发("preview", 参数);
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual(r.data, { ...参数, ok: true, reviewId: r.data.reviewId });
+    return { reviewId: r.data.reviewId, confirmed: true };
+  };
+  return { ...e, 撤, 发, 预览, 参数, entry, row, other, 编辑, ce, 控制, patchPath, 原文, config, home,
+    协调: 取协调器(config.coordDir), 会话键: "session:" + e.a, 工作树键: "worktree:" + 规范化路径(e.worktree) };
+}
+
+test("UI3 插件默认入口拒绝写入，个人入口仅对本机登录提供旧配置维护，移除唯一插入项", async t => {
+  const e = await 旧配置环境(t, true);
+  e.撤();
+  await e.宿主.关闭();
+  const 插件 = await import("../lib/index.js");
+  const { 取管理站摘要 } = await import("../lib/panel-host.js");
+  const 上线 = async config => {
+    const 端 = e.ctx.plugin(插件, config);
+    for (let i = 0; i < 300 && !取管理站摘要(e.ctx).有路由; i++) await 等待(10);
+    assert.equal(取管理站摘要(e.ctx).成员数, 1);
+    return 端;
+  };
+  const 查询 = async () => (await (await fetch(e.origin + "/api/waybill/v1/overview",
+    { headers: { "Sec-Fetch-Site": "same-origin" } })).json()).capabilities;
+  const 只读 = await 上线({ mode: "panel" });
+  assert.equal((await 查询()).legacyRemoval, undefined);
+  assert.notEqual((await e.发("preview", e.参数)).status, 200);
+  assert.equal(readFileSync(e.patchPath, "utf8"), e.原文);
+  await 只读.dispose();
+  writeFileSync(e.patchPath, JSON.stringify([{ insert: [e.row] }, { insert: [e.other] }]));
+  const 个人 = await 上线(await 初始化个人面板(join(e.根, "personal"), e.协调目录));
+  try {
+    assert.equal((await 查询()).legacyRemoval, true);
+    const x = await e.预览();
+    const r = await e.发("remove", x);
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual(e.ce.load().profile.patches, [{ insert: [e.other] }]);
+    assert.equal((await 查询()).legacyRemoval, true);
+  } finally { await 个人.dispose(); }
+});
+
+test("UI3 真实 Loader、Include 和 ConfigEditor 热重组后目标解除旧占位，仍须重新授权", async t => {
+  const e = await 旧配置环境(t, true);
+  await e.授权项目();
+  const 选择项 = async () => (await e.列对话((await e.列表()).targetsId)).find(x => x.sessionShort === "aaaaaaaa");
+  assert.equal((await 选择项()).blocked, "legacy");
+  const x = await e.预览();
+  const r = await e.发("remove", x);
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual(e.ce.load().profile.patches, [{ insert: [e.other] }]);
+  assert.deepEqual(e.ce.entries().map(x => x.options.id), ["other"]);
+  assert.ok((await 选择项()).choiceId);
+  assert.equal(e.宿主.占用目标().size, 0);
+});
+
+test("UI3 当前登录只能移除复核过的停用配置，保留其他条目并重新检查目标", async t => {
+  const e = await 旧配置环境(t);
+  const x = await e.预览();
+  assert.equal(readFileSync(e.patchPath, "utf8"), e.原文);
+  assert.equal((await e.发("remove", { ...x, id: e.row.id })).status, 400);
+  assert.equal((await e.发("remove", { ...x, confirmed: false })).status, 400);
+  e.切换(e.登入());
+  assert.equal((await e.发("remove", x)).status, 409);
+  e.切换(e.owner);
+  const 成功 = await e.发("remove", x);
+  assert.equal(成功.status, 200, 成功.text);
+  assert.deepEqual(成功.data, { ok: true, removed: true, reviewId: x.reviewId });
+  assert.deepEqual(e.ce.load().profile.patches, [{ insert: [e.other] }]);
+  assert.equal(e.entries.length, 0);
+  assert.equal((await e.发("remove", x)).status, 409);
+  for (const p of [e.config.adminDir, e.config.queueDir]) assert.deepEqual(readdirSync(p), []);
+});
+
+test("UI3 拒绝覆盖层、活动条目、待核查文件与关联锁，保留无关锁且不读取运行快照", async t => {
+  const e = await 旧配置环境(t);
+  const 拒绝 = async (reason) => {
+    const r = await e.发("preview", e.参数);
+    assert.deepEqual(r.data, { ok: false, reason });
+  };
+  const home = join(e.home, "cordis.patch.yml");
+  writeFileSync(home, JSON.stringify([{ id: e.row.id, disabled: true }]));
+  await 拒绝("legacy_source");
+  fs.unlinkSync(home);
+  writeFileSync(e.patchPath, JSON.stringify([{ insert: [e.row] }, { id: e.row.id, disabled: true }]));
+  await 拒绝("legacy_source");
+  writeFileSync(e.patchPath, e.原文);
+  e.entry.disabled = false;
+  await 拒绝("legacy_changed");
+  e.entry.disabled = true;
+  e.entry.fiber = { state: 2 };
+  await 拒绝("legacy_changed");
+  delete e.entry.fiber;
+  for (const p of [e.config.queueDir, e.config.adminDir]) {
+    const 文件 = join(p, "未完成-请求.json");
+    writeFileSync(文件, "保留内容");
+    await 拒绝("legacy_files");
+    assert.equal(readFileSync(文件, "utf8"), "保留内容");
+    fs.unlinkSync(文件);
+  }
+  const q = 规范化路径(e.config.queueDir);
+  let 次数 = 0;
+  const 注销 = 登记运行快照(e.ctx, q, () => { 次数++; }, { 会话: e.a });
+  await 拒绝("legacy_busy");
+  assert.equal(次数, 0);
+  注销();
+  mkdirSync(e.协调.锁目录, { recursive: true });
+  for (const 键 of ["consumer:" + q, "recover:" + q, e.会话键, e.工作树键]) {
+    const 锁 = e.协调.原子锁文件(键);
+    writeFileSync(锁, "不可解析的锁");
+    await 拒绝("legacy_busy");
+    assert.equal(readFileSync(锁, "utf8"), "不可解析的锁");
+    fs.unlinkSync(锁);
+  }
+  const 其他锁 = e.协调.原子锁文件("consumer:unrelated");
+  writeFileSync(其他锁, "无关");
+  const x = await e.预览();
+  assert.equal((await e.发("remove", x)).status, 200);
+  assert.equal(readFileSync(其他锁, "utf8"), "无关");
+});
+
+test("UI3 拿锁前后和提交瞬间复核，重放、跨站、同 ID 替换、并发配置变更与新增请求不能误删", async t => {
+  const e = await 旧配置环境(t);
+  const x = await e.预览();
+  assert.equal((await e.发("remove", x, { headers: { ...e.headers, Origin: "https://example.invalid" } })).status, 403);
+  const y = await e.预览();
+  assert.equal((await e.发("remove", x)).status, 409);
+  e.entries[0] = { ...e.entry };
+  assert.equal((await e.发("remove", y)).status, 409);
+  e.entries[0] = e.entry;
+  const 原 = e.编辑.exclusive;
+  e.编辑.exclusive = run => 原(async () => {
+    writeFileSync(e.patchPath, e.原文 + "\n");
+    await run();
+  });
+  const z = await e.预览();
+  assert.equal((await e.发("remove", z)).status, 409);
+  assert.equal(readFileSync(e.patchPath, "utf8"), e.原文 + "\n");
+  e.编辑.exclusive = 原;
+  const 提交 = e.编辑.commit;
+  const 请求 = join(e.config.queueDir, "新任务-请求.json");
+  e.编辑.commit = (before, expected, rewrite) => 提交(before, expected, (...参数) => {
+    writeFileSync(请求, "{}");
+    return rewrite(...参数);
+  });
+  const r = await e.发("remove", await e.预览());
+  assert.equal(r.data.reason, "legacy_files");
+  assert.equal(readFileSync(请求, "utf8"), "{}");
+  assert.equal(readFileSync(e.patchPath, "utf8"), e.原文 + "\n");
+});
+
+test("UI3 重组失败恢复原文件，不误报移除成功，旧凭据不可再次提交", async t => {
+  const e = await 旧配置环境(t);
+  const x = await e.预览();
+  e.控制.拒绝 = true;
+  const r = await e.发("remove", x);
+  assert.deepEqual(r.data, { ok: false, reason: "legacy_uncertain" });
+  assert.equal(readFileSync(e.patchPath, "utf8"), e.原文);
+  assert.deepEqual(e.entries, [e.entry]);
+  e.控制.拒绝 = false;
+  assert.equal((await e.发("remove", x)).status, 409);
+  assert.equal(readFileSync(e.patchPath, "utf8"), e.原文);
+});
+
+test("UI3 复核超过 60 秒、宿主写锁内失去登录或编辑能力不完整均拒绝写入", async t => {
+  const e = await 旧配置环境(t);
+  const 提交 = e.编辑.commit;
+  e.编辑.commit = undefined;
+  assert.equal((await e.发("preview", e.参数)).status, 409);
+  e.编辑.commit = 提交;
+  const x = await e.预览();
+  const 原时 = performance.now.bind(performance);
+  const 时钟 = t.mock.method(performance, "now", () => 原时() + 61000);
+  try { assert.equal((await e.发("remove", x)).status, 409); }
+  finally { 时钟.mock.restore(); }
+  const y = await e.预览();
+  const 锁 = e.编辑.exclusive;
+  e.编辑.exclusive = run => 锁(async () => {
+    e.设备.peers.get(e.owner).ended.abort();
+    await run();
+  });
+  assert.equal((await e.发("remove", y)).status, 403);
+  assert.equal(readFileSync(e.patchPath, "utf8"), e.原文);
+});
+
+test("UI3 写后仍有运行登记时不宣布目标已释放，也不自动重新写回配置", async t => {
+  const e = await 旧配置环境(t);
+  const x = await e.预览();
+  const 提交 = e.编辑.commit;
+  e.编辑.commit = async (...args) => {
+    await 提交(...args);
+    t.after(登记运行快照(e.ctx, "another", () => assert.fail("不读取快照"), { 会话: e.a }));
+  };
+  const r = await e.发("remove", x);
+  assert.deepEqual(r.data, { ok: false, reason: "legacy_uncertain" });
+  assert.deepEqual(e.ce.load().profile.patches, [{ insert: [e.other] }]);
+  assert.equal((await e.发("remove", x)).status, 409);
+});
+
 async function 管理站环境(t) {
   const e = await 规则环境(t);
   const { ctx, 打开 } = e;

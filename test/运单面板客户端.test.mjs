@@ -69,6 +69,7 @@ const 假ctx = {
 };
 const 处理器 = 面板.建面板处理器({ ctx: 假ctx, 包名: "dsh-waybill", 版本: 包版本,
   管理能力: () => ({ dynamicBinding: !!状态.动态, projectScope: !!状态.动态?.projects, targetSelection: !!状态.动态?.targets,
+    legacyRemoval: !!状态.动态?.legacy,
     invitationCodes: !!状态.动态?.invitations && !状态.动态?.仅取消, invitationCancelOnly: !!状态.动态?.仅取消,
     applicationReview: !!状态.动态?.reviews, pendingCleanup: !!状态.动态?.待核查, coordinationConflict: !!状态.动态?.协调冲突,
     applicationApproval: !!状态.动态?.reviews && !状态.动态?.协调冲突, rebind: !!状态.动态?.rebind }) });
@@ -238,7 +239,7 @@ const 服务器 = createServer(async (req, res) => {
     if (u.pathname === "/plugin/client.js") { res.setHeader("content-type", "text/javascript; charset=utf-8"); res.end(readFileSync(join(仓库根, "lib", "client.js"), "utf8")); return; }
     if (u.pathname.indexOf("/dsh-ui-react/") === 0) { res.setHeader("content-type", "text/javascript; charset=utf-8"); res.end(readFileSync(join(uiReact目录, u.pathname.slice("/dsh-ui-react/".length)), "utf8")); return; }
     if (u.pathname.indexOf("/theme/") === 0) { res.setHeader("content-type", "text/css; charset=utf-8"); res.end(readFileSync(join(主题目录, u.pathname.slice("/theme/".length)), "utf8")); return; }
-    if (状态.动态 && /^\/api\/waybill\/v1\/(grants|projects|targets|invitations)\//.test(u.pathname)) {
+    if (状态.动态 && /^\/api\/waybill\/v1\/(grants|projects|targets|invitations|legacy)\//.test(u.pathname)) {
       const d = 状态.动态;
       let body = "";
       for await (const b of req) body += b;
@@ -251,7 +252,7 @@ const 服务器 = createServer(async (req, res) => {
         return;
       }
       let 响应;
-      if (["projects", "targets", "invitations"].includes(区)) 响应 = d[区](op, JSON.parse(body));
+      if (["projects", "targets", "invitations", "legacy"].includes(区)) 响应 = d[区](op, JSON.parse(body));
       else if (op === "indicators" && typeof d.indicators === "function") 响应 = d.indicators(JSON.parse(body), d);
       else 响应 = d.respond(op);
       const [status, data, delay] = 响应;
@@ -1229,6 +1230,92 @@ test("E1 不能确认换绑时不展示原码、不自动重试，也不能用�
     if (d.code) assert.equal(await 求值("document.body.innerHTML.includes(" + JSON.stringify(d.code) + ")"), false);
     assert.doesNotMatch(await 页面文本(), /撤销并尝试生成新码/);
   }
+});
+
+test("UI3 维护入口复核、取消、二次确认、防重和刷新，保留活动配置", async () => {
+  const d = 动态样本(), 调用 = [];
+  const id = "old-id";
+  d.legacy = (op, x) => {
+    调用.push([op, x]);
+    if (op === "preview") return [200, { ok: true, ...x, reviewId: d.reviewId = crypto.randomUUID() }];
+    状态.条目们 = 状态.条目们.filter(e => e.options.id !== id);
+    return [200, { ok: true, removed: true, reviewId: x.reviewId }, 150];
+  };
+  await 打开页({ 动态: d, 条目们: [条目(id, 甲配置, { disabled: true }), 条目("active", 乙配置)] });
+  await 等待列表();
+  await 点行标题("active");
+  await 等待条件("!!document.querySelector('dialog .wb-advanced')");
+  assert.doesNotMatch(await 页面文本(), /移除旧配置/);
+  await 点按钮("关闭", "document.querySelector('dialog')");
+  await 点行标题(id);
+  await 等待详情按钮("移除旧配置");
+  assert.equal(调用.length, 0);
+  await 求值("document.body.setAttribute('data-ds-dark-theme','1')");
+  await 截图("UI3-detail-dark.png");
+  await 点按钮("移除旧配置");
+  await 等待条件("!!document.querySelector('dialog input[type=checkbox]')");
+  assert.equal(await 求值("document.querySelector('dialog .wb-danger').disabled"), true);
+  const 文字 = await 求值("document.querySelector('dialog').innerText");
+  for (const 值 of [id, 甲配置.sessionId, 甲配置.queueDir, "保留 DSH 对话", "不会自动绑定"]) assert.ok(文字.includes(值), 值);
+  await 截图("UI3-confirm.png");
+  assert.equal(await 求值("document.activeElement === document.querySelector('dialog h2')"), true);
+  await 鼠标点击(8, 8);
+  await 等待条件("!document.querySelector('dialog')");
+  assert.equal(调用.length, 1);
+  await 点行标题(id);
+  await 等待详情按钮("移除旧配置");
+  await 点按钮("移除旧配置");
+  await 等待条件("!!document.querySelector('dialog input[type=checkbox]')");
+  await 点按钮("取消", "document.querySelector('dialog')");
+  await 等待详情按钮("移除旧配置");
+  assert.equal(调用.length, 2);
+  await 点按钮("移除旧配置");
+  await 等待条件("!!document.querySelector('dialog input[type=checkbox]')");
+  await 求值("document.querySelector('dialog input').click()");
+  await 等待条件("!document.querySelector('dialog .wb-danger').disabled");
+  await 求值("var b=document.querySelector('dialog .wb-danger');b.click();b.click()");
+  await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('已移除旧配置')");
+  assert.deepEqual(调用.map(x => x[0]), ["preview", "preview", "preview", "remove"]);
+  assert.deepEqual(调用.at(-1)[1], { reviewId: d.reviewId, confirmed: true });
+  await 等待条件("!window.__h.行('old-id') && !!window.__h.行('active')");
+});
+
+test("UI3 拒绝时不提交，失去能力关闭确认，结果不明不伪报成功也不重试", async () => {
+  const d = 动态样本();
+  let 提交 = 0, 失败 = true;
+  const 处理 = (op, x) => {
+    if (op === "preview") return 失败 ? [409, { ok: false, reason: "legacy_files" }] :
+      [200, { ok: true, ...x, reviewId: crypto.randomUUID() }];
+    提交++;
+    return [200, { ok: true, removed: true, reviewId: crypto.randomUUID() }];
+  };
+  d.legacy = 处理;
+  await 打开页({ 动态: d, 条目们: [条目("old-id", 甲配置, { disabled: true })] });
+  await 等待列表();
+  await 点行标题("old-id");
+  await 等待详情按钮("移除旧配置");
+  await 点按钮("移除旧配置");
+  await 等待条件("document.querySelector('dialog').innerText.includes('请勿清空目录')");
+  失败 = false;
+  await 点按钮("移除旧配置");
+  await 等待条件("!!document.querySelector('dialog input')");
+  d.legacy = null;
+  await 点按钮("刷新");
+  await 等待条件("!document.querySelector('dialog')");
+  assert.equal(提交, 0);
+  d.legacy = 处理;
+  await 点按钮("刷新");
+  await 等待条件("document.querySelector('.wb-header button').disabled === false && !document.body.innerText.includes('刷新中')");
+  await 点行标题("old-id");
+  await 等待详情按钮("移除旧配置");
+  await 点按钮("移除旧配置");
+  await 等待条件("!!document.querySelector('dialog input')");
+  await 求值("document.querySelector('dialog input').click()");
+  await 点按钮("确认移除");
+  await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('未能确认移除结果')");
+  await 等待条件("!!window.__h.行('old-id')");
+  assert.doesNotMatch(await 页面文本(), /已移除旧配置/);
+  assert.equal(提交, 1);
 });
 
 function 动态样本() {
