@@ -448,7 +448,7 @@ def _公开帮助对象(topic):
             "optional": True,
             "hardLimit": False,
             "summary": "以下是可选建议，不是强制限制，不增加强制限制，也不增加字数或任务数量限制。",
-            "guidance": "获得派单授权后，建议由你保留完整计划，每次只交给 DSH 一个能独立验收的目标。带上本步必要的上下文、操作边界、验证方法和停止条件。验收后按结果和授权范围决定下一步。相关改动和测试可以同单交付；需要一起验证的改动可以合并，无需按文件数或字数硬拆。",
+            "guidance": "获得派单授权后，建议由你保留完整计划，每次只交给 DSH 一个能独立验收的目标。带上本步必要的上下文、操作边界、验证方法和停止条件。验收后按结果和授权范围决定下一步。相关改动和测试可以同单交付；需要一起验证的改动可以合并，无需按文件数或字数硬拆。配套动态开发版可用 wait 等待已派任务。wait_elapsed 仅代表本次等待截止，沿用原申请号和任务号续等。遇到断线或失权先核查，禁止自动重派。",
             "example": "本单只要求「解绑后清除旧信息，迟到的响应也不能让旧信息重新出现。补充并运行回归测试，报告结果后停止。」列表布局可以另派。",
             "optionalTip": _可选拆单建议,
             "next": "下一步：查看 help handshake 了解握手与授权边界，或运行 help 返回首页。",
@@ -886,17 +886,23 @@ def _绑定命令(raw):
     x = json.loads(raw.decode("utf-8"), object_pairs_hook=_握手读无重复对象)
     if not isinstance(x, dict) or (x.get("op") != "dispatch" and len(raw) > 512):
         raise ValueError()
-    if x.get("op") in ("dispatch", "task"):
+    if x.get("op") in ("dispatch", "task", "wait"):
         if not all(isinstance(x.get(k), str) and _绑定编号.fullmatch(x[k]) for k in ("requestId", "taskId")):
             raise ValueError()
         if x["op"] == "dispatch":
             正文 = x.pop("text", None)
             if not isinstance(正文, str) or not 正文.strip() or "\0" in 正文 or len(正文.encode()) > 16384:
                 raise ValueError()
+        if x["op"] == "wait":
+            秒 = x.pop("waitSeconds", 900)
+            if type(秒) is not int or not 0 <= 秒 <= 28800:
+                raise ValueError()
         if set(x) != {"op", "requestId", "taskId"}:
             raise ValueError()
         if x["op"] == "dispatch":
             x["body"] = base64.urlsafe_b64encode(正文.encode()).rstrip(b"=").decode("ascii")
+        if x["op"] == "wait":
+            x["waitSeconds"] = 秒
         return x
     if x == {"op": "logout"}:
         return x
@@ -914,15 +920,21 @@ def _绑定结果(命令, x):
         raise ValueError()
     状态 = x.get("state")
     op = 命令["op"]
-    if x == {"state": "unavailable"} and op in ("apply", "status", "dispatch", "task"):
+    if x == {"state": "unavailable"} and op in ("apply", "status", "dispatch", "task", "wait"):
         return x
     if x == {"state": "limit"} and op in ("apply", "dispatch"):
         return x
     if op == "dispatch" and x == {"state": "conflict"}:
         return x
-    if op in ("dispatch", "task") and set(x) == {"state", "taskId"} and x["taskId"] == 命令["taskId"]:
-        if 状态 in ("accepted", "running", "completed", "failed", "interrupted", "not_sent", "needs_review"):
+    if op in ("dispatch", "task", "wait") and x.get("taskId") == 命令["taskId"]:
+        if (op == "wait" and 状态 == "wait_elapsed" and set(x) == {"state", "taskId", "progress", "canResume"}
+                and x["progress"] in ("accepted", "running") and x["canResume"] is True):
             return x
+        if set(x) == {"state", "taskId"}:
+            if op != "wait" and 状态 in ("accepted", "running"):
+                return x
+            if 状态 in ("completed", "failed", "interrupted", "timeout", "expired_unclaimed", "not_sent", "needs_review"):
+                return x
     if op == "logout" and x == {"state": "closed"}:
         return x
     if op == "apply" and 状态 == "pending" and isinstance(x.get("requestId"), str) and _绑定编号.fullmatch(x["requestId"]):
@@ -1049,7 +1061,9 @@ def _绑定会话入口(args, 模式="binding-session"):
                 _检查绑定身份(身份, 登记)
 
             def 请求(命令):
-                读取器.截止 = time.monotonic() + 5
+                # 只给有界等待增加接收预算，发送、握手和旧命令仍用原时限。
+                等待秒 = 命令["waitSeconds"] if 命令.get("op") == "wait" else 0
+                读取器.截止 = time.monotonic() + 5 + 等待秒
                 s.settimeout(5)
                 数据 = json.dumps({**命令, "credential": 身份["credential"]}, separators=(",", ":"))
                 s.sendall(数据.encode("ascii") + b"\n")

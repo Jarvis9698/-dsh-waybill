@@ -917,7 +917,7 @@ class D19绑定管道测试(unittest.TestCase):
         self.assertEqual(len(正文.encode()), 16384)
         派 = dict(查, op="dispatch", text=正文)
         答复 = [dict(state=state, taskId=self.客户) for state in
-              ("accepted", "running", "completed", "failed", "interrupted", "needs_review", "not_sent")]
+              ("accepted", "running", "completed", "failed", "interrupted", "timeout", "expired_unclaimed", "needs_review", "not_sent")]
         s = self.服务(答复)
         rc, 输出 = self.运行(s, json.dumps(派, ensure_ascii=False).encode() + b"\n" +
                          (json.dumps(查).encode() + b"\n") * (len(答复) - 1))
@@ -926,6 +926,41 @@ class D19绑定管道测试(unittest.TestCase):
         self.assertEqual(s.请求们[2], dict(查, op="dispatch", credential=self.密钥,
                                        body=base64.urlsafe_b64encode(正文.encode()).decode().rstrip("=")))
         self.assertEqual(s.请求们[3:], [dict(查, credential=self.密钥)] * (len(答复) - 1))
+
+    def test_D71_原号派单及查询到期均能继续使用连接(self):
+        查 = dict(op="task", requestId=self.申请, taskId=self.客户)
+        派 = dict(查, op="dispatch", text="private")
+        for 状态 in ("timeout", "expired_unclaimed"):
+            答复 = [dict(state=状态, taskId=self.客户)] * 2 + [dict(state="closed")]
+            服务 = self.服务(答复)
+            码, 输出 = self.运行(服务, b"".join(json.dumps(x).encode() + b"\n" for x in [派, 查, dict(op="logout")]))
+            self.assertEqual((码, 输出[1:]), (0, 答复))
+            self.assertEqual(服务.连接数, 1)
+
+    def test_D72_等待截止后用同号续取(self):
+        等 = dict(op="wait", requestId=self.申请, taskId=self.客户)
+        答 = [dict(state="wait_elapsed", taskId=self.客户, progress="running", canResume=True),
+             dict(state="timeout", taskId=self.客户), dict(state="closed")]
+        服务 = self.服务(答)
+        输入 = [等, dict(等, waitSeconds=28800), dict(op="logout")]
+        rc, 输出 = self.运行(服务, b"".join(json.dumps(x).encode() + b"\n" for x in 输入))
+        self.assertEqual((rc, 输出[1:]), (0, 答))
+        self.assertEqual([x["op"] for x in 服务.请求们[1:]], ["ready", "wait", "wait", "logout"])
+        self.assertEqual([x["waitSeconds"] for x in 服务.请求们[2:4]], [900, 28800])
+
+    def test_D72_等待白名单拒绝非法请求和错配回执(self):
+        等 = dict(op="wait", requestId=self.申请, taskId=self.客户)
+        for n in [0, 899, 900, 901, 1199, 1200, 1201, 4340, 28800]:
+            x = dict(等, waitSeconds=n)
+            self.assertEqual(it_master._绑定命令(json.dumps(x).encode() + b"\n"), x)
+        for n in [True, 0.5, -1, "1", None, 28801]:
+            with self.assertRaises(ValueError):
+                it_master._绑定命令(json.dumps(dict(等, waitSeconds=n)).encode() + b"\n")
+        进度 = dict(state="wait_elapsed", taskId=self.客户, progress="accepted", canResume=True)
+        for x in [dict(进度, taskId=self.申请), dict(进度, progress="completed"), dict(进度, log="private"),
+                  dict(进度, canResume=1), dict(state="running", taskId=self.客户)]:
+            with self.assertRaises(ValueError):
+                it_master._绑定结果(等, x)
 
     def test_D20_非法任务不发送(self):
         派 = dict(op="dispatch", requestId=self.申请, taskId=self.客户, text="private")

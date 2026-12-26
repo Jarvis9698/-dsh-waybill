@@ -1,12 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import fs, { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { join, dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as 等待 } from "node:timers/promises";
@@ -333,7 +333,9 @@ async function 隔离宿主(t, { 服务, rows, cwd, worktree, 按项目 }) {
   ctx.provide("systemPrompt", { tools() {}, section() {}, getSectionOrder: () => 0 });
   const 装工具 = async () => {
     const fiber = ctx.plugin(ToolsService);
-    for (let i = 0; i < 150 && !ctx.get("tools"); i++) await 等待(10);
+    for (let i = 0; i < 150 && !ctx.get("tools"); i++) {
+      await 等待(10);
+    }
     assert.ok(ctx.get("tools"));
     return fiber;
   };
@@ -4184,6 +4186,24 @@ async function 时限环境(t, 额外 = {}, 选项 = {}) {
   return { ...e, 规则, ref, 代理登记 };
 }
 
+async function 低层时限环境(t, 额外 = {}, 选项 = {}) {
+  const e = await 执行环境(t, false, false, 额外);
+  e.agent.status = "running";
+  const 代理登记 = { 当前: e.agent, 抛错: false };
+  if (选项.代理服务 !== false) {
+    e.ctx.provide("agents", {
+      get(id) {
+        if (代理登记.抛错) throw new Error("agents 查询失败");
+        return id === e.a ? 代理登记.当前 : undefined;
+      },
+    });
+  }
+  const 规则 = { ...e.规则, actions: ["dispatch", "status"], expiresAt: Date.now() + 24 * 3600 * 1000 };
+  assert.equal(e.配置(规则), true);
+  const ref = await e.批准();
+  return { ...e, 规则, ref, 代理登记 };
+}
+
 async function 开始挂起执行(e) {
   let 已收消息, 投递次数 = 0;
   const 已取 = Promise.withResolvers();
@@ -4211,11 +4231,43 @@ async function 完成挂起执行(e, 已收消息) {
 async function 取结果(结果P, 标签 = "到期处理未结束本地等待") {
   let 已结束 = false, 结果;
   const 观察 = 结果P.then(r => { 已结束 = true; 结果 = r; return r; });
-  for (let i = 0; i < 30 && !已结束; i++) await 时限事件循环();
+  for (let i = 0; i < 60000 && !已结束; i++) await 时限事件循环();
   assert.equal(已结束, true, 标签);
   return 观察;
 }
 
+async function 断言超时成功(e, 记, 结果, 名 = "") {
+  assert.deepEqual(结果, { ok: true, value: { executionId: 记.id } }, 名 + "应完成超时终态并经宿主核验");
+  for (let i = 0; i < 500 && e.宿主.待核查执行().length; i++) await 时限事件循环();
+  assert.deepEqual(e.宿主.待核查执行(), [], 名 + "应自动核验释放占位");
+  const 状态 = 记.读("状态.json");
+  assert.equal(状态.状态, "超时", 名 + "终态");
+  assert.equal(状态.阶段, "已结束", 名 + "阶段");
+  assert.equal(状态.拟定终态, "超时", 名 + "拟定终态");
+  assert.equal(状态.收敛状态, "已收敛", 名 + "收敛");
+  assert.equal(状态.工作区可接单, true, 名 + "可接单");
+  assert.equal(状态.需要人工核查, false, 名 + "不应待核查");
+  assert.equal(状态.阻塞原因, "", 名 + "阻塞原因");
+  assert.equal(状态.采集进度, "已采集", 名 + "采集进度");
+  assert.equal(状态.采集代次, 1, 名 + "采集代次");
+  assert.ok(状态.结束时间, 名 + "结束时间");
+  const 管理 = join(记.路径, "admin");
+  assert.equal(existsSync(join(管理, "stop-basis.json")), true, 名 + "停止依据");
+  assert.equal(existsSync(join(管理, "stop.json")), true, 名 + "停止记录");
+  const 停止 = JSON.parse(readFileSync(join(管理, "stop.json"), "utf8"));
+  const 依据 = JSON.parse(readFileSync(join(管理, "stop-basis.json"), "utf8"));
+  assert.equal(停止.编号, 记.id);
+  assert.equal(停止.执行ID, 记.id);
+  assert.equal(停止.终态, "超时");
+  assert.equal(停止.收敛, "已收敛");
+  assert.equal(停止.停止依据, "原轮次已中断");
+  assert.equal(停止.停止依据摘要, createHash("sha256").update(JSON.stringify(依据)).digest("hex"));
+  assert.ok(Number.isSafeInteger(停止.轮次) && 停止.轮次 === 依据.轮次);
+  const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+  assert.equal(协调.读锁(工作树键).状态, "不存在", 名 + "宿主核验后应释放工作树锁");
+  assert.equal(协调.读锁("session:" + e.a).状态, "好", 名 + "会话锁保留至释放绑定");
+  assert.match(e.检查().reason, /待确认事项/, 名 + "提问保护仍保留");
+}
 function 创建模拟收件箱(初始 = {}) {
   const 记录 = { 摘除: [], 清空: 0 };
   const 盒 = {
@@ -4451,7 +4503,7 @@ test("D7.1 返修：任务领取后同步阻塞跨过5000ms截止，恢复即到
   }
 });
 
-test("D7.1 到期请求停止：已领取任务到期只请求停止一次并保留占位", async t => {
+test("D7.1 到期请求停止：已领取任务到期只请求停止一次并完成超时终态核验", async t => {
   const e = await 时限环境(t, { taskTimeoutMs: 5000 });
   let 假时 = 0;
   const 性能 = t.mock.method(performance, "now", () => 假时);
@@ -4467,25 +4519,19 @@ test("D7.1 到期请求停止：已领取任务到期只请求停止一次并保
   try {
     const 执行中 = await 开始挂起执行(e);
     await 等执行状态(e);
+    const 记录 = e.记录(e.宿主);
     assert.equal(执行中.已结束(), false);
     // 正常领取后到达 5000ms 截止时刻。
     假时 = 5000;
     t.mock.timers.tick(5000);
     await 时限事件循环();
     const 结果 = await 执行中.结果;
-    assert.deepEqual(结果, { ok: false });
+    await 断言超时成功(e, 记录, 结果, "到期请求停止");
     assert.equal(取消记录.length, 1, "到期只请求停止一次");
     assert.equal(取消记录[0][0].kind, "hook");
     assert.match(取消记录[0][0].reason, /任务超时/);
     assert.deepEqual(取消记录[0][1], { keepInbox: true });
-    const 待 = e.宿主.待核查执行();
-    assert.equal(待.length, 1, "已领取到期后保留占位");
-    const 项 = 待[0];
-    assert.equal(e.宿主.核实结单(项), false);
-    assert.equal(e.宿主.释放(e.ref), false);
-    assert.match(e.检查().reason, /待确认事项/, "提问保护保留");
-    const 记录 = e.记录(e.宿主);
-    assert.notEqual(JSON.parse(readFileSync(记录.文件("状态.json"), "utf8")).状态, "已完成");
+    assert.match(e.检查().reason, /待确认事项/, "会话绑定提问保护仍保留");
     // 迟到事件与继续推进不能第二次请求停止，也不能误报成功。
     e.发("assistant/message", { turn: 3, message: { content: [{ type: "text", text: "迟到" }] } });
     e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
@@ -4494,8 +4540,13 @@ test("D7.1 到期请求停止：已领取任务到期只请求停止一次并保
     await 时限事件循环();
     assert.equal(取消记录.length, 1);
     assert.equal(执行中.投递次数(), 1);
-    assert.equal(e.宿主.待核查执行().length, 1);
-    assert.equal(existsSync(记录.文件("证据.json")), false);
+    assert.deepEqual(e.宿主.待核查执行(), []);
+    assert.equal(existsSync(记录.文件("证据.json")), true, "确认中断后应保存首次采集");
+    const 状态 = JSON.parse(readFileSync(记录.文件("状态.json"), "utf8"));
+    assert.equal(状态.状态, "超时");
+    assert.equal(状态.阶段, "已结束");
+    assert.equal(状态.拟定终态, "超时");
+    assert.ok(existsSync(join(记录.路径, "admin", "stop.json")));
   } finally {
     t.mock.timers.reset();
     性能.mock.restore();
@@ -4876,8 +4927,9 @@ test("D7.1 到期请求停止返修：持久领取事实与完整执行范围核
     try {
       const 执行中 = await 开始挂起执行(e);
       await 等执行状态(e);
+      const 记 = e.记录(e.宿主);
       if (改法) {
-        const 记录 = e.记录(e.宿主);
+        const 记录 = 记;
         const 文件 = 记录.文件(改法.文件 + ".json");
         const 原 = JSON.parse(readFileSync(文件, "utf8"));
         writeFileSync(文件, JSON.stringify(改法.改(原, e)), "utf8");
@@ -4885,14 +4937,18 @@ test("D7.1 到期请求停止返修：持久领取事实与完整执行范围核
       假时 = 5000;
       t.mock.timers.tick(5000);
       const 结果 = await 取结果(执行中.结果, 名 + "到期未结束本地等待");
-      assert.deepEqual(结果, { ok: false }, 名);
       assert.equal(取消记录.length, 期望取消, 名 + "取消次数不符");
       if (期望取消) assert.deepEqual(取消记录[0][1], { keepInbox: true });
-      const 待 = e.宿主.待核查执行();
-      assert.equal(待.length, 1, 名 + "应保留占位");
-      assert.equal(e.宿主.核实结单(待[0]), false, 名 + "不得结单");
-      assert.equal(e.宿主.释放(e.ref), false, 名 + "不得提前释放");
-      assert.match(e.检查().reason, /待确认事项/, 名 + "应保留提问保护");
+      if (期望取消 === 1) {
+        await 断言超时成功(e, 记, 结果, 名);
+      } else {
+        assert.deepEqual(结果, { ok: false }, 名);
+        const 待 = e.宿主.待核查执行();
+        assert.equal(待.length, 1, 名 + "应保留占位");
+        assert.equal(e.宿主.核实结单(待[0]), false, 名 + "不得结单");
+        assert.equal(e.宿主.释放(e.ref), false, 名 + "不得提前释放");
+        assert.match(e.检查().reason, /待确认事项/, 名 + "应保留提问保护");
+      }
     } finally {
       t.mock.timers.reset();
       性能.mock.restore();
@@ -4950,7 +5006,21 @@ test("D7.1 到期请求停止返修：领取落盘失败时即使投递回执成
 });
 
 
-test("D7.1 未领取到期：摘除原消息一次并保留其他消息和占位", async t => {
+function 断言未执行(e, 记) {
+  const 状态 = 记.读("状态.json");
+  assert.equal(状态.状态, "超时");
+  assert.equal(状态.阶段, "已结束");
+  assert.equal(状态.工作区可接单, true);
+  for (const k of ["领取时间", "采集时间", "采集代次", "采集进度", "证据摘要", "证据字节"]) assert.equal(状态[k], null, k);
+  for (const f of ["证据.json", "证据凭证.json", "diff.txt"]) assert.equal(existsSync(记.文件(f)), false);
+  assert.equal(e.宿主.待核查执行().length, 0);
+  const 协调 = 取协调器(e.协调目录);
+  assert.equal(协调.读锁("worktree:" + 规范化路径(e.worktree)).状态, "不存在");
+  assert.equal(协调.读锁("session:" + e.a).状态, "好");
+  assert.match(e.检查().reason, /待确认事项/);
+}
+
+test("D7.1 未领取到期：摘除原消息一次并保留其他消息，确认未执行后释放占位", async t => {
   const e = await 时限环境(t, { taskTimeoutMs: 5000 });
   let 假时 = 0;
   const 性能 = t.mock.method(performance, "now", () => 假时);
@@ -4964,19 +5034,16 @@ test("D7.1 未领取到期：摘除原消息一次并保留其他消息和占位
     assert.equal(投递.已结束(), false);
     假时 = 5000;
     t.mock.timers.tick(5000);
-    assert.deepEqual(await 取结果(投递.结果P), { ok: false });
+    const 记 = e.记录(e.宿主);
+    assert.deepEqual(await 取结果(投递.结果P), { ok: true, value: { executionId: 记.id } });
     assert.deepEqual(记录.摘除, [投递.原消息.id], "仅摘除原消息一次");
     assert.equal(记录.清空, 0, "不得清空收件箱");
     assert.equal(取消记录.length, 0, "不得取消代理");
     assert.ok(!盒.nextTurn.some(x => x.id === 投递.原消息.id));
     assert.ok(盒.nextTurn.some(x => x.id === "keep-next"));
     assert.ok(盒.nextStep.some(x => x.id === "keep-step"));
-    const 待 = e.宿主.待核查执行();
-    assert.equal(待.length, 1, "摘除成功仍保留占位");
-    assert.equal(e.宿主.核实结单(待[0]), false);
-    assert.equal(e.宿主.释放(e.ref), false);
+    断言未执行(e, 记);
     assert.match(e.检查().reason, /待确认事项/);
-    const 记 = e.记录(e.宿主);
     const 状态 = JSON.parse(readFileSync(记.文件("状态.json"), "utf8"));
     assert.notEqual(状态.状态, "已完成");
     assert.equal(existsSync(记.文件("证据.json")), false);
@@ -4989,7 +5056,7 @@ test("D7.1 未领取到期：摘除原消息一次并保留其他消息和占位
     await 时限事件循环();
     assert.deepEqual(记录.摘除, [投递.原消息.id]);
     assert.equal(取消记录.length, 0);
-    assert.equal(e.宿主.待核查执行().length, 1);
+    assert.equal(e.宿主.待核查执行().length, 0);
   } finally {
     t.mock.timers.reset();
     性能.mock.restore();
@@ -5206,7 +5273,8 @@ test("D7.1 未领取到期返修：维护期间状态空闲仍可摘除，维护
     e.agent.status = "idle";
     假时 = 5000;
     t.mock.timers.tick(5000);
-    assert.deepEqual(await 取结果(投递.结果P), { ok: false });
+    const 记 = e.记录(e.宿主);
+    assert.deepEqual(await 取结果(投递.结果P), { ok: true, value: { executionId: 记.id } });
     assert.deepEqual(记录.摘除, [投递.原消息.id], "维护期间 idle 也应核实身份后摘除");
     assert.equal(记录.清空, 0);
     assert.equal(取消记录.length, 0);
@@ -5216,10 +5284,7 @@ test("D7.1 未领取到期返修：维护期间状态空闲仍可摘除，维护
     assert.deepEqual(待取, []);
     assert.ok(盒.nextTurn.some(x => x.id === "keep-next"));
     assert.ok(盒.nextStep.some(x => x.id === "keep-step"));
-    const 待 = e.宿主.待核查执行();
-    assert.equal(待.length, 1);
-    assert.equal(e.宿主.核实结单(待[0]), false);
-    assert.equal(e.宿主.释放(e.ref), false);
+    断言未执行(e, 记);
     assert.match(e.检查().reason, /待确认事项/);
   } finally {
     t.mock.timers.reset();
@@ -5253,7 +5318,8 @@ test("D7.1 未领取到期返修：同 ID 编辑正文或来源不得摘除，�
       (转移 ? 盒.nextStep : 盒.nextTurn).push(替身);
       假时 = 5000;
       t.mock.timers.tick(5000);
-      assert.deepEqual(await 取结果(投递.结果P, 名 + "到期未结束本地等待"), { ok: false });
+      const 记 = e.记录(e.宿主);
+      assert.deepEqual(await 取结果(投递.结果P, 名 + "到期未结束本地等待"), 应摘除 ? { ok: true, value: { executionId: 记.id } } : { ok: false });
       assert.equal(记录.摘除.length, 应摘除 ? 1 : 0, 名 + "摘除次数");
       if (应摘除) assert.deepEqual(记录.摘除, [投递.原消息.id]);
       assert.equal(记录.清空, 0);
@@ -5263,10 +5329,13 @@ test("D7.1 未领取到期返修：同 ID 编辑正文或来源不得摘除，�
       else assert.ok(实际队列.some(x => String(x?.id ?? "") === 投递.原消息.id), 名 + "应保留编辑后的消息");
       assert.ok(盒.nextTurn.some(x => x.id === "keep-next"));
       assert.ok(盒.nextStep.some(x => x.id === "keep-step"));
-      const 待 = e.宿主.待核查执行();
-      assert.equal(待.length, 1);
-      assert.equal(e.宿主.核实结单(待[0]), false);
-      assert.equal(e.宿主.释放(e.ref), false);
+      if (应摘除) 断言未执行(e, 记);
+      else {
+        const 待 = e.宿主.待核查执行();
+        assert.equal(待.length, 1);
+        assert.equal(e.宿主.核实结单(待[0]), false);
+        assert.equal(e.宿主.释放(e.ref), false);
+      }
       assert.match(e.检查().reason, /待确认事项/);
     } finally {
       t.mock.timers.reset();
@@ -5293,7 +5362,7 @@ function 拦截刷新(e) {
   };
 }
 
-test("D7.1 摘除后停止依据：flush 成功后原子保存，保留占位与提问保护", async t => {
+test("D7.1 摘除后停止依据：flush 成功后原子保存，复核后释放工作树并保留提问保护", async t => {
   const e = await 时限环境(t, { taskTimeoutMs: 5000 });
   let 假时 = 0;
   const 性能 = t.mock.method(performance, "now", () => 假时);
@@ -5313,7 +5382,8 @@ test("D7.1 摘除后停止依据：flush 成功后原子保存，保留占位与
     };
     假时 = 5000;
     t.mock.timers.tick(5000);
-    assert.deepEqual(await 取结果(投递.结果P), { ok: false });
+    const 记 = e.记录(e.宿主);
+    assert.deepEqual(await 取结果(投递.结果P), { ok: true, value: { executionId: 记.id } });
     assert.deepEqual(记录.摘除, [投递.原消息.id]);
     assert.equal(记录.清空, 0);
     assert.equal(取消记录.length, 0);
@@ -5321,12 +5391,8 @@ test("D7.1 摘除后停止依据：flush 成功后原子保存，保留占位与
     assert.equal(刷新调用[0], e.live);
     assert.ok(盒.nextTurn.some(x => x.id === "keep-next"));
     assert.ok(盒.nextStep.some(x => x.id === "keep-step"));
-    const 待 = e.宿主.待核查执行();
-    assert.equal(待.length, 1, "确认停止依据也保留占位");
-    assert.equal(e.宿主.核实结单(待[0]), false);
-    assert.equal(e.宿主.释放(e.ref), false);
+    断言未执行(e, 记);
     assert.match(e.检查().reason, /待确认事项/);
-    const 记 = e.记录(e.宿主);
     const 管理 = join(记.路径, "admin");
     const 依据路径 = join(管理, "stop-basis.json");
     assert.ok(existsSync(依据路径), "应保存内部停止依据");
@@ -5342,10 +5408,12 @@ test("D7.1 摘除后停止依据：flush 成功后原子保存，保留占位与
     assert.equal(依据.已领取, false);
     assert.equal(依据.轮次, null);
     assert.equal(依据.领取时间, null);
-    assert.ok(!existsSync(join(管理, "stop.json")), "不得提前写最终 stop.json");
-    const 状态 = JSON.parse(readFileSync(记.文件("状态.json"), "utf8"));
-    assert.equal(状态.状态, "执行中");
-    assert.equal(状态.阶段, "已投递");
+    const 停止 = JSON.parse(readFileSync(join(管理, "stop.json"), "utf8"));
+    assert.equal(停止.停止依据, "消息已摘除");
+    assert.equal(停止.轮次, null);
+    const 状态 = 记.读("状态.json");
+    assert.equal(状态.状态, "超时");
+    assert.equal(状态.阶段, "已结束");
     assert.equal(状态.领取时间, null);
     assert.equal(existsSync(记.文件("证据.json")), false);
   } finally {
@@ -5492,9 +5560,9 @@ test("D7.1 摘除后停止依据返修：flush 回执按单调截止时刻判定
       assert.equal(刷新.已开始(), true);
       假时 = 5000 + 偏移;
       刷新.放行(true);
-      assert.deepEqual(await 取结果(投递.结果P, 名 + "未结束本地等待"), { ok: false });
-      assert.deepEqual(记录.摘除, [投递.原消息.id]);
       const 记 = e.记录(e.宿主);
+      assert.deepEqual(await 取结果(投递.结果P, 名 + "未结束本地等待"), 应确认 ? { ok: true, value: { executionId: 记.id } } : { ok: false });
+      assert.deepEqual(记录.摘除, [投递.原消息.id]);
       const 依据路径 = join(记.路径, "admin", "stop-basis.json");
       assert.equal(existsSync(依据路径), 应确认, 名 + "确认结果");
       if (应确认) {
@@ -5502,8 +5570,11 @@ test("D7.1 摘除后停止依据返修：flush 回执按单调截止时刻判定
         assert.equal(依据.停止依据, "消息已摘除");
         assert.equal(依据.未开始执行, true);
       }
-      assert.equal(e.宿主.待核查执行().length, 1);
-      assert.equal(e.宿主.释放(e.ref), false);
+      if (应确认) 断言未执行(e, 记);
+      else {
+        assert.equal(e.宿主.待核查执行().length, 1);
+        assert.equal(e.宿主.释放(e.ref), false);
+      }
       assert.match(e.检查().reason, /待确认事项/);
     } finally {
       if (刷新) 刷新.还原();
@@ -5532,9 +5603,9 @@ test("D7.1 摘除后停止依据返修：flush 回执按单调截止时刻判定
       };
       假时 = 5000;
       t.mock.timers.tick(5000);
-      assert.deepEqual(await 取结果(投递.结果P, 名 + "未结束本地等待"), { ok: false });
-      assert.deepEqual(记录.摘除, [投递.原消息.id]);
       const 记 = e.记录(e.宿主);
+      assert.deepEqual(await 取结果(投递.结果P, 名 + "未结束本地等待"), 预期 ? { ok: true, value: { executionId: 记.id } } : { ok: false });
+      assert.deepEqual(记录.摘除, [投递.原消息.id]);
       assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), 预期, 名);
     } finally {
       会话服务.flush = 原flush;
@@ -5647,11 +5718,10 @@ test("D7.1 摘除后停止依据返修：摘除后原消息短暂重现不得确
       盒.nextTurn = 盒.nextTurn.filter(x => String(x?.id ?? "") !== "other-message");
       e.发("agent/inbox/spliced", { target: "next-turn", start: 0, removedCount: 1, inserted: [] });
       刷新.放行(true);
-      assert.deepEqual(await 取结果(投递.结果P), { ok: false });
       const 记 = e.记录(e.宿主);
+      assert.deepEqual(await 取结果(投递.结果P), { ok: true, value: { executionId: 记.id } });
       assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), true, "无关消息不应阻止确认");
-      assert.equal(e.宿主.待核查执行().length, 1);
-      assert.equal(e.宿主.释放(e.ref), false);
+      断言未执行(e, 记);
       assert.match(e.检查().reason, /待确认事项/);
     } finally {
       if (刷新) 刷新.还原();
@@ -5685,15 +5755,12 @@ test("D7.1 摘除返修：原消息仍在待领取时无关助手消息不阻止
         t.mock.timers.tick(5000);
         e.发("assistant/message", { turn: 4, message: { content: [{ type: "text", text: "无关助手" }] } });
       }
-      assert.deepEqual(await 取结果(投递.结果P, 场景 + "未结束本地等待"), { ok: false });
-      assert.deepEqual(记录.摘除, [投递.原消息.id], 场景 + "应正常摘除");
       const 记 = e.记录(e.宿主);
+      assert.deepEqual(await 取结果(投递.结果P, 场景 + "未结束本地等待"), { ok: true, value: { executionId: 记.id } });
+      assert.deepEqual(记录.摘除, [投递.原消息.id], 场景 + "应正常摘除");
       assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), true, 场景 + "应保存停止依据");
       assert.ok(盒.nextTurn.some(x => x.id === "keep-next"));
-      const 待 = e.宿主.待核查执行();
-      assert.equal(待.length, 1);
-      assert.equal(e.宿主.核实结单(待[0]), false);
-      assert.equal(e.宿主.释放(e.ref), false);
+      断言未执行(e, 记);
       assert.match(e.检查().reason, /待确认事项/);
     } finally {
       t.mock.timers.reset();
@@ -5717,6 +5784,7 @@ test("D7.1 已领取停止依据：同步回调经取消、中断结束、空闲
   try {
     const 执行中 = await 开始挂起执行(e);
     await 等执行状态(e);
+    const 记 = e.记录(e.宿主);
     会话服务.flush = async () => { 刷新次数 += 1; return true; };
     e.agent.whenIdle = async () => { 空闲次数 += 1; return undefined; };
     e.agent.cancel = (...参数) => {
@@ -5727,12 +5795,12 @@ test("D7.1 已领取停止依据：同步回调经取消、中断结束、空闲
     };
     假时 = 5000;
     t.mock.timers.tick(5000);
-    assert.deepEqual(await 取结果(执行中.结果), { ok: false });
+    const 结果 = await 取结果(执行中.结果);
+    await 断言超时成功(e, 记, 结果, "同步停止依据");
     assert.equal(取消记录.length, 1);
     assert.deepEqual(取消记录[0][1], { keepInbox: true });
     assert.equal(空闲次数, 1);
     assert.equal(刷新次数, 1);
-    const 记 = e.记录(e.宿主);
     const 管理 = join(记.路径, "admin");
     const 依据路径 = join(管理, "stop-basis.json");
     assert.ok(existsSync(依据路径), "同步中断与空闲刷新后应保存停止依据");
@@ -5750,13 +5818,15 @@ test("D7.1 已领取停止依据：同步回调经取消、中断结束、空闲
     assert.equal(依据.投递时间, 状态.投递时间);
     assert.equal(依据.空闲确认, "已完成");
     assert.equal(依据.刷新确认, true);
-    assert.ok(!existsSync(join(管理, "stop.json")));
-    assert.equal(状态.状态, "执行中");
-    assert.equal(状态.阶段, "已领取");
-    assert.equal(existsSync(记.文件("证据.json")), false);
-    const 待 = e.宿主.待核查执行();
-    assert.equal(待.length, 1);
-    assert.equal(e.宿主.核实结单(待[0]), false);
+    assert.ok(existsSync(join(管理, "stop.json")));
+    assert.equal(状态.状态, "超时");
+    assert.equal(状态.阶段, "已结束");
+    assert.equal(状态.拟定终态, "超时");
+    assert.equal(状态.采集进度, "已采集");
+    assert.equal(状态.采集代次, 1);
+    assert.equal(existsSync(记.文件("证据.json")), true);
+    assert.equal(existsSync(记.文件("证据凭证.json")), true);
+    assert.deepEqual(e.宿主.待核查执行(), []);
     assert.equal(e.宿主.释放(e.ref), false);
     assert.match(e.检查().reason, /待确认事项/);
     assert.ok(盒.nextTurn.some(x => x.id === "keep-next"));
@@ -5782,6 +5852,7 @@ test("D7.1 已领取停止依据：异步中断结束和延迟空闲、刷新在
   try {
     const 执行中 = await 开始挂起执行(e);
     await 等执行状态(e);
+    const 记 = e.记录(e.宿主);
     会话服务.flush = () => { 刷新次数 += 1; return 刷新.promise; };
     e.agent.whenIdle = () => { 空闲次数 += 1; e.agent.status = "idle"; return 空闲.promise; };
     e.agent.cancel = (...参数) => { 取消记录.push(参数); return Promise.resolve(); };
@@ -5799,12 +5870,10 @@ test("D7.1 已领取停止依据：异步中断结束和延迟空闲、刷新在
     assert.equal(刷新次数, 1);
     假时 = 8000;
     刷新.resolve(true);
-    assert.deepEqual(await 取结果(执行中.结果), { ok: false });
-    const 记 = e.记录(e.宿主);
+    const 结果 = await 取结果(执行中.结果);
+    await 断言超时成功(e, 记, 结果, "异步停止依据");
     assert.ok(existsSync(join(记.路径, "admin", "stop-basis.json")), "异步证据齐备后应保存依据");
-    const 待 = e.宿主.待核查执行();
-    assert.equal(待.length, 1);
-    assert.equal(e.宿主.核实结单(待[0]), false);
+    assert.deepEqual(e.宿主.待核查执行(), []);
     assert.equal(e.宿主.释放(e.ref), false);
     assert.match(e.检查().reason, /待确认事项/);
   } finally {
@@ -5841,6 +5910,7 @@ test("D7.1 已领取停止依据：取消、中断结束、空闲和刷新共用
     try {
       const 执行中 = await 开始挂起执行(e);
       await 等执行状态(e);
+      const 记 = e.记录(e.宿主);
       会话服务.flush = () => { 刷新次数 += 1; return 刷新.promise; };
       e.agent.whenIdle = () => { 空闲次数 += 1; e.agent.status = "idle"; return 空闲.promise; };
       e.agent.cancel = (...参数) => {
@@ -5890,14 +5960,18 @@ test("D7.1 已领取停止依据：取消、中断结束、空闲和刷新共用
         假时 = 5000 + 偏移;
         刷新.resolve(true);
       }
-      assert.deepEqual(await 取结果(执行中.结果, 名 + "未结束本地等待"), { ok: false });
-      const 记 = e.记录(e.宿主);
+      const 结果 = await 取结果(执行中.结果, 名 + "未结束本地等待");
       assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), 应确认, 名 + "确认结果");
-      const 待 = e.宿主.待核查执行();
-      assert.equal(待.length, 1);
-      assert.equal(e.宿主.核实结单(待[0]), false);
-      assert.equal(e.宿主.释放(e.ref), false);
-      assert.match(e.检查().reason, /待确认事项/);
+      if (应确认) {
+        await 断言超时成功(e, 记, 结果, 名);
+      } else {
+        assert.deepEqual(结果, { ok: false }, 名);
+        const 待 = e.宿主.待核查执行();
+        assert.equal(待.length, 1);
+        assert.equal(e.宿主.核实结单(待[0]), false);
+        assert.equal(e.宿主.释放(e.ref), false);
+        assert.match(e.检查().reason, /待确认事项/);
+      }
     } finally {
       会话服务.flush = 原flush;
       t.mock.timers.reset();
@@ -6072,6 +6146,7 @@ test("D7.1 已领取停止依据返修：收件箱缺失或队列无法核实时
     try {
       const 执行中 = await 开始挂起执行(e);
       await 等执行状态(e);
+      const 记 = e.记录(e.宿主);
       会话服务.flush = async () => true;
       e.agent.whenIdle = async () => { e.agent.status = "idle"; };
       e.agent.cancel = (...参数) => {
@@ -6097,15 +6172,19 @@ test("D7.1 已领取停止依据返修：收件箱缺失或队列无法核实时
       }
       假时 = 5000;
       t.mock.timers.tick(5000);
-      assert.deepEqual(await 取结果(执行中.结果, 场景 + "未结束本地等待"), { ok: false });
+      const 结果 = await 取结果(执行中.结果, 场景 + "未结束本地等待");
       assert.equal(取消记录.length, 1);
-      const 记 = e.记录(e.宿主);
       assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), 应确认, 场景 + "确认结果");
-      const 待 = e.宿主.待核查执行();
-      assert.equal(待.length, 1);
-      assert.equal(e.宿主.核实结单(待[0]), false);
-      assert.equal(e.宿主.释放(e.ref), false);
-      assert.match(e.检查().reason, /待确认事项/);
+      if (应确认) {
+        await 断言超时成功(e, 记, 结果, 场景);
+      } else {
+        assert.deepEqual(结果, { ok: false }, 场景);
+        const 待 = e.宿主.待核查执行();
+        assert.equal(待.length, 1);
+        assert.equal(e.宿主.核实结单(待[0]), false);
+        assert.equal(e.宿主.释放(e.ref), false);
+        assert.match(e.检查().reason, /待确认事项/);
+      }
     } finally {
       会话服务.flush = 原flush;
       t.mock.timers.reset();
@@ -6138,6 +6217,7 @@ test("D7.1 已领取停止依据返修：whenIdle 后和 flush 后均须核实�
     try {
       const 执行中 = await 开始挂起执行(e);
       await 等执行状态(e);
+      const 记 = e.记录(e.宿主);
       原状态描述 = Object.getOwnPropertyDescriptor(e.agent, "status");
       e.agent.cancel = (...参数) => {
         e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
@@ -6176,17 +6256,21 @@ test("D7.1 已领取停止依据返修：whenIdle 后和 flush 后均须核实�
       }
       假时 = 5000;
       t.mock.timers.tick(5000);
-      assert.deepEqual(await 取结果(执行中.结果, 场景 + "未结束本地等待"), { ok: false });
-      const 记 = e.记录(e.宿主);
+      const 结果 = await 取结果(执行中.结果, 场景 + "未结束本地等待");
       assert.equal(existsSync(join(记.路径, "admin", "stop-basis.json")), 应确认, 场景 + "确认结果");
       if (场景 === "whenIdle后仍运行" || 场景 === "whenIdle后状态缺失" || 场景 === "whenIdle后读取异常") {
         assert.equal(刷新次数, 0, 场景 + "不应进入刷新");
       }
-      const 待 = e.宿主.待核查执行();
-      assert.equal(待.length, 1);
-      assert.equal(e.宿主.核实结单(待[0]), false);
-      assert.equal(e.宿主.释放(e.ref), false);
-      assert.match(e.检查().reason, /待确认事项/);
+      if (应确认) {
+        await 断言超时成功(e, 记, 结果, 场景);
+      } else {
+        assert.deepEqual(结果, { ok: false }, 场景);
+        const 待 = e.宿主.待核查执行();
+        assert.equal(待.length, 1);
+        assert.equal(e.宿主.核实结单(待[0]), false);
+        assert.equal(e.宿主.释放(e.ref), false);
+        assert.match(e.检查().reason, /待确认事项/);
+      }
     } finally {
       if (原状态描述) Object.defineProperty(e.agent, "status", 原状态描述);
       else delete e.agent.status;
@@ -6266,4 +6350,2550 @@ test("D7.1 已领取停止依据返修：取消与 whenIdle 在超时或冲突�
       性能.mock.restore();
     }
   }
+});
+
+
+test("D7.1 超时首次采证：确认中断后保存第1代原始交付并发布超时终态、核验释放", async t => {
+  const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+  let 假时 = 0;
+  const 性能 = t.mock.method(performance, "now", () => 假时);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { 盒 } = 创建模拟收件箱();
+  e.agent.inbox = 盒;
+  const 会话服务 = e.ctx.get("sessions");
+  const 原flush = 会话服务.flush;
+  const 取消记录 = [];
+  const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+  let 空闲次数 = 0, 刷新次数 = 0;
+  try {
+    const 执行中 = await 开始挂起执行(e);
+    await 等执行状态(e);
+    const 记 = e.记录(e.宿主);
+    writeFileSync(join(e.worktree, "sample.txt"), "超时改动\n");
+    writeFileSync(join(e.worktree, "新增.txt"), "新增内容\n");
+    会话服务.flush = async () => { 刷新次数 += 1; return true; };
+    e.agent.whenIdle = async () => { 空闲次数 += 1; e.agent.status = "idle"; return undefined; };
+    e.agent.cancel = (...参数) => {
+      取消记录.push(参数);
+      e.agent.status = "idle";
+      e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+      return Promise.resolve();
+    };
+    假时 = 5000;
+    t.mock.timers.tick(5000);
+    const 结果 = await 取结果(执行中.结果);
+    await 断言超时成功(e, 记, 结果, "确认中断");
+    const 管理 = join(记.路径, "admin");
+    const 状态 = 记.读("状态.json");
+    const 证据 = 记.读("证据.json");
+    const 凭证 = 记.读("证据凭证.json");
+    const 基线 = 记.读("基线.json");
+    const 恢复 = 记.读("恢复.json");
+    const 交付 = readFileSync(记.文件("diff.txt"), "utf8");
+    const 账目录 = join(管理, "采集账本");
+    const 账文件们 = readdirSync(账目录);
+    assert.equal(账文件们.length, 1);
+    const 账 = JSON.parse(readFileSync(join(账目录, 账文件们[0]), "utf8"));
+    assert.equal(状态.状态, "超时");
+    assert.equal(状态.阶段, "已结束");
+    assert.equal(状态.拟定终态, "超时");
+    assert.equal(状态.收敛状态, "已收敛");
+    assert.equal(状态.工作区可接单, true);
+    assert.equal(状态.需要人工核查, false);
+    assert.equal(状态.采集进度, "已采集");
+    assert.equal(状态.采集代次, 1);
+    assert.equal(状态.证据摘要, 证据.diff摘要);
+    assert.equal(状态.证据字节, 证据.diff字节);
+    assert.equal(状态.采集时间, 证据.时间);
+    assert.ok(状态.结束时间);
+    assert.equal(证据.编号, 记.id);
+    assert.equal(证据.执行ID, 记.id);
+    assert.equal(证据.执行生命周期, 恢复.life);
+    assert.equal(规范化路径(证据.工作区), 规范化路径(e.worktree));
+    assert.equal(证据.分支, 基线.分支);
+    assert.equal(证据.startSha, 基线.startSha);
+    assert.equal(证据.采集代次, 1);
+    assert.notEqual(证据.补采, true);
+    assert.equal(证据.证据完整, true);
+    assert.equal(凭证.采集代次, 1);
+    assert.equal(凭证.执行ID, 记.id);
+    assert.notEqual(凭证.补采, true);
+    assert.equal(账.最近代次, 1);
+    assert.equal(账.条们.length, 1);
+    assert.equal(账.条们[0].代次, 1);
+    assert.equal(账.条们[0].摘要, 证据.diff摘要);
+    assert.equal(账.条们[0].字节, 证据.diff字节);
+    assert.equal(账.条们[0].完整, true);
+    assert.equal(账.条们[0].补采, false);
+    assert.match(交付, /超时改动/);
+    assert.match(交付, /未跟踪文件/);
+    assert.equal(证据.未跟踪数, 1);
+    assert.equal(证据.交付记录, 记.文件("diff.txt"));
+    assert.equal(证据.收敛, "已收敛");
+    assert.ok(existsSync(join(管理, "stop-basis.json")));
+    assert.ok(existsSync(join(管理, "stop.json")));
+    for (const 名 of ["采集意图", "采集暂存"]) {
+      const 目录 = join(管理, 名);
+      if (existsSync(目录)) assert.deepEqual(readdirSync(目录), [], 名 + "应清空");
+    }
+    const 取消前 = { 证据: readFileSync(记.文件("证据.json"), "utf8"), 账: readFileSync(join(账目录, 账文件们[0]), "utf8") };
+    e.发("assistant/message", { turn: 3, message: { content: [{ type: "text", text: "迟到" }] } });
+    e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+    假时 = 12000;
+    t.mock.timers.tick(5000);
+    await 时限事件循环();
+    assert.equal(取消记录.length, 1);
+    assert.equal(空闲次数, 1);
+    assert.equal(刷新次数, 1);
+    assert.equal(readFileSync(记.文件("证据.json"), "utf8"), 取消前.证据);
+    assert.equal(readFileSync(join(账目录, 账文件们[0]), "utf8"), 取消前.账);
+    assert.deepEqual(e.宿主.待核查执行(), []);
+    assert.equal(协调.读锁(工作树键).状态, "不存在");
+    assert.equal(协调.读锁("session:" + e.a).状态, "好");
+    assert.equal(记.读("状态.json").状态, "超时");
+    assert.equal(记.读("状态.json").阶段, "已结束");
+    assert.equal(readFileSync(记.文件("证据.json"), "utf8"), 取消前.证据);
+    assert.equal(readFileSync(join(账目录, 账文件们[0]), "utf8"), 取消前.账);
+    await e.宿主.关闭();
+    const 新 = await e.打开();
+    assert.deepEqual(新.宿主.待核查执行(), []);
+    assert.equal(协调.读锁(工作树键).状态, "不存在");
+    assert.equal(readFileSync(记.文件("证据.json"), "utf8"), 取消前.证据);
+    assert.equal(readFileSync(join(账目录, 账文件们[0]), "utf8"), 取消前.账);
+    assert.ok(existsSync(join(管理, "stop.json")));
+  } finally {
+    会话服务.flush = 原flush;
+    t.mock.timers.reset();
+    性能.mock.restore();
+  }
+});
+
+test("D7.1 超时首次采证：无改动也发布第1代原始交付与超时终态并核验释放", async t => {
+  const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+  let 假时 = 0;
+  const 性能 = t.mock.method(performance, "now", () => 假时);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { 盒 } = 创建模拟收件箱();
+  e.agent.inbox = 盒;
+  const 会话服务 = e.ctx.get("sessions");
+  const 原flush = 会话服务.flush;
+  const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+  try {
+    const 执行中 = await 开始挂起执行(e);
+    await 等执行状态(e);
+    const 记 = e.记录(e.宿主);
+    会话服务.flush = async () => true;
+    e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+    e.agent.cancel = () => {
+      e.agent.status = "idle";
+      e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+      return Promise.resolve();
+    };
+    假时 = 5000;
+    t.mock.timers.tick(5000);
+    const 结果 = await 取结果(执行中.结果);
+    await 断言超时成功(e, 记, 结果, "无改动");
+    const 管理 = join(记.路径, "admin");
+    const 状态 = 记.读("状态.json");
+    const 证据 = 记.读("证据.json");
+    const 凭证 = 记.读("证据凭证.json");
+    const 基线 = 记.读("基线.json");
+    const 交付 = readFileSync(记.文件("diff.txt"), "utf8");
+    assert.equal(状态.状态, "超时");
+    assert.equal(状态.阶段, "已结束");
+    assert.equal(状态.拟定终态, "超时");
+    assert.equal(状态.采集进度, "已采集");
+    assert.equal(状态.采集代次, 1);
+    assert.equal(基线.起始脏, false);
+    assert.equal(证据.起始脏, false);
+    assert.equal(证据.提交数, 0);
+    assert.equal(证据.未跟踪数, 0);
+    assert.equal(证据.证据完整, true);
+    assert.equal(证据.采集代次, 1);
+    assert.equal(凭证.采集代次, 1);
+    assert.equal(Buffer.byteLength(交付, "utf8"), 证据.diff字节);
+    assert.equal(createHash("sha256").update(交付, "utf8").digest("hex"), 证据.diff摘要);
+    assert.equal(existsSync(join(管理, "stop-basis.json")), true);
+    assert.equal(existsSync(join(管理, "stop.json")), true);
+    assert.deepEqual(e.宿主.待核查执行(), []);
+    assert.equal(协调.读锁(工作树键).状态, "不存在");
+    assert.equal(协调.读锁("session:" + e.a).状态, "好");
+    assert.match(e.检查().reason, /待确认事项/);
+  } finally {
+    会话服务.flush = 原flush;
+    t.mock.timers.reset();
+    性能.mock.restore();
+  }
+});
+
+test("D7.1 超时首次采证：停止依据写入或重读异常时不采证并保留待核查", async t => {
+  for (const 场景 of ["写入失败", "重读失败"]) {
+    const e = await 时限环境(t, {
+      taskTimeoutMs: 5000,
+      ...(场景 === "重读失败" && {
+        故障注入: x => x.操作 === "读管理" && String(x.路径).endsWith("stop-basis.json"),
+      }),
+    });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒 } = 创建模拟收件箱();
+    e.agent.inbox = 盒;
+    const 会话服务 = e.ctx.get("sessions");
+    const 原flush = 会话服务.flush;
+    const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      const 记 = e.记录(e.宿主);
+      const 管理 = join(记.路径, "admin");
+      if (场景 === "写入失败") mkdirSync(join(管理, "stop-basis.json"));
+      writeFileSync(join(e.worktree, "sample.txt"), "不应采证\n");
+      会话服务.flush = async () => true;
+      e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+      e.agent.cancel = () => {
+        e.agent.status = "idle";
+        e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+        return Promise.resolve();
+      };
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      assert.deepEqual(await 取结果(执行中.结果), { ok: false });
+      const 状态 = 记.读("状态.json");
+      assert.equal(状态.状态, "执行中");
+      assert.equal(状态.阶段, "等待核查");
+      assert.equal(状态.需要人工核查, true);
+      assert.equal(状态.拟定终态, "超时");
+      assert.equal(existsSync(记.文件("证据.json")), false);
+      assert.equal(existsSync(记.文件("证据凭证.json")), false);
+      assert.equal(existsSync(记.文件("diff.txt")), false);
+      const 账目录 = join(管理, "采集账本");
+      if (existsSync(账目录)) assert.deepEqual(readdirSync(账目录), []);
+      for (const 名 of ["采集意图", "采集暂存"]) {
+        const 目录 = join(管理, 名);
+        if (existsSync(目录)) assert.deepEqual(readdirSync(目录), []);
+      }
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1);
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.equal(协调.读锁(工作树键).状态, "好");
+      assert.match(e.检查().reason, /待确认事项/);
+    } finally {
+      会话服务.flush = 原flush;
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+test("D7.1 超时首次采证：采集写盘失败保留待核查，重复触发与重启均不续采", async t => {
+  for (const 场景 of ["写凭证失败", "写账本失败", "写交付失败", "写状态失败"]) {
+    let 记环境 = null, 交付故障已注入 = false;
+    const 注入 = x => {
+      if (场景 === "写交付失败" && !交付故障已注入 && 记环境 &&
+          x.操作 === "写状态" && x.阶段 === "采集证据" && x.采集进度 === null) {
+        交付故障已注入 = true;
+        mkdirSync(记环境.文件("diff.txt"));
+      }
+      if (场景 === "写凭证失败" && x.操作 === "写凭证") return true;
+      if (场景 === "写账本失败" && x.操作 === "写账本") return true;
+      if (场景 === "写状态失败" && x.操作 === "写状态" && x.阶段 === "采集证据" && x.采集进度 === null) return true;
+      return false;
+    };
+    const e = await 时限环境(t, { taskTimeoutMs: 5000, 故障注入: 注入 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒 } = 创建模拟收件箱();
+    e.agent.inbox = 盒;
+    const 会话服务 = e.ctx.get("sessions");
+    const 原flush = 会话服务.flush;
+    const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      const 记 = e.记录(e.宿主);
+      记环境 = 记;
+      const 管理 = join(记.路径, "admin");
+      writeFileSync(join(e.worktree, "sample.txt"), "采证失败前改动\n");
+      会话服务.flush = async () => true;
+      e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+      e.agent.cancel = () => {
+        e.agent.status = "idle";
+        e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+        return Promise.resolve();
+      };
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      assert.deepEqual(await 取结果(执行中.结果), { ok: false });
+      const 状态 = 记.读("状态.json");
+      assert.equal(状态.状态, "执行中");
+      assert.equal(状态.阶段, "等待核查");
+      assert.equal(状态.需要人工核查, true);
+      assert.equal(状态.拟定终态, "超时");
+      assert.notEqual(状态.采集进度, "已采集");
+      assert.equal(existsSync(join(管理, "stop-basis.json")), true);
+      assert.equal(existsSync(join(管理, "stop.json")), false);
+      const 账目录 = join(管理, "采集账本");
+      const 账前 = existsSync(账目录) ? readdirSync(账目录) : [];
+      assert.equal(账前.length, 0, 场景 + "不应提交账本");
+      if (场景 === "写凭证失败" || 场景 === "写账本失败") {
+        assert.equal(existsSync(记.文件("证据.json")), true);
+        assert.equal(existsSync(记.文件("diff.txt")), true);
+        assert.equal(existsSync(记.文件("证据凭证.json")), 场景 === "写账本失败");
+        const 意图目录 = join(管理, "采集意图"), 暂存目录 = join(管理, "采集暂存");
+        assert.equal(existsSync(意图目录) ? readdirSync(意图目录).length : 0, 1, 场景 + "应保留意图");
+        assert.ok((existsSync(暂存目录) ? readdirSync(暂存目录).length : 0) >= 1, 场景 + "应保留暂存");
+      } else if (场景 === "写交付失败") {
+        assert.equal(existsSync(记.文件("diff.txt")), true);
+        assert.equal(existsSync(记.文件("证据凭证.json")), false);
+        assert.equal(existsSync(记.文件("证据.json")), false);
+        const 意图目录 = join(管理, "采集意图"), 暂存目录 = join(管理, "采集暂存");
+        assert.equal(existsSync(意图目录) ? readdirSync(意图目录).length : 0, 1);
+        assert.ok((existsSync(暂存目录) ? readdirSync(暂存目录).length : 0) >= 1);
+      } else {
+        assert.equal(existsSync(记.文件("证据.json")), false);
+        assert.equal(existsSync(记.文件("diff.txt")), false);
+        assert.equal(existsSync(记.文件("证据凭证.json")), false);
+      }
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1);
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.equal(协调.读锁(工作树键).状态, "好");
+      assert.match(e.检查().reason, /待确认事项/);
+      e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+      假时 = 12000;
+      t.mock.timers.tick(5000);
+      await 时限事件循环();
+      assert.equal(existsSync(join(管理, "stop.json")), false);
+      assert.equal(existsSync(账目录) ? readdirSync(账目录).length : 0, 0);
+      if (场景 === "写凭证失败") {
+        const 证据前 = readFileSync(记.文件("证据.json"), "utf8");
+        const 意图前 = readdirSync(join(管理, "采集意图"));
+        await e.宿主.关闭();
+        const 新 = await e.打开();
+        const 待2 = 新.宿主.待核查执行();
+        assert.equal(待2.length, 1);
+        assert.equal(新.宿主.核实结单(待2[0]), false);
+        assert.equal(新.宿主.释放(e.ref), false);
+        assert.equal(协调.读锁(工作树键).状态, "好");
+        assert.equal(readFileSync(记.文件("证据.json"), "utf8"), 证据前);
+        assert.deepEqual(readdirSync(join(管理, "采集意图")), 意图前);
+        assert.equal(existsSync(记.文件("证据凭证.json")), false);
+        assert.equal(existsSync(账目录) ? readdirSync(账目录).length : 0, 0);
+        assert.equal(记.读("状态.json").阶段, "等待核查");
+        assert.match(e.检查().reason, /待确认事项/);
+      }
+      if (场景 === "写状态失败") {
+        await e.宿主.关闭();
+        const 新 = await e.打开();
+        const 待2 = 新.宿主.待核查执行();
+        assert.equal(待2.length, 1);
+        assert.equal(新.宿主.核实结单(待2[0]), false);
+        assert.equal(新.宿主.释放(e.ref), false);
+        assert.equal(协调.读锁(工作树键).状态, "好");
+        assert.equal(existsSync(join(管理, "stop-basis.json")), true);
+        assert.equal(existsSync(记.文件("证据.json")), false);
+        assert.equal(existsSync(记.文件("diff.txt")), false);
+        assert.equal(existsSync(记.文件("证据凭证.json")), false);
+        assert.equal(existsSync(账目录) ? readdirSync(账目录).length : 0, 0);
+        assert.equal(记.读("状态.json").阶段, "等待核查");
+        assert.match(e.检查().reason, /待确认事项/);
+      }
+    } finally {
+      会话服务.flush = 原flush;
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+
+test("D7.1 超时首次采证返修：采集中范围、停止依据和时间变化不得入账，失锁停止写入", async t => {
+  const 场景们 = [
+    { 名: "正常首采对照", 触发: null, 应入账: true },
+    { 名: "意图后切换分支", 触发: "读管理", 动作: "切分支", 失锁: false },
+    { 名: "意图后替换会话锁", 触发: "读管理", 动作: "换会话锁", 失锁: true },
+    { 名: "意图后替换工作树锁", 触发: "读管理", 动作: "换工作树锁", 失锁: true },
+    { 名: "意图后改变停止依据", 触发: "读管理", 动作: "改依据", 失锁: false },
+    { 名: "意图后改变领取时间", 触发: "读管理", 动作: "改领取时间", 失锁: false },
+    { 名: "意图后改变投递时间", 触发: "读管理", 动作: "改投递时间", 失锁: false },
+    { 名: "意图后改变基线", 触发: "读管理", 动作: "改基线", 失锁: false },
+    { 名: "意图后原消息重现", 触发: "读管理", 动作: "消息重现", 失锁: false },
+    { 名: "意图后轮次冲突", 触发: "读管理", 动作: "轮次冲突", 失锁: false },
+    { 名: "Git返回后切换分支", 触发: "写凭证", 动作: "切分支", 失锁: false, 阶段: "发布前" },
+    { 名: "入账前换工作树锁", 触发: "写账本", 动作: "换工作树锁", 失锁: true, 阶段: "入账前" },
+  ];
+  for (const 场景 of 场景们) {
+    let 触发动作 = null, 触发条件 = null, 触发已做 = false, 动作异常 = null;
+    const 注入 = x => {
+      if (触发已做 || !触发条件 || !触发动作 || !触发条件(x)) return false;
+      触发已做 = true;
+      try { 触发动作(x); } catch (e) { 动作异常 = e; }
+      return false;
+    };
+    const e = await 时限环境(t, { taskTimeoutMs: 5000, 故障注入: 注入 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒 } = 创建模拟收件箱();
+    e.agent.inbox = 盒;
+    const 会话服务 = e.ctx.get("sessions");
+    const 原flush = 会话服务.flush;
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      const 记 = e.记录(e.宿主);
+      const 管理 = join(记.路径, "admin");
+      const 意图目录 = join(管理, "采集意图");
+      const 协调 = 取协调器(e.协调目录);
+      const 会话键 = "session:" + e.a;
+      const 工作树键 = "worktree:" + 规范化路径(e.worktree);
+      const 有意图 = () => {
+        try {
+          return existsSync(意图目录) && readdirSync(意图目录).some(n => !n.startsWith(".") && n.endsWith(".json"));
+        } catch { return false; }
+      };
+      const 替换锁 = 键 => {
+        const 读 = 协调.读锁(键);
+        if (读.状态 !== "好") throw new Error("锁不存在：" + 键);
+        const 旧 = 读.值;
+        if (!协调.释放锁(键, 旧.令牌)) throw new Error("释放锁失败");
+        const 新 = 协调.尝试取锁(键, { 编号: 旧.编号 });
+        if (!新.ok) throw new Error("替换锁失败");
+      };
+      const 切分支 = () => {
+        e.git("checkout", "-b", "other");
+        writeFileSync(join(e.worktree, "branch-change.txt"), "新分支改动\n");
+      };
+      const 改状态时间 = 字段 => {
+        const 路径 = 记.文件("状态.json");
+        const 原 = JSON.parse(readFileSync(路径, "utf8"));
+        const 新时间 = new Date(Date.parse(原[字段]) + 1000).toISOString();
+        writeFileSync(路径, JSON.stringify({ ...原, [字段]: 新时间 }), "utf8");
+      };
+      writeFileSync(join(e.worktree, "sample.txt"), "原始交付改动\n");
+      if (场景.触发) {
+        if (场景.触发 === "读管理") {
+          触发条件 = x => x.操作 === "读管理" && 有意图();
+        } else {
+          触发条件 = x => x.操作 === 场景.触发;
+        }
+        if (场景.动作 === "切分支") 触发动作 = 切分支;
+        else if (场景.动作 === "换会话锁") 触发动作 = () => 替换锁(会话键);
+        else if (场景.动作 === "换工作树锁") 触发动作 = () => 替换锁(工作树键);
+        else if (场景.动作 === "改依据") {
+          触发动作 = () => {
+            const 路径 = join(管理, "stop-basis.json");
+            const 原 = JSON.parse(readFileSync(路径, "utf8"));
+            writeFileSync(路径, JSON.stringify({ ...原, 消息ID: "other-message-id" }), "utf8");
+          };
+        } else if (场景.动作 === "改领取时间") 触发动作 = () => 改状态时间("领取时间");
+        else if (场景.动作 === "改投递时间") 触发动作 = () => 改状态时间("投递时间");
+        else if (场景.动作 === "改基线") {
+          触发动作 = () => {
+            const 路径 = 记.文件("基线.json");
+            const 原 = JSON.parse(readFileSync(路径, "utf8"));
+            writeFileSync(路径, JSON.stringify({ ...原, 分支: "other" }), "utf8");
+          };
+        } else if (场景.动作 === "消息重现") {
+          触发动作 = () => {
+            const 重现 = structuredClone(执行中.已收消息);
+            盒.nextTurn.push(重现);
+            e.发("agent/inbox/spliced", { target: "next-turn", start: 盒.nextTurn.length - 1, inserted: [重现] });
+          };
+        } else if (场景.动作 === "轮次冲突") {
+          触发动作 = () => e.发("turn/start", { turn: 4 });
+        }
+      }
+      会话服务.flush = async () => true;
+      e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+      e.agent.cancel = () => {
+        e.agent.status = "idle";
+        e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+        return Promise.resolve();
+      };
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      const 结果 = await 取结果(执行中.结果, 场景.名 + "未结束本地等待");
+      assert.equal(动作异常, null, 场景.名 + "注入动作异常");
+      if (场景.触发) assert.equal(触发已做, true, 场景.名 + "未触发变化");
+      const 状态 = 记.读("状态.json");
+      const 账目录 = join(管理, "采集账本");
+      const 账文件们 = existsSync(账目录) ? readdirSync(账目录) : [];
+      const 凭证路径 = 记.文件("证据凭证.json");
+      const 证据路径 = 记.文件("证据.json");
+      const 交付路径 = 记.文件("diff.txt");
+      const 意图文件们 = existsSync(意图目录) ? readdirSync(意图目录) : [];
+      const 暂存目录 = join(管理, "采集暂存");
+      if (场景.应入账) {
+        await 断言超时成功(e, 记, 结果, 场景.名);
+        assert.equal(账文件们.length, 1);
+        assert.equal(existsSync(证据路径), true);
+        assert.equal(existsSync(凭证路径), true);
+        assert.equal(状态.状态, "超时");
+        assert.equal(状态.阶段, "已结束");
+        assert.equal(状态.采集进度, "已采集");
+        assert.equal(状态.采集代次, 1);
+        assert.equal(状态.拟定终态, "超时");
+        assert.equal(意图文件们.length, 0);
+        assert.equal(existsSync(join(管理, "stop.json")), true);
+      } else {
+        assert.deepEqual(结果, { ok: false }, 场景.名 + "必须拒绝");
+        assert.equal(账文件们.length, 0, 场景.名 + "不得提交账本");
+        assert.ok(!existsSync(join(管理, "stop.json")), 场景.名 + "不得发布终态");
+        if (场景.失锁) {
+          if (场景.阶段 === "入账前") {
+            assert.equal(existsSync(证据路径), true);
+            assert.equal(existsSync(交付路径), true);
+            assert.equal(existsSync(凭证路径), true);
+            assert.equal(状态.阶段, "采集证据");
+            assert.notEqual(状态.采集进度, "已采集");
+            assert.ok((existsSync(暂存目录) ? readdirSync(暂存目录).length : 0) >= 1);
+          } else {
+            assert.equal(existsSync(证据路径), false);
+            assert.equal(existsSync(交付路径), false);
+            assert.equal(existsSync(凭证路径), false);
+            assert.equal(状态.阶段, "采集证据");
+            assert.notEqual(状态.需要人工核查, true, 场景.名 + "失锁后不应再写等待核查");
+          }
+          assert.ok(意图文件们.length >= 1, 场景.名 + "应保留采集意图");
+          assert.equal(协调.读锁(会话键).状态 === "好" || 协调.读锁(工作树键).状态 === "好", true);
+        } else {
+          assert.equal(状态.阶段, "等待核查", 场景.名 + "应保留待核查");
+          assert.equal(状态.需要人工核查, true);
+          assert.equal(状态.拟定终态, "超时");
+          assert.notEqual(状态.采集进度, "已采集", 场景.名 + "不得标记已采集");
+          assert.ok(意图文件们.length >= 1, 场景.名 + "不得清除采集意图");
+          if (场景.阶段 === "发布前") {
+            assert.equal(existsSync(交付路径), true);
+            assert.equal(existsSync(证据路径), true);
+            assert.equal(existsSync(凭证路径), false);
+            assert.ok((existsSync(暂存目录) ? readdirSync(暂存目录).length : 0) >= 1);
+          } else {
+            assert.equal(existsSync(交付路径), false);
+            assert.equal(existsSync(证据路径), false);
+            assert.equal(existsSync(凭证路径), false);
+            assert.equal(existsSync(暂存目录) ? readdirSync(暂存目录).length : 0, 0);
+          }
+        }
+        assert.equal(状态.状态, "执行中");
+        const 待 = e.宿主.待核查执行();
+        assert.equal(待.length, 1, 场景.名 + "应保留占位");
+        assert.equal(e.宿主.核实结单(待[0]), false);
+        assert.equal(e.宿主.释放(e.ref), false);
+        assert.match(e.检查().reason, /待确认事项/);
+      }
+    } finally {
+      会话服务.flush = 原flush;
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+
+test("D7.1 超时首次采证第二次返修：原子替换重试期间资格变化不得提交，正常重试成功", async t => {
+  const 原link = fs.linkSync;
+  const 控制 = {
+    启用: false, 目标: null, 场景: "", 次数: 0, 首次失败: false, 动作异常: null,
+    协调: null, 会话键: null, 工作树键: null, 工作树: null,
+    停止依据: null, 状态: null, 基线: null,
+  };
+  const 换锁 = 键 => {
+    const 读 = 控制.协调.读锁(键);
+    if (读.状态 !== "好") throw new Error("锁不存在：" + 键);
+    const 旧 = 读.值;
+    if (!控制.协调.释放锁(键, 旧.令牌)) throw new Error("释放锁失败");
+    if (!控制.协调.尝试取锁(键, { 编号: 旧.编号 }).ok) throw new Error("取锁失败");
+  };
+  const 改状态时间 = 字段 => {
+    const 原 = JSON.parse(readFileSync(控制.状态, "utf8"));
+    const 新时间 = new Date(Date.parse(原[字段]) + 1000).toISOString();
+    writeFileSync(控制.状态, JSON.stringify({ ...原, [字段]: 新时间 }, null, 2));
+  };
+  fs.linkSync = (从, 到) => {
+    if (!控制.启用) return 原link(从, 到);
+    if (!控制.目标 || 规范化路径(到) !== 控制.目标) return 原link(从, 到);
+    控制.次数 += 1;
+    if (控制.次数 === 1) {
+      fs.mkdirSync(到);
+      try {
+        return 原link(从, 到);
+      } catch (err) {
+        控制.首次失败 = true;
+        try {
+          fs.rmdirSync(到);
+          if (控制.场景 === "重试期间换会话锁") 换锁(控制.会话键);
+          else if (控制.场景 === "重试期间换工作树锁") 换锁(控制.工作树键);
+          else if (控制.场景 === "重试期间切分支") {
+            execFileSync("git", ["-C", 控制.工作树, "checkout", "-b", "other"], { windowsHide: true, stdio: "pipe" });
+            writeFileSync(join(控制.工作树, "branch-change.txt"), "新分支改动\n");
+          } else if (控制.场景 === "重试期间改停止依据") {
+            const 原 = JSON.parse(readFileSync(控制.停止依据, "utf8"));
+            writeFileSync(控制.停止依据, JSON.stringify({ ...原, 消息ID: "other-message-id" }, null, 2));
+          } else if (控制.场景 === "重试期间改领取时间") 改状态时间("领取时间");
+          else if (控制.场景 === "重试期间改基线") {
+            const 原 = JSON.parse(readFileSync(控制.基线, "utf8"));
+            writeFileSync(控制.基线, JSON.stringify({ ...原, 分支: "other" }, null, 2));
+          }
+        } catch (e2) { 控制.动作异常 = e2; }
+        throw err;
+      }
+    }
+    return 原link(从, 到);
+  };
+  syncBuiltinESMExports();
+  const 场景们 = [
+    "正常重试对照", "重试期间换会话锁", "重试期间换工作树锁", "重试期间切分支",
+    "重试期间改停止依据", "重试期间改领取时间", "重试期间改基线",
+  ];
+  try {
+    for (const 场景 of 场景们) {
+      Object.assign(控制, {
+        启用: false, 目标: null, 场景, 次数: 0, 首次失败: false, 动作异常: null,
+        协调: null, 会话键: null, 工作树键: null, 工作树: null,
+        停止依据: null, 状态: null, 基线: null,
+      });
+      const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+      let 假时 = 0;
+      const 性能 = t.mock.method(performance, "now", () => 假时);
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const { 盒 } = 创建模拟收件箱();
+      e.agent.inbox = 盒;
+      const 会话服务 = e.ctx.get("sessions");
+      const 原flush = 会话服务.flush;
+      try {
+        const 执行中 = await 开始挂起执行(e);
+        await 等执行状态(e);
+        const 记 = e.记录(e.宿主);
+        const 管理 = join(记.路径, "admin");
+        const 协调 = 取协调器(e.协调目录);
+        const 会话键 = "session:" + e.a;
+        const 工作树键 = "worktree:" + 规范化路径(e.worktree);
+        const 目标路径 = 记.文件("证据凭证.json");
+        writeFileSync(join(e.worktree, "sample.txt"), "重试核验改动\n");
+        Object.assign(控制, {
+          目标: 规范化路径(目标路径), 协调, 会话键, 工作树键, 工作树: e.worktree,
+          停止依据: join(管理, "stop-basis.json"), 状态: 记.文件("状态.json"),
+          基线: 记.文件("基线.json"),
+        });
+        控制.启用 = true;
+        会话服务.flush = async () => true;
+        e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+        e.agent.cancel = () => {
+          e.agent.status = "idle";
+          e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+          return Promise.resolve();
+        };
+        假时 = 5000;
+        t.mock.timers.tick(5000);
+        const 结果 = await 取结果(执行中.结果, 场景 + "未结束本地等待");
+        assert.equal(控制.首次失败, true, 场景 + "必须确认首次 linkSync 实际失败");
+        assert.equal(控制.动作异常, null, 场景 + "动作异常");
+        const 状态 = 记.读("状态.json");
+        const 账目录 = join(管理, "采集账本");
+        const 账文件们 = existsSync(账目录) ? readdirSync(账目录) : [];
+        const 临时们 = readdirSync(记.路径).filter(n => n.startsWith(".") && n.endsWith(".tmp"));
+        assert.deepEqual(临时们, [], 场景 + "不得残留临时文件");
+        if (场景 === "正常重试对照") {
+          await 断言超时成功(e, 记, 结果, 场景);
+          assert.equal(控制.次数, 2, "首次失败后应完成第二次实际替换");
+          assert.equal(existsSync(目标路径), true);
+          assert.equal(账文件们.length, 1);
+          assert.equal(状态.状态, "超时");
+          assert.equal(状态.阶段, "已结束");
+          assert.equal(状态.采集进度, "已采集");
+          assert.equal(状态.采集代次, 1);
+          assert.equal(existsSync(join(管理, "stop.json")), true);
+        } else {
+          assert.deepEqual(结果, { ok: false }, 场景 + "必须拒绝");
+          assert.equal(existsSync(join(管理, "stop.json")), false);
+          assert.equal(existsSync(目标路径), false, 场景 + "不得写入凭证");
+          assert.equal(账文件们.length, 0, 场景 + "不得提交账本");
+          assert.equal(existsSync(记.文件("证据.json")), true, 场景 + "应保留已有现场");
+          assert.equal(existsSync(记.文件("diff.txt")), true);
+          assert.ok(readdirSync(join(管理, "采集意图")).length >= 1);
+          assert.ok(readdirSync(join(管理, "采集暂存")).length >= 1);
+          if (场景 === "重试期间换会话锁" || 场景 === "重试期间换工作树锁") {
+            assert.equal(状态.阶段, "采集证据");
+            assert.notEqual(状态.需要人工核查, true);
+          } else {
+            assert.equal(状态.阶段, "等待核查");
+            assert.equal(状态.需要人工核查, true);
+            assert.equal(状态.拟定终态, "超时");
+            assert.notEqual(状态.采集进度, "已采集");
+          }
+          const 待 = e.宿主.待核查执行();
+          assert.equal(待.length, 1);
+          assert.equal(e.宿主.核实结单(待[0]), false);
+          assert.equal(e.宿主.释放(e.ref), false);
+          assert.match(e.检查().reason, /待确认事项/);
+        }
+      } finally {
+        控制.启用 = false;
+        会话服务.flush = 原flush;
+        t.mock.timers.reset();
+        性能.mock.restore();
+      }
+    }
+  } finally {
+    控制.启用 = false;
+    fs.linkSync = 原link;
+    syncBuiltinESMExports();
+  }
+});
+
+test("D7.1 超时首次采证第二次返修：异常转入等待核查时失锁或失去身份不得覆盖状态", async t => {
+  const 场景们 = [
+    { 名: "停止依据读取失败后换会话锁", 失败: "读依据", 换锁: "session" },
+    { 名: "写凭证失败后换工作树锁", 失败: "写凭证", 换锁: "worktree" },
+    { 名: "写账本失败后换会话锁", 失败: "写账本", 换锁: "session" },
+    { 名: "写进度失败后换工作树锁", 失败: "写进度", 换锁: "worktree" },
+    { 名: "写凭证失败后换执行身份", 失败: "写凭证", 换锁: "identity" },
+    { 名: "写凭证失败不换锁对照", 失败: "写凭证", 换锁: null },
+    { 名: "写进度失败不换锁对照", 失败: "写进度", 换锁: null },
+  ];
+  for (const 场景 of 场景们) {
+    let 环境 = null, 协调 = null, 会话键 = null, 工作树键 = null, 已换 = false, 钩子异常 = null;
+    const 换锁 = 键 => {
+      const 读 = 协调.读锁(键);
+      if (读.状态 !== "好") throw new Error("锁不存在：" + 键);
+      const 旧 = 读.值;
+      if (!协调.释放锁(键, 旧.令牌)) throw new Error("释放锁失败");
+      if (!协调.尝试取锁(键, { 编号: 旧.编号 }).ok) throw new Error("取锁失败");
+    };
+    const 注入 = x => {
+      if (场景.失败 === "读依据" && x.操作 === "读管理" && String(x.路径).endsWith("stop-basis.json")) return true;
+      if (场景.失败 === "写凭证" && x.操作 === "写凭证") return true;
+      if (场景.失败 === "写账本" && x.操作 === "写账本") return true;
+      if (场景.失败 === "写进度" && x.操作 === "写状态" && x.阶段 === "采集证据" && x.采集进度 === "已采集") return true;
+      if (场景.换锁 && !已换 && x.操作 === "写状态" && x.阶段 === "等待核查") {
+        已换 = true;
+        try {
+          if (场景.换锁 === "session") 换锁(会话键);
+          else if (场景.换锁 === "worktree") 换锁(工作树键);
+          else if (场景.换锁 === "identity") {
+            const 恢复路径 = join(环境.记录(环境.宿主).路径, 环境.记录(环境.宿主).id + "-恢复.json");
+            const 原 = JSON.parse(readFileSync(恢复路径, "utf8"));
+            writeFileSync(恢复路径, JSON.stringify({ ...原, sessionId: "other-session" }), "utf8");
+          }
+        } catch (err) { 钩子异常 = err; }
+      }
+      return false;
+    };
+    const e = await 时限环境(t, { taskTimeoutMs: 5000, 故障注入: 注入 });
+    环境 = e;
+    协调 = 取协调器(e.协调目录);
+    会话键 = "session:" + e.a;
+    工作树键 = "worktree:" + 规范化路径(e.worktree);
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒 } = 创建模拟收件箱();
+    e.agent.inbox = 盒;
+    const 会话服务 = e.ctx.get("sessions");
+    const 原flush = 会话服务.flush;
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      const 记 = e.记录(e.宿主);
+      const 管理 = join(记.路径, "admin");
+      writeFileSync(join(e.worktree, "sample.txt"), "失败现场改动\n");
+      会话服务.flush = async () => true;
+      e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+      e.agent.cancel = () => {
+        e.agent.status = "idle";
+        e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+        return Promise.resolve();
+      };
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      assert.deepEqual(await 取结果(执行中.结果, 场景.名 + "未结束本地等待"), { ok: false });
+      assert.equal(钩子异常, null, 场景.名 + "钩子异常");
+      if (场景.换锁) assert.equal(已换, true, 场景.名 + "未触发换锁");
+      const 状态 = 记.读("状态.json");
+      const 账目录 = join(管理, "采集账本");
+      const 账文件们 = existsSync(账目录) ? readdirSync(账目录) : [];
+      if (场景.换锁) {
+        assert.notEqual(状态.阶段, "等待核查", 场景.名 + "不得写入等待核查");
+        assert.notEqual(状态.需要人工核查, true, 场景.名 + "不得写入核查标记");
+        if (场景.失败 === "读依据") {
+          assert.equal(状态.阶段, "已领取");
+          assert.equal(existsSync(记.文件("证据.json")), false);
+          assert.equal(账文件们.length, 0);
+        } else if (场景.失败 === "写凭证" || 场景.失败 === "写账本") {
+          assert.equal(状态.阶段, "采集证据");
+          assert.equal(existsSync(记.文件("证据.json")), true);
+          assert.equal(账文件们.length, 0);
+        } else {
+          assert.equal(状态.阶段, "采集证据");
+          assert.equal(账文件们.length, 1, "进度失败前账本已提交");
+          assert.notEqual(状态.采集进度, "已采集");
+        }
+      } else {
+        assert.equal(状态.阶段, "等待核查", 场景.名 + "应正常转待核查");
+        assert.equal(状态.需要人工核查, true);
+        assert.equal(状态.拟定终态, "超时");
+      }
+      assert.equal(existsSync(join(管理, "stop.json")), false);
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1);
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+    } finally {
+      会话服务.flush = 原flush;
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+
+test("D7.1 超时首次采证第三次返修：会话子目录形成独立 Git 仓库时停止提交并保留现场", async t => {
+  const 建独立仓 = 目录 => {
+    execFileSync("git", ["-C", 目录, "init", "-b", "develop"], { windowsHide: true, stdio: "pipe" });
+  };
+  for (const 场景 of ["正常对照", "写账本前归属变化", "写进度前归属变化"]) {
+    let 触发动作 = null, 触发条件 = null, 触发已做 = false, 动作异常 = null;
+    const 注入 = x => {
+      if (触发已做 || !触发条件 || !触发动作 || !触发条件(x)) return false;
+      触发已做 = true;
+      try { 触发动作(x); } catch (e) { 动作异常 = e; }
+      return false;
+    };
+    const e = await 时限环境(t, { taskTimeoutMs: 5000, 故障注入: 注入 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒 } = 创建模拟收件箱();
+    e.agent.inbox = 盒;
+    const 会话服务 = e.ctx.get("sessions");
+    const 原flush = 会话服务.flush;
+    try {
+      assert.equal(规范化路径(e.cwd), 规范化路径(join(e.worktree, "src")));
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      const 记 = e.记录(e.宿主);
+      const 管理 = join(记.路径, "admin");
+      const 账目录 = join(管理, "采集账本");
+      const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+      writeFileSync(join(e.worktree, "sample.txt"), "归属核验改动\n");
+      let 账本前内容 = null;
+      if (场景 === "写账本前归属变化") {
+        触发条件 = x => x.操作 === "写账本";
+        触发动作 = () => 建独立仓(join(e.worktree, "src"));
+      } else if (场景 === "写进度前归属变化") {
+        触发条件 = x => x.操作 === "写状态" && x.阶段 === "采集证据" && x.采集进度 === "已采集";
+        触发动作 = () => {
+          if (existsSync(账目录)) {
+            const 文件 = readdirSync(账目录).find(n => !n.startsWith(".") && n.endsWith(".json"));
+            if (文件) 账本前内容 = readFileSync(join(账目录, 文件), "utf8");
+          }
+          建独立仓(join(e.worktree, "src"));
+        };
+      }
+      会话服务.flush = async () => true;
+      e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+      e.agent.cancel = () => {
+        e.agent.status = "idle";
+        e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+        return Promise.resolve();
+      };
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      const 结果 = await 取结果(执行中.结果, 场景 + "未结束本地等待");
+      assert.equal(动作异常, null, 场景 + "动作异常");
+      if (场景 === "正常对照") {
+        await 断言超时成功(e, 记, 结果, 场景);
+        assert.equal(existsSync(join(账目录, readdirSync(账目录).find(n => n.endsWith(".json")))), true);
+        assert.equal(记.读("状态.json").状态, "超时");
+        assert.equal(记.读("状态.json").阶段, "已结束");
+        assert.equal(记.读("状态.json").采集进度, "已采集");
+        assert.equal(记.读("状态.json").采集代次, 1);
+        assert.equal(记.读("证据.json").采集代次, 1);
+        assert.equal(existsSync(记.文件("证据凭证.json")), true);
+        assert.equal(existsSync(join(管理, "stop.json")), true);
+      } else {
+        assert.deepEqual(结果, { ok: false }, 场景 + "必须拒绝");
+        const 状态 = 记.读("状态.json");
+        assert.equal(状态.状态, "执行中");
+        assert.equal(状态.阶段, "等待核查");
+        assert.equal(状态.需要人工核查, true);
+        assert.equal(状态.拟定终态, "超时");
+        assert.notEqual(状态.采集进度, "已采集", 场景 + "不得误标已采集");
+        assert.equal(existsSync(记.文件("证据.json")), true, 场景 + "应保留既有证据现场");
+        assert.equal(existsSync(记.文件("diff.txt")), true);
+        assert.equal(existsSync(记.文件("证据凭证.json")), true);
+        assert.ok(readdirSync(join(管理, "采集意图")).length >= 1, 场景 + "应保留采集意图");
+        assert.ok(readdirSync(join(管理, "采集暂存")).length >= 1, 场景 + "应保留可信暂存");
+        const 临时们 = existsSync(账目录) ? readdirSync(账目录).filter(n => n.endsWith(".tmp")) : [];
+        assert.deepEqual(临时们, [], 场景 + "不得残留账本临时文件");
+        if (场景 === "写进度前归属变化") {
+          const 文件 = readdirSync(账目录).find(n => !n.startsWith(".") && n.endsWith(".json"));
+          assert.ok(文件, "进度写入失败前账本已提交");
+          assert.equal(readFileSync(join(账目录, 文件), "utf8"), 账本前内容, "已提交账本不得删改");
+          assert.equal(JSON.parse(账本前内容).最近代次, 1);
+        } else {
+          assert.deepEqual(existsSync(账目录) ? readdirSync(账目录) : [], [], 场景 + "不得提交账本");
+        }
+        assert.equal(existsSync(join(管理, "stop.json")), false, 场景 + "不得发布终态");
+        assert.equal(协调.读锁(工作树键).状态, "好");
+        const 待 = e.宿主.待核查执行();
+        assert.equal(待.length, 1);
+        assert.equal(e.宿主.核实结单(待[0]), false);
+        assert.equal(e.宿主.释放(e.ref), false);
+        assert.match(e.检查().reason, /待确认事项/);
+      }
+    } finally {
+      会话服务.flush = 原flush;
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+
+test("D7.1 超时首次采证第四次返修：账本首次替换实际失败后条件变化不得入账，正常重试成功", async t => {
+  const 建独立仓 = 目录 => {
+    execFileSync("git", ["-C", 目录, "init", "-b", "develop"], { windowsHide: true, stdio: "pipe" });
+  };
+  const 原link = fs.linkSync;
+  const 控制 = {
+    打桩: false, 账目规范: null, 工作树: null, 场景: "",
+    次数: 0, 首次失败: false, 动作异常: null,
+  };
+  fs.linkSync = (从, 到) => {
+    if (!控制.打桩) return 原link(从, 到);
+    const 到规范 = 规范化路径(到);
+    if (!控制.账目规范 || !到规范.startsWith(控制.账目规范 + "/")) return 原link(从, 到);
+    控制.次数 += 1;
+    if (控制.次数 === 1) {
+      fs.mkdirSync(到);
+      try {
+        return 原link(从, 到);
+      } catch (err) {
+        控制.首次失败 = true;
+        try {
+          fs.rmdirSync(到);
+          if (控制.场景 === "重试期间归属变化") 建独立仓(join(控制.工作树, "src"));
+        } catch (e2) { 控制.动作异常 = e2; }
+        throw err;
+      }
+    }
+    return 原link(从, 到);
+  };
+  syncBuiltinESMExports();
+  try {
+    for (const 场景 of ["正常重试对照", "重试期间归属变化"]) {
+      Object.assign(控制, {
+        打桩: false, 账目规范: null, 工作树: null, 场景,
+        次数: 0, 首次失败: false, 动作异常: null,
+      });
+      const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+      let 假时 = 0;
+      const 性能 = t.mock.method(performance, "now", () => 假时);
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const { 盒 } = 创建模拟收件箱();
+      e.agent.inbox = 盒;
+      const 会话服务 = e.ctx.get("sessions");
+      const 原flush = 会话服务.flush;
+      try {
+        const 执行中 = await 开始挂起执行(e);
+        await 等执行状态(e);
+        const 记 = e.记录(e.宿主);
+        const 管理 = join(记.路径, "admin");
+        const 账目录 = join(管理, "采集账本");
+        const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+        writeFileSync(join(e.worktree, "sample.txt"), "重试核验改动\n");
+        控制.工作树 = e.worktree;
+        控制.账目规范 = 规范化路径(账目录);
+        控制.打桩 = true;
+        会话服务.flush = async () => true;
+        e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+        e.agent.cancel = () => {
+          e.agent.status = "idle";
+          e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+          return Promise.resolve();
+        };
+        假时 = 5000;
+        t.mock.timers.tick(5000);
+        const 结果 = await 取结果(执行中.结果, 场景 + "未结束本地等待");
+        assert.equal(控制.动作异常, null, 场景 + "动作异常");
+        assert.equal(控制.首次失败, true, 场景 + "必须确认首次 linkSync 实际失败");
+        const 状态 = 记.读("状态.json");
+        const 账文件们 = existsSync(账目录) ? readdirSync(账目录).filter(n => !n.startsWith(".") && n.endsWith(".json")) : [];
+        const 临时们 = existsSync(账目录) ? readdirSync(账目录).filter(n => n.endsWith(".tmp")) : [];
+        assert.deepEqual(临时们, [], 场景 + "不得残留临时文件");
+        if (场景 === "正常重试对照") {
+          await 断言超时成功(e, 记, 结果, 场景);
+          assert.equal(控制.次数, 2, "首次失败后应实际完成第二次替换");
+          assert.equal(账文件们.length, 1);
+          assert.equal(状态.状态, "超时");
+          assert.equal(状态.阶段, "已结束");
+          assert.equal(状态.采集进度, "已采集");
+          assert.equal(状态.采集代次, 1);
+          assert.equal(existsSync(join(管理, "stop.json")), true);
+        } else {
+          assert.deepEqual(结果, { ok: false }, 场景 + "必须拒绝");
+          assert.equal(控制.次数, 1, "归属变化应在第二次实际替换前被拒绝");
+          assert.equal(账文件们.length, 0, "不得提交账本");
+          assert.equal(状态.阶段, "等待核查");
+          assert.equal(状态.需要人工核查, true);
+          assert.equal(状态.拟定终态, "超时");
+          assert.notEqual(状态.采集进度, "已采集");
+          assert.equal(existsSync(记.文件("证据.json")), true);
+          assert.equal(existsSync(记.文件("diff.txt")), true);
+          assert.equal(existsSync(记.文件("证据凭证.json")), true);
+          assert.ok(readdirSync(join(管理, "采集意图")).length >= 1);
+          assert.ok(readdirSync(join(管理, "采集暂存")).length >= 1);
+          assert.equal(协调.读锁(工作树键).状态, "好");
+          assert.equal(existsSync(join(管理, "stop.json")), false);
+          const 待 = e.宿主.待核查执行();
+          assert.equal(待.length, 1);
+          assert.equal(e.宿主.核实结单(待[0]), false);
+          assert.equal(e.宿主.释放(e.ref), false);
+          assert.match(e.检查().reason, /待确认事项/);
+        }
+      } finally {
+        控制.打桩 = false;
+        会话服务.flush = 原flush;
+        t.mock.timers.reset();
+        性能.mock.restore();
+      }
+    }
+  } finally {
+    控制.打桩 = false;
+    fs.linkSync = 原link;
+    syncBuiltinESMExports();
+  }
+});
+
+test("D7.1 超时首次采证第四次返修：真实 Git 根在提交、进度或清理前不可核实即停写", async t => {
+  const 场景们 = [
+    "写账本前同名文件替换会话目录",
+    "写账本前会话目录变为裸仓库",
+    "写账本前objects目录移走",
+    "写账本前core.worktree改根",
+    "写进度前同名文件替换会话目录",
+    "写进度前core.worktree改根",
+    "清理前core.worktree改根",
+  ];
+  for (const 场景 of 场景们) {
+    let 环境 = null, 记环境 = null, 管理 = null, 触发已做 = false, 动作异常 = null, 还原 = () => {};
+    const 注入 = x => {
+      if (触发已做 || !记环境) return false;
+      let 命中 = false;
+      if (场景.startsWith("写账本前")) 命中 = x.操作 === "写账本";
+      else if (场景.startsWith("写进度前")) 命中 = x.操作 === "写状态" && x.阶段 === "采集证据" && x.采集进度 === "已采集";
+      else if (场景 === "清理前core.worktree改根") {
+        if (x.操作 !== "读管理" || !String(x.路径).endsWith("stop-basis.json")) return false;
+        try {
+          const 状态 = JSON.parse(readFileSync(记环境.文件("状态.json"), "utf8"));
+          命中 = 状态.采集进度 === "已采集";
+        } catch { 命中 = false; }
+      }
+      if (!命中) return false;
+      触发已做 = true;
+      try {
+        const src = join(环境.worktree, "src");
+        if (场景.includes("同名文件")) {
+          rmSync(src, { recursive: true, force: true });
+          writeFileSync(src, "不是目录\n");
+          还原 = () => { try { rmSync(src, { force: true }); mkdirSync(src, { recursive: true }); } catch { /* ignore */ } };
+        } else if (场景.includes("裸仓库")) {
+          rmSync(src, { recursive: true, force: true });
+          mkdirSync(src, { recursive: true });
+          execFileSync("git", ["-C", src, "init", "--bare"], { windowsHide: true, stdio: "pipe" });
+          还原 = () => { try { rmSync(src, { recursive: true, force: true }); mkdirSync(src, { recursive: true }); } catch { /* ignore */ } };
+        } else if (场景.includes("objects目录移走")) {
+          const 对象 = join(环境.worktree, ".git", "objects");
+          const 备份 = join(环境.worktree, ".git", "objects.bak");
+          fs.renameSync(对象, 备份);
+          还原 = () => { try { fs.renameSync(备份, 对象); } catch { /* ignore */ } };
+        } else {
+          const 其他 = join(环境.根, "其他工作树-" + 场景);
+          mkdirSync(其他, { recursive: true });
+          execFileSync("git", ["-C", 环境.worktree, "config", "core.worktree", 其他], { windowsHide: true, stdio: "pipe" });
+          还原 = () => { try { execFileSync("git", ["-C", 环境.worktree, "config", "--unset", "core.worktree"], { windowsHide: true, stdio: "pipe" }); } catch { /* ignore */ } };
+        }
+      } catch (e) { 动作异常 = e; }
+      return false;
+    };
+    const e = await 时限环境(t, { taskTimeoutMs: 5000, 故障注入: 注入 });
+    环境 = e;
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒 } = 创建模拟收件箱();
+    e.agent.inbox = 盒;
+    const 会话服务 = e.ctx.get("sessions");
+    const 原flush = 会话服务.flush;
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      const 记 = e.记录(e.宿主);
+      记环境 = 记;
+      管理 = join(记.路径, "admin");
+      const 账目录 = join(管理, "采集账本");
+      const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+      writeFileSync(join(e.worktree, "sample.txt"), "真实 Git 根核验改动\n");
+      let 账本前 = null;
+      if (场景 === "清理前core.worktree改根") {
+        // 进度写入后触发，记录账本内容用于核对不被改写。
+        const 原动作 = 注入;
+        // 这里通过外层状态文件读取判断，账本内容在断言前直接比较。
+        void 原动作;
+      }
+      会话服务.flush = async () => true;
+      e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+      e.agent.cancel = () => {
+        e.agent.status = "idle";
+        e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+        return Promise.resolve();
+      };
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      assert.deepEqual(await 取结果(执行中.结果, 场景 + "未结束本地等待"), { ok: false });
+      assert.equal(动作异常, null, 场景 + "动作异常");
+      assert.equal(触发已做, true, 场景 + "未触发");
+      const 状态 = 记.读("状态.json");
+      const 账文件们 = existsSync(账目录) ? readdirSync(账目录).filter(n => !n.startsWith(".") && n.endsWith(".json")) : [];
+      if (场景 === "清理前core.worktree改根") {
+        assert.equal(账文件们.length, 1);
+        assert.equal(JSON.parse(readFileSync(join(账目录, 账文件们[0]), "utf8")).最近代次, 1);
+        assert.equal(状态.阶段, "等待核查");
+        assert.equal(状态.需要人工核查, true);
+        assert.equal(状态.采集进度, "已采集", "已写入的进度应保留");
+        assert.ok(readdirSync(join(管理, "采集意图")).length >= 1, "清理前失败应保留意图");
+        assert.ok(readdirSync(join(管理, "采集暂存")).length >= 1, "清理前失败应保留暂存");
+      } else if (场景.startsWith("写进度前")) {
+        assert.equal(账文件们.length, 1, "进度失败前账本已提交");
+        assert.equal(状态.阶段, "等待核查");
+        assert.equal(状态.需要人工核查, true);
+        assert.notEqual(状态.采集进度, "已采集", "归属不可核实不得标已采集");
+        assert.ok(readdirSync(join(管理, "采集意图")).length >= 1);
+        assert.ok(readdirSync(join(管理, "采集暂存")).length >= 1);
+      } else {
+        assert.equal(账文件们.length, 0, 场景 + "不得提交账本");
+        assert.equal(状态.阶段, "等待核查");
+        assert.equal(状态.需要人工核查, true);
+        assert.equal(状态.拟定终态, "超时");
+        assert.notEqual(状态.采集进度, "已采集");
+        assert.ok(readdirSync(join(管理, "采集意图")).length >= 1);
+        assert.ok(readdirSync(join(管理, "采集暂存")).length >= 1);
+      }
+      assert.equal(existsSync(记.文件("证据.json")), true);
+      assert.equal(existsSync(记.文件("diff.txt")), true);
+      assert.equal(existsSync(记.文件("证据凭证.json")), true);
+      assert.equal(existsSync(join(管理, "stop.json")), false);
+      assert.equal(协调.读锁(工作树键).状态, "好");
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1);
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+      void 账本前;
+    } finally {
+      还原();
+      会话服务.flush = 原flush;
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+
+test("D7.1 超时首次采证历史保护：已有记录或无法确认时保留原件并停止首采", async t => {
+  const 短 = (文本, 位数 = 10) => createHash("sha256").update(String(文本)).digest("hex").slice(0, 位数);
+  const 场景们 = [
+    "正常对照", "旧交付", "不完整证据", "孤立暂存正文",
+    "已有凭证", "已有采集意图", "已有暂存清单", "已有账本", "其他执行记录",
+  ];
+  for (const 场景 of 场景们) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒 } = 创建模拟收件箱();
+    e.agent.inbox = 盒;
+    const 会话服务 = e.ctx.get("sessions");
+    const 原flush = 会话服务.flush;
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      const 记 = e.记录(e.宿主);
+      const 管理 = join(记.路径, "admin");
+      const 账目录 = join(管理, "采集账本");
+      const 意图目录 = join(管理, "采集意图");
+      const 暂存目录 = join(管理, "采集暂存");
+      const 队列键 = 短(规范化路径(记.路径), 10);
+      const 执行键 = 短(记.id, 10);
+      const 交付路径 = 记.文件("diff.txt");
+      const 证据路径 = 记.文件("证据.json");
+      const 凭证路径 = 记.文件("证据凭证.json");
+      const 意图路径 = join(意图目录, 记.id + "." + 队列键 + "." + 执行键 + ".json");
+      const 暂存清单路径 = join(暂存目录, 记.id + "." + 队列键 + "." + 执行键 + ".json");
+      const 暂存正文路径 = join(暂存目录, 记.id + "." + 队列键 + "." + 执行键 + ".diff.txt");
+      const 账本路径 = join(账目录, 记.id + "." + 队列键 + "." + 执行键 + ".json");
+      writeFileSync(join(e.worktree, "sample.txt"), "历史保护改动\n");
+      const 恢复 = 记.读("恢复.json"), 基线 = 记.读("基线.json");
+      const 原件 = [];
+      const 其他原件 = [];
+      if (场景 === "旧交付") {
+        原件.push([交付路径, Buffer.from("旧交付正文\n")]);
+      } else if (场景 === "不完整证据") {
+        const 旧证据 = {
+          编号: 记.id, 证据版本: 2, 执行ID: 记.id, 执行生命周期: 恢复.life,
+          工作区: e.worktree, startSha: 基线.startSha, 分支: 基线.分支,
+          证据完整: false, 时间: new Date().toISOString(),
+        };
+        原件.push([证据路径, Buffer.from(JSON.stringify(旧证据, null, 2))]);
+      } else if (场景 === "孤立暂存正文") {
+        原件.push([暂存正文路径, Buffer.from("孤立暂存交付正文\n")]);
+      } else if (场景 === "已有凭证") {
+        原件.push([凭证路径, Buffer.from("已有凭证内容\n")]);
+      } else if (场景 === "已有采集意图") {
+        原件.push([意图路径, Buffer.from("已有采集意图内容\n")]);
+      } else if (场景 === "已有暂存清单") {
+        原件.push([暂存清单路径, Buffer.from("已有暂存清单内容\n")]);
+      } else if (场景 === "已有账本") {
+        原件.push([账本路径, Buffer.from("已有采集账本内容\n")]);
+      } else if (场景 === "其他执行记录") {
+        const 其他键 = 短("other-execution", 10);
+        for (const [路径, 内容] of [
+          [join(记.路径, "other-diff.txt"), Buffer.from("其他执行交付\n")],
+          [join(记.路径, "other-证据.json"), Buffer.from("其他执行证据\n")],
+          [join(意图目录, 记.id + "." + 队列键 + "." + 其他键 + ".json"), Buffer.from("其他执行意图\n")],
+          [join(暂存目录, 记.id + "." + 队列键 + "." + 其他键 + ".json"), Buffer.from("其他执行暂存清单\n")],
+          [join(暂存目录, 记.id + "." + 队列键 + "." + 其他键 + ".diff.txt"), Buffer.from("其他执行暂存正文\n")],
+          [join(账目录, 记.id + "." + 队列键 + "." + 其他键 + ".json"), Buffer.from("其他执行账本\n")],
+        ]) {
+          其他原件.push([路径, 内容]);
+        }
+      }
+      for (const [路径, 内容] of [...原件, ...其他原件]) {
+        mkdirSync(dirname(路径), { recursive: true });
+        writeFileSync(路径, 内容);
+      }
+      会话服务.flush = async () => true;
+      e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+      e.agent.cancel = () => {
+        e.agent.status = "idle";
+        e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+        return Promise.resolve();
+      };
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      const 结果 = await 取结果(执行中.结果, 场景 + "未结束本地等待");
+      const 状态 = 记.读("状态.json");
+      const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+      if (场景 === "正常对照" || 场景 === "其他执行记录") {
+        await 断言超时成功(e, 记, 结果, 场景);
+        assert.equal(状态.状态, "超时");
+        assert.equal(状态.阶段, "已结束");
+        assert.equal(状态.采集进度, "已采集");
+        assert.equal(状态.采集代次, 1);
+        assert.equal(existsSync(交付路径), true);
+        assert.equal(existsSync(证据路径), true);
+        assert.equal(existsSync(凭证路径), true);
+        assert.equal(existsSync(账本路径), true);
+        assert.equal(JSON.parse(readFileSync(账本路径, "utf8")).最近代次, 1);
+        for (const [路径, 内容] of 其他原件) {
+          assert.equal(existsSync(路径), true, "其他执行文件不得删除：" + 路径);
+          assert.deepEqual(readFileSync(路径), 内容, "其他执行文件不得改写：" + 路径);
+        }
+        assert.equal(existsSync(join(管理, "stop.json")), true);
+      } else {
+        assert.deepEqual(结果, { ok: false }, 场景 + "必须拒绝");
+        for (const [路径, 内容] of 原件) {
+          assert.equal(existsSync(路径), true, 场景 + "原件不得删除：" + 路径);
+          assert.deepEqual(readFileSync(路径), 内容, 场景 + "原件必须逐字节保留");
+        }
+        if (场景 !== "旧交付") assert.equal(existsSync(交付路径), false);
+        if (场景 !== "不完整证据") assert.equal(existsSync(证据路径), false);
+        if (场景 !== "已有凭证") assert.equal(existsSync(凭证路径), false);
+        if (场景 !== "已有采集意图") assert.equal(existsSync(意图路径), false);
+        if (场景 !== "已有暂存清单") assert.equal(existsSync(暂存清单路径), false);
+        if (场景 !== "孤立暂存正文") assert.equal(existsSync(暂存正文路径), false);
+        if (场景 !== "已有账本") assert.equal(existsSync(账本路径), false);
+        assert.equal(状态.状态, "执行中");
+        assert.equal(状态.阶段, "等待核查");
+        assert.equal(状态.需要人工核查, true);
+        assert.equal(状态.拟定终态, "超时");
+        assert.notEqual(状态.采集进度, "已采集");
+        assert.equal(协调.读锁(工作树键).状态, "好");
+        assert.equal(existsSync(join(管理, "stop.json")), false);
+        const 待 = e.宿主.待核查执行();
+        assert.equal(待.length, 1);
+        assert.equal(e.宿主.核实结单(待[0]), false);
+        assert.equal(e.宿主.释放(e.ref), false);
+        assert.match(e.检查().reason, /待确认事项/);
+      }
+    } finally {
+      会话服务.flush = 原flush;
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+
+test("D7.1 超时首次采证历史保护返修：明确属于他方的旧版账本不阻断独立首代", async t => {
+  const 短 = (文本, 位数 = 10) => createHash("sha256").update(String(文本)).digest("hex").slice(0, 位数);
+  const 场景们 = [
+    { 名: "仅执行ID不同", 应用: (o, c) => ({ ...o, 执行ID: c.他执行 }), 应允许: true },
+    { 名: "仅队列不同", 应用: (o, c) => ({ ...o, 队列: c.他队列 }), 应允许: true },
+    { 名: "两者均不同", 应用: (o, c) => ({ ...o, 队列: c.他队列, 执行ID: c.他执行 }), 应允许: true },
+    { 名: "正常无旧账本", 无旧: true, 应允许: true },
+    { 名: "属于本次", 应允许: false },
+    { 名: "执行ID缺失", 应用: o => { const x = { ...o }; delete x.执行ID; return x; }, 应允许: false },
+    { 名: "执行ID非文本", 应用: o => ({ ...o, 执行ID: 123 }), 应允许: false },
+    { 名: "执行ID空字符串", 应用: o => ({ ...o, 执行ID: "" }), 应允许: false },
+    { 名: "执行ID含NUL", 应用: (o, c) => ({ ...o, 执行ID: c.他执行 + "\0" }), 应允许: false },
+    { 名: "执行ID尾随空格", 应用: (o, c) => ({ ...o, 执行ID: c.他执行 + " " }), 应允许: false },
+    { 名: "执行ID大写", 应用: (o, c) => ({ ...o, 执行ID: c.他执行.toUpperCase() }), 应允许: false },
+    { 名: "同UUID大写", 应用: (o, c) => ({ ...o, 队列: c.当前队列, 执行ID: c.当前执行.toUpperCase() }), 应允许: false },
+    { 名: "队列为空", 应用: o => ({ ...o, 队列: "" }), 应允许: false },
+    { 名: "队列含NUL", 应用: o => ({ ...o, 队列: o.队列 + "\0" }), 应允许: false },
+    { 名: "队列NUL设备名", 应用: (o, c) => ({ ...o, 队列: c.当前队列 + "/NUL", 执行ID: c.当前执行 }), 应允许: false },
+    { 名: "队列CON设备名", 应用: (o, c) => ({ ...o, 队列: c.当前队列 + "/CON", 执行ID: c.当前执行 }), 应允许: false },
+    { 名: "队列CON扩展名", 应用: (o, c) => ({ ...o, 队列: c.当前队列 + "/CON.txt", 执行ID: c.当前执行 }), 应允许: false },
+    { 名: "队列尾点空格分量", 应用: (o, c) => ({ ...o, 队列: c.当前队列 + "/sub. /q", 执行ID: c.当前执行 }), 应允许: false },
+    { 名: "队列相对路径", 应用: o => ({ ...o, 队列: "other-queue" }), 应允许: false },
+    { 名: "队列原生斜杠", 应用: (o, c) => ({ ...o, 队列: c.当前队列.replaceAll("/", "\\"), 执行ID: c.当前执行 }), 应允许: false },
+    { 名: "队列大写等价", 应用: (o, c) => ({ ...o, 队列: c.当前队列.toUpperCase(), 执行ID: c.当前执行 }), 应允许: false },
+    { 名: "队列尾斜杠", 应用: (o, c) => ({ ...o, 队列: c.当前队列 + "/", 执行ID: c.当前执行 }), 应允许: false },
+    { 名: "队列尾点", 应用: (o, c) => ({ ...o, 队列: c.当前队列 + "/.", 执行ID: c.当前执行 }), 应允许: false },
+    { 名: "队列尾空格", 应用: (o, c) => ({ ...o, 队列: c.当前队列 + " ", 执行ID: c.当前执行 }), 应允许: false },
+    { 名: "队列星号分量", 应用: (o, c) => ({ ...o, 队列: c.当前队列 + "/*", 执行ID: c.当前执行 }), 应允许: false },
+    { 名: "队列问号分量", 应用: (o, c) => ({ ...o, 队列: c.当前队列 + "/?", 执行ID: c.当前执行 }), 应允许: false },
+    { 名: "队列竖线分量", 应用: (o, c) => ({ ...o, 队列: c.当前队列 + "/|", 执行ID: c.当前执行 }), 应允许: false },
+    { 名: "队列引号分量", 应用: (o, c) => ({ ...o, 队列: c.当前队列 + '/"', 执行ID: c.当前执行 }), 应允许: false },
+    { 名: "队列非法冒号分量", 应用: (o, c) => ({ ...o, 队列: c.当前队列 + "/a:b", 执行ID: c.当前执行 }), 应允许: false },
+    { 名: "编号不同", 应用: o => ({ ...o, 编号: "other-number" }), 应允许: false },
+    { 名: "非法JSON", 原始: "{ 不是合法 json", 应允许: false },
+  ];
+  for (const 场景 of 场景们) {
+    const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒 } = 创建模拟收件箱();
+    e.agent.inbox = 盒;
+    const 会话服务 = e.ctx.get("sessions");
+    const 原flush = 会话服务.flush;
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      const 记 = e.记录(e.宿主);
+      const 管理 = join(记.路径, "admin");
+      const 状态前 = 记.读("状态.json");
+      const 当前队列 = 状态前.队列;
+      const 当前执行 = 记.id;
+      const 他执行 = randomUUID();
+      const 他队列目录 = join(e.根, "其他队列");
+      mkdirSync(他队列目录, { recursive: true });
+      const 他队列 = 规范化路径(他队列目录);
+      const 队列键 = 短(规范化路径(记.路径), 10);
+      const 执行键 = 短(记.id, 10);
+      const 旧账本路径 = join(管理, 记.id + "-采集账本.json");
+      const 新账本路径 = join(管理, "采集账本", 记.id + "." + 队列键 + "." + 执行键 + ".json");
+      const 交付路径 = 记.文件("diff.txt");
+      const 证据路径 = 记.文件("证据.json");
+      const 凭证路径 = 记.文件("证据凭证.json");
+      let 旧原文 = null;
+      if (!场景.无旧) {
+        let 对象 = {
+          版本: 2, 编号: 记.id, 队列: 当前队列, 执行ID: 当前执行,
+          工作区: 规范化路径(e.worktree),
+          条们: [{
+            代次: 1, 摘要: "旧账本摘要", 字节: 3,
+            时间: "2026-01-01T00:00:00.000Z", 补采: false, 完整: true,
+            类别: null, 截断: false, 失败项: [], 审计版本: 1, 审计摘要: "旧审计摘要",
+          }],
+          最近代次: 1, 最近摘要: "旧账本摘要", 最近字节: 3,
+          最近时间: "2026-01-01T00:00:00.000Z",
+          更新时间: "2026-01-01T00:00:00.000Z",
+        };
+        if (场景.应用) 对象 = 场景.应用(对象, { 当前队列, 当前执行, 他队列, 他执行 });
+        旧原文 = Buffer.from(场景.原始 !== undefined ? 场景.原始 : JSON.stringify(对象, null, 2));
+        mkdirSync(管理, { recursive: true });
+        writeFileSync(旧账本路径, 旧原文);
+      }
+      writeFileSync(join(e.worktree, "sample.txt"), "旧账本隔离改动\n");
+      会话服务.flush = async () => true;
+      e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+      e.agent.cancel = () => {
+        e.agent.status = "idle";
+        e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+        return Promise.resolve();
+      };
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      const 结果 = await 取结果(执行中.结果, 场景.名 + "未结束本地等待");
+      const 状态 = 记.读("状态.json");
+      const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+      if (旧原文) {
+        assert.equal(existsSync(旧账本路径), true, 场景.名 + "旧账本不得删除");
+        assert.deepEqual(readFileSync(旧账本路径), 旧原文, 场景.名 + "旧账本必须逐字节保留");
+      } else {
+        assert.equal(existsSync(旧账本路径), false);
+      }
+      if (场景.应允许) {
+        await 断言超时成功(e, 记, 结果, 场景.名);
+        assert.equal(状态.状态, "超时");
+        assert.equal(状态.阶段, "已结束");
+        assert.equal(状态.采集进度, "已采集");
+        assert.equal(状态.采集代次, 1);
+        assert.equal(existsSync(交付路径), true);
+        assert.equal(existsSync(证据路径), true);
+        assert.equal(existsSync(凭证路径), true);
+        assert.equal(existsSync(新账本路径), true, 场景.名 + "应建立独立新版第1代账本");
+        const 新账本 = JSON.parse(readFileSync(新账本路径, "utf8"));
+        assert.equal(新账本.执行ID, 当前执行);
+        assert.equal(新账本.队列, 当前队列);
+        assert.equal(新账本.最近代次, 1);
+        assert.equal(新账本.条们.length, 1);
+        assert.equal(新账本.条们[0].代次, 1);
+        assert.equal(新账本.条们[0].补采, false);
+        assert.equal(existsSync(join(管理, "stop.json")), true);
+      } else {
+        assert.deepEqual(结果, { ok: false }, 场景.名 + "必须拒绝");
+        assert.equal(状态.状态, "执行中");
+        assert.equal(状态.阶段, "等待核查", 场景.名 + "应转待核查");
+        assert.equal(状态.需要人工核查, true);
+        assert.equal(状态.拟定终态, "超时");
+        assert.notEqual(状态.采集进度, "已采集");
+        assert.equal(existsSync(新账本路径), false, 场景.名 + "不得建立新账本");
+        assert.equal(existsSync(交付路径), false);
+        assert.equal(existsSync(证据路径), false);
+        assert.equal(existsSync(凭证路径), false);
+        assert.equal(协调.读锁(工作树键).状态, "好");
+        assert.equal(existsSync(join(管理, "stop.json")), false);
+        const 待 = e.宿主.待核查执行();
+        assert.equal(待.length, 1);
+        assert.equal(e.宿主.核实结单(待[0]), false);
+        assert.equal(e.宿主.释放(e.ref), false);
+        assert.match(e.检查().reason, /待确认事项/);
+      }
+    } finally {
+      会话服务.flush = 原flush;
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+
+test("D7.1 超时首次采证历史保护返修：核验、推算代次与写账本期间旧账本身份变化即拒绝", async t => {
+  for (const 阶段 of ["证据核验", "推算代次", "写账本"]) {
+    for (const 变异 of ["队列等价写", "执行ID含NUL"]) {
+      let 旧路径 = null, 环境 = null, 记环境 = null, 当前队列 = null, 当前执行 = null, 他执行 = null;
+      let 读次数 = 0, 变异原文 = null, 钩子异常 = null;
+      const 目标次数 = 阶段 === "证据核验" ? 1 : 阶段 === "推算代次" ? 2 : 3;
+      const 注入 = x => {
+        if (!旧路径 || x.操作 !== "读管理" || String(x.路径) !== 旧路径) return false;
+        读次数 += 1;
+        if (读次数 === 目标次数) {
+          try {
+            const 原 = JSON.parse(readFileSync(旧路径, "utf8"));
+            const 新 = 变异 === "队列等价写"
+              ? { ...原, 队列: 当前队列.toUpperCase() }
+              : { ...原, 执行ID: 他执行 + "\0" };
+            变异原文 = Buffer.from(JSON.stringify(新, null, 2));
+            writeFileSync(旧路径, 变异原文);
+          } catch (e) { 钩子异常 = e; }
+        }
+        return false;
+      };
+      const e = await 时限环境(t, { taskTimeoutMs: 5000, 故障注入: 注入 });
+      环境 = e;
+      let 假时 = 0;
+      const 性能 = t.mock.method(performance, "now", () => 假时);
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const { 盒 } = 创建模拟收件箱();
+      e.agent.inbox = 盒;
+      const 会话服务 = e.ctx.get("sessions");
+      const 原flush = 会话服务.flush;
+      try {
+        const 执行中 = await 开始挂起执行(e);
+        await 等执行状态(e);
+        const 记 = e.记录(e.宿主);
+        记环境 = 记;
+        const 管理 = join(记.路径, "admin");
+        const 状态前 = 记.读("状态.json");
+        当前队列 = 状态前.队列;
+        当前执行 = 记.id;
+        他执行 = randomUUID();
+        const 他队列目录 = join(e.根, "另一队列");
+        mkdirSync(他队列目录, { recursive: true });
+        const 他队列 = 规范化路径(他队列目录);
+        const 旧账本 = {
+          版本: 2, 编号: 记.id,
+          队列: 变异 === "队列等价写" ? 他队列 : 当前队列,
+          执行ID: 变异 === "队列等价写" ? 当前执行 : 他执行,
+          工作区: 规范化路径(e.worktree),
+          条们: [{
+            代次: 1, 摘要: "旧账本摘要", 字节: 3,
+            时间: "2026-01-01T00:00:00.000Z", 补采: false, 完整: true,
+            类别: null, 截断: false, 失败项: [], 审计版本: 1, 审计摘要: "旧审计摘要",
+          }],
+          最近代次: 1, 最近摘要: "旧账本摘要", 最近字节: 3,
+          最近时间: "2026-01-01T00:00:00.000Z",
+          更新时间: "2026-01-01T00:00:00.000Z",
+        };
+        旧路径 = join(管理, 记.id + "-采集账本.json");
+        writeFileSync(旧路径, Buffer.from(JSON.stringify(旧账本, null, 2)));
+        const 队列键 = createHash("sha256").update(规范化路径(记.路径)).digest("hex").slice(0, 10);
+        const 执行键 = createHash("sha256").update(记.id).digest("hex").slice(0, 10);
+        const 新账本路径 = join(管理, "采集账本", 记.id + "." + 队列键 + "." + 执行键 + ".json");
+        writeFileSync(join(e.worktree, "sample.txt"), "旧账本变化改动\n");
+        会话服务.flush = async () => true;
+        e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+        e.agent.cancel = () => {
+          e.agent.status = "idle";
+          e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+          return Promise.resolve();
+        };
+        假时 = 5000;
+        t.mock.timers.tick(5000);
+        assert.deepEqual(await 取结果(执行中.结果, 阶段 + 变异 + "未结束本地等待"), { ok: false });
+        assert.equal(钩子异常, null);
+        assert.ok(读次数 >= 目标次数, 阶段 + 变异 + "未触发到目标读取");
+        assert.ok(变异原文, 阶段 + 变异 + "未执行身份变化");
+        assert.deepEqual(readFileSync(旧路径), 变异原文, 阶段 + 变异 + "旧账本必须逐字节保留");
+        const 状态 = 记.读("状态.json");
+        assert.equal(状态.状态, "执行中");
+        assert.equal(状态.阶段, "等待核查");
+        assert.equal(状态.需要人工核查, true);
+        assert.equal(状态.拟定终态, "超时");
+        assert.notEqual(状态.采集进度, "已采集");
+        assert.equal(existsSync(新账本路径), false, 阶段 + 变异 + "不得新增账本");
+        assert.equal(existsSync(join(管理, "stop.json")), false);
+        if (阶段 === "写账本") {
+          assert.equal(existsSync(记.文件("证据.json")), true);
+          assert.equal(existsSync(记.文件("diff.txt")), true);
+          assert.equal(existsSync(记.文件("证据凭证.json")), true);
+          assert.ok(readdirSync(join(管理, "采集意图")).length >= 1);
+          assert.ok(readdirSync(join(管理, "采集暂存")).length >= 1);
+        } else {
+          assert.equal(existsSync(记.文件("证据.json")), false);
+          assert.equal(existsSync(记.文件("diff.txt")), false);
+          assert.equal(existsSync(记.文件("证据凭证.json")), false);
+        }
+        const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+        assert.equal(协调.读锁(工作树键).状态, "好");
+        const 待 = e.宿主.待核查执行();
+        assert.equal(待.length, 1);
+        assert.equal(e.宿主.核实结单(待[0]), false);
+        assert.equal(e.宿主.释放(e.ref), false);
+        assert.match(e.检查().reason, /待确认事项/);
+      } finally {
+        会话服务.flush = 原flush;
+        t.mock.timers.reset();
+        性能.mock.restore();
+      }
+    }
+  }
+});
+
+
+test("D7.1 超时首次采证提交前后原件变化：不得入账、不得清理并保留现场", async t => {
+  const 短 = (文本, 位数 = 10) => createHash("sha256").update(String(文本)).digest("hex").slice(0, 位数);
+  const 场景们 = [
+    "写账本前改交付", "写账本前改证据分支", "写账本前改凭证代次", "写账本前改暂存清单代次",
+    "写进度前改交付", "清理前改交付",
+  ];
+  for (const 场景 of 场景们) {
+    let 记环境 = null, 状态路径 = null, 钩子已触发 = false, 钩子异常 = null, 变异原文 = null;
+    const 修改交付 = () => {
+      const 路径 = 记环境.文件("diff.txt");
+      const 新 = readFileSync(路径, "utf8") + "\n外部改动证据\n";
+      变异原文 = Buffer.from(新, "utf8");
+      writeFileSync(路径, 变异原文);
+    };
+    const 修改JSON = (路径, 改) => {
+      const 值 = JSON.parse(readFileSync(路径, "utf8"));
+      const 新 = 改(值);
+      变异原文 = Buffer.from(JSON.stringify(新, null, 2));
+      writeFileSync(路径, 变异原文);
+    };
+    const 执行变异 = () => {
+      钩子已触发 = true;
+      try {
+        const 队列键 = 短(规范化路径(记环境.路径), 10);
+        const 执行键 = 短(记环境.id, 10);
+        const 管理 = join(记环境.路径, "admin");
+        if (场景 === "写账本前改交付" || 场景 === "写进度前改交付" || 场景 === "清理前改交付") {
+          修改交付();
+        } else if (场景 === "写账本前改证据分支") {
+          修改JSON(记环境.文件("证据.json"), x => ({ ...x, 分支: "外部改动分支" }));
+        } else if (场景 === "写账本前改凭证代次") {
+          修改JSON(记环境.文件("证据凭证.json"), x => ({ ...x, 采集代次: 2 }));
+        } else if (场景 === "写账本前改暂存清单代次") {
+          修改JSON(join(管理, "采集暂存", 记环境.id + "." + 队列键 + "." + 执行键 + ".json"), x => ({ ...x, 代次: 2 }));
+        }
+      } catch (e) { 钩子异常 = e; }
+    };
+    const 注入 = x => {
+      try {
+        if (!记环境 || 钩子已触发) return false;
+        if (场景.startsWith("写账本前") && x.操作 === "写账本") {
+          执行变异();
+        } else if (场景 === "写进度前改交付" &&
+          x.操作 === "写状态" && x.阶段 === "采集证据" && x.采集进度 === "已采集") {
+          执行变异();
+        } else if (场景 === "清理前改交付" && x.操作 === "读管理" && !钩子已触发) {
+          const 状态 = JSON.parse(readFileSync(状态路径, "utf8"));
+          if (状态.阶段 === "采集证据" && 状态.采集进度 === "已采集") 执行变异();
+        }
+      } catch (e) { 钩子异常 = e; }
+      return false;
+    };
+    const e = await 时限环境(t, { taskTimeoutMs: 5000, 故障注入: 注入 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒 } = 创建模拟收件箱();
+    e.agent.inbox = 盒;
+    const 会话服务 = e.ctx.get("sessions");
+    const 原flush = 会话服务.flush;
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      const 记 = e.记录(e.宿主);
+      记环境 = 记;
+      状态路径 = 记.文件("状态.json");
+      const 管理 = join(记.路径, "admin");
+      const 队列键 = 短(规范化路径(记.路径), 10);
+      const 执行键 = 短(记.id, 10);
+      const 交付路径 = 记.文件("diff.txt");
+      const 证据路径 = 记.文件("证据.json");
+      const 凭证路径 = 记.文件("证据凭证.json");
+      const 意图路径 = join(管理, "采集意图", 记.id + "." + 队列键 + "." + 执行键 + ".json");
+      const 暂存清单路径 = join(管理, "采集暂存", 记.id + "." + 队列键 + "." + 执行键 + ".json");
+      const 暂存正文路径 = join(管理, "采集暂存", 记.id + "." + 队列键 + "." + 执行键 + ".diff.txt");
+      const 账本路径 = join(管理, "采集账本", 记.id + "." + 队列键 + "." + 执行键 + ".json");
+      writeFileSync(join(e.worktree, "sample.txt"), "提交前后原件改动\n");
+      会话服务.flush = async () => true;
+      e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+      e.agent.cancel = () => {
+        e.agent.status = "idle";
+        e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+        return Promise.resolve();
+      };
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      assert.deepEqual(await 取结果(执行中.结果, 场景 + "未结束本地等待"), { ok: false });
+      assert.equal(钩子异常, null, 场景 + "钩子异常");
+      assert.equal(钩子已触发, true, 场景 + "未触发原件变化");
+      assert.ok(变异原文, 场景 + "未记录变异原件");
+      assert.deepEqual(readFileSync(场景 === "写账本前改证据分支" ? 证据路径 :
+        场景 === "写账本前改凭证代次" ? 凭证路径 :
+        场景 === "写账本前改暂存清单代次" ? 暂存清单路径 : 交付路径), 变异原文,
+        场景 + "变异原件必须逐字节保留");
+      const 状态 = 记.读("状态.json");
+      assert.equal(状态.阶段, "等待核查", 场景 + "应转待核查");
+      assert.equal(状态.需要人工核查, true);
+      assert.equal(状态.拟定终态, "超时");
+      if (场景 === "清理前改交付") {
+        assert.equal(状态.采集进度, "已采集", "清理前遇错应保留已写进度");
+        assert.equal(状态.采集代次, 1);
+        assert.equal(existsSync(账本路径), true, "清理前已入账账本应保留");
+        assert.equal(existsSync(意图路径), true, "失败时不得清理意图");
+        assert.equal(existsSync(暂存清单路径), true, "失败时不得清理暂存清单");
+        assert.equal(existsSync(暂存正文路径), true, "失败时不得清理暂存正文");
+      } else if (场景 === "写进度前改交付") {
+        assert.notEqual(状态.采集进度, "已采集");
+        assert.equal(existsSync(账本路径), true, "写进度前已入账账本应保留");
+        assert.equal(existsSync(意图路径), true);
+        assert.equal(existsSync(暂存清单路径), true);
+        assert.equal(existsSync(暂存正文路径), true);
+      } else {
+        assert.notEqual(状态.采集进度, "已采集");
+        assert.equal(existsSync(账本路径), false, 场景 + "不得入账");
+        assert.equal(existsSync(交付路径), true);
+        assert.equal(existsSync(证据路径), true);
+        assert.equal(existsSync(凭证路径), true);
+        assert.equal(existsSync(意图路径), true);
+        assert.equal(existsSync(暂存清单路径), true);
+        assert.equal(existsSync(暂存正文路径), true);
+      }
+      assert.equal(existsSync(join(管理, "stop.json")), false);
+      const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+      assert.equal(协调.读锁(工作树键).状态, "好");
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1);
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+    } finally {
+      会话服务.flush = 原flush;
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+test("D7.1 超时首次采证账本首次替换实际失败后改交付不得入账，正常重试成功", async t => {
+  const 原link = fs.linkSync;
+  const 控制 = { 启用: false, 目标: null, 场景: "", 次数: 0, 首次失败: false, 动作异常: null, 交付路径: null, 变异原文: null };
+  fs.linkSync = (从, 到) => {
+    if (!控制.启用) return 原link(从, 到);
+    if (!控制.目标 || 规范化路径(到) !== 控制.目标) return 原link(从, 到);
+    控制.次数 += 1;
+    if (控制.次数 === 1) {
+      fs.mkdirSync(到);
+      try {
+        return 原link(从, 到);
+      } catch (err) {
+        控制.首次失败 = true;
+        try {
+          fs.rmdirSync(到);
+          if (控制.场景 === "重试期间改交付") {
+            const 新 = readFileSync(控制.交付路径, "utf8") + "\n替换重试期间改动\n";
+            控制.变异原文 = Buffer.from(新, "utf8");
+            writeFileSync(控制.交付路径, 控制.变异原文);
+          }
+        } catch (e2) { 控制.动作异常 = e2; }
+        throw err;
+      }
+    }
+    return 原link(从, 到);
+  };
+  syncBuiltinESMExports();
+  try {
+    for (const 场景 of ["正常重试对照", "重试期间改交付"]) {
+      Object.assign(控制, { 启用: false, 目标: null, 场景, 次数: 0, 首次失败: false, 动作异常: null, 交付路径: null, 变异原文: null });
+      const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+      let 假时 = 0;
+      const 性能 = t.mock.method(performance, "now", () => 假时);
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const { 盒 } = 创建模拟收件箱();
+      e.agent.inbox = 盒;
+      const 会话服务 = e.ctx.get("sessions");
+      const 原flush = 会话服务.flush;
+      try {
+        const 执行中 = await 开始挂起执行(e);
+        await 等执行状态(e);
+        const 记 = e.记录(e.宿主);
+        const 管理 = join(记.路径, "admin");
+        const 队列键 = createHash("sha256").update(规范化路径(记.路径)).digest("hex").slice(0, 10);
+        const 执行键 = createHash("sha256").update(记.id).digest("hex").slice(0, 10);
+        const 账本路径 = join(管理, "采集账本", 记.id + "." + 队列键 + "." + 执行键 + ".json");
+        const 交付路径 = 记.文件("diff.txt");
+        writeFileSync(join(e.worktree, "sample.txt"), "替换失败后原件改动\n");
+        Object.assign(控制, { 目标: 规范化路径(账本路径), 交付路径 });
+        控制.启用 = true;
+        会话服务.flush = async () => true;
+        e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+        e.agent.cancel = () => {
+          e.agent.status = "idle";
+          e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+          return Promise.resolve();
+        };
+        假时 = 5000;
+        t.mock.timers.tick(5000);
+        const 结果 = await 取结果(执行中.结果, 场景 + "未结束本地等待");
+        assert.equal(控制.首次失败, true, 场景 + "必须确认首次 linkSync 实际失败");
+        assert.equal(控制.动作异常, null);
+        const 状态 = 记.读("状态.json");
+        if (场景 === "正常重试对照") {
+          await 断言超时成功(e, 记, 结果, 场景);
+          assert.equal(控制.次数, 2);
+          assert.equal(existsSync(账本路径), true);
+          assert.equal(状态.状态, "超时");
+          assert.equal(状态.阶段, "已结束");
+          assert.equal(状态.采集进度, "已采集");
+          assert.equal(状态.采集代次, 1);
+          assert.equal(existsSync(join(管理, "stop.json")), true);
+        } else {
+          assert.deepEqual(结果, { ok: false }, 场景 + "必须拒绝");
+          assert.equal(控制.次数, 1, "改动后第二次替换不得执行");
+          assert.equal(existsSync(账本路径), false);
+          assert.equal(状态.阶段, "等待核查");
+          assert.equal(状态.需要人工核查, true);
+          assert.equal(状态.拟定终态, "超时");
+          assert.notEqual(状态.采集进度, "已采集");
+          assert.ok(控制.变异原文);
+          assert.deepEqual(readFileSync(交付路径), 控制.变异原文);
+          assert.equal(existsSync(记.文件("证据.json")), true);
+          assert.equal(existsSync(记.文件("证据凭证.json")), true);
+          assert.ok(readdirSync(join(管理, "采集意图")).length >= 1);
+          assert.ok(readdirSync(join(管理, "采集暂存")).length >= 1);
+          assert.equal(existsSync(join(管理, "stop.json")), false);
+          const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+          assert.equal(协调.读锁(工作树键).状态, "好");
+          const 待 = e.宿主.待核查执行();
+          assert.equal(待.length, 1);
+          assert.equal(e.宿主.核实结单(待[0]), false);
+          assert.equal(e.宿主.释放(e.ref), false);
+          assert.match(e.检查().reason, /待确认事项/);
+        }
+      } finally {
+        控制.启用 = false;
+        会话服务.flush = 原flush;
+        t.mock.timers.reset();
+        性能.mock.restore();
+      }
+    }
+  } finally {
+    控制.启用 = false;
+    fs.linkSync = 原link;
+    syncBuiltinESMExports();
+  }
+});
+
+
+test("D7.1 超时终态：低层宿主逐项复核后才释放，缺证据或摘要冲突保留占位", async t => {
+  const e = await 低层时限环境(t, { taskTimeoutMs: 5000 });
+  let 假时 = 0;
+  const 性能 = t.mock.method(performance, "now", () => 假时);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { 盒 } = 创建模拟收件箱();
+  e.agent.inbox = 盒;
+  const 会话服务 = e.ctx.get("sessions");
+  const 原flush = 会话服务.flush;
+  const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+  try {
+    const 执行中 = await 开始挂起执行(e);
+    await 等执行状态(e);
+    const 记 = e.记录(e.宿主);
+    const 管理 = join(记.路径, "admin");
+    writeFileSync(join(e.worktree, "sample.txt"), "超时终态改动\n");
+    会话服务.flush = async () => true;
+    e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+    e.agent.cancel = () => {
+      e.agent.status = "idle";
+      e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+      return Promise.resolve();
+    };
+    假时 = 5000;
+    t.mock.timers.tick(5000);
+    const 结果 = await 取结果(执行中.结果);
+    assert.deepEqual(结果, { ok: true, value: { executionId: 记.id } }, "低层宿主操作应先取得结单证明");
+    const 待 = e.宿主.待核查执行();
+    assert.equal(待.length, 1, "低层宿主需显式核实后才释放占位");
+    const 项 = 待[0];
+    const 状态0 = 记.读("状态.json");
+    assert.equal(状态0.状态, "超时");
+    assert.equal(状态0.阶段, "已结束");
+    assert.equal(状态0.工作区可接单, true);
+    assert.equal(状态0.需要人工核查, false);
+    assert.ok(状态0.结束时间);
+    assert.equal(existsSync(join(管理, "stop-basis.json")), true);
+    assert.equal(existsSync(join(管理, "stop.json")), true);
+    assert.equal(协调.读锁(工作树键).状态, "好", "宿主未核实前不得释放工作树锁");
+    assert.equal(协调.读锁("session:" + e.a).状态, "好");
+    const 队列键 = createHash("sha256").update(规范化路径(记.路径)).digest("hex").slice(0, 10);
+    const 执行键 = createHash("sha256").update(记.id).digest("hex").slice(0, 10);
+    const 路径们 = {
+      交付: 记.文件("diff.txt"),
+      证据: 记.文件("证据.json"),
+      凭证: 记.文件("证据凭证.json"),
+      账本: join(管理, "采集账本", 记.id + "." + 队列键 + "." + 执行键 + ".json"),
+      状态: 记.文件("状态.json"),
+      停止依据: join(管理, "stop-basis.json"),
+      停止: join(管理, "stop.json"),
+    };
+    const 改JSON = (路径, 改) => {
+      const 原 = JSON.parse(readFileSync(路径, "utf8"));
+      writeFileSync(路径, JSON.stringify(改(原), null, 2));
+    };
+    const 变化们 = [
+      ["停止依据", () => 改JSON(路径们.停止依据, x => ({ ...x, 已确认停止: false }))],
+      ["停止摘要", () => 改JSON(路径们.停止, x => ({ ...x, 停止依据摘要: "0".repeat(64) }))],
+      ["停止轮次", () => 改JSON(路径们.停止, x => ({ ...x, 轮次: x.轮次 + 1 }))],
+      ["状态阶段", () => 改JSON(路径们.状态, x => ({ ...x, 阶段: "结单中" }))],
+      ["状态代次", () => 改JSON(路径们.状态, x => ({ ...x, 采集代次: 2 }))],
+      ["证据完整性", () => 改JSON(路径们.证据, x => ({ ...x, 证据完整: false }))],
+      ["凭证代次", () => 改JSON(路径们.凭证, x => ({ ...x, 采集代次: 2 }))],
+      ["账本代次", () => 改JSON(路径们.账本, x => ({ ...x, 最近代次: 2 }))],
+      ["交付正文", () => writeFileSync(路径们.交付, readFileSync(路径们.交付, "utf8") + "\n外部篡改\n")],
+    ];
+    for (const [名, 变更] of 变化们) {
+      let 路径 = null;
+      if (名.includes("停止")) 路径 = 名 === "停止依据" ? 路径们.停止依据 : 路径们.停止;
+      else if (名.includes("状态")) 路径 = 路径们.状态;
+      else if (名.includes("证据")) 路径 = 路径们.证据;
+      else if (名.includes("凭证")) 路径 = 路径们.凭证;
+      else if (名.includes("账本")) 路径 = 路径们.账本;
+      else 路径 = 路径们.交付;
+      const 原 = readFileSync(路径);
+      try {
+        变更();
+        assert.equal(e.宿主.核实结单(项), false, 名 + "变化后不得释放");
+        assert.equal(协调.读锁(工作树键).状态, "好", 名 + "变化后工作树锁仍保留");
+        assert.equal(e.宿主.待核查执行().length, 1, 名 + "变化后保留占位");
+      } finally {
+        writeFileSync(路径, 原);
+      }
+    }
+    assert.equal(e.宿主.核实结单(项), true, "恢复原件后应核验通过");
+    assert.equal(协调.读锁(工作树键).状态, "不存在");
+    assert.equal(协调.读锁("session:" + e.a).状态, "好");
+    assert.deepEqual(e.宿主.待核查执行(), []);
+    assert.equal(e.宿主.核实结单(项), false, "重复核实不得再次成功");
+    assert.match(e.检查().reason, /待确认事项/);
+  } finally {
+    会话服务.flush = 原flush;
+    t.mock.timers.reset();
+    性能.mock.restore();
+  }
+});
+
+test("D7.1 超时终态断点：停止记录冲突、终态发布失败与原件变化均保留占位", async t => {
+  for (const 场景 of ["停止记录冲突", "终态发布失败", "终态前证据变化"]) {
+    let 记环境 = null, 变异原文 = null, 状态路径 = null;
+    const 注入 = x => {
+      if (场景 === "终态发布失败" && x.操作 === "写状态" && x.阶段 === "已结束") return true;
+      if (场景 === "终态前证据变化" && x.操作 === "读管理" && 记环境 && !变异原文) {
+        try {
+          const 状态 = JSON.parse(readFileSync(状态路径, "utf8"));
+          if (状态.阶段 === "采集证据" && 状态.采集进度 === "已采集") {
+            const 路径 = 记环境.文件("证据.json");
+            const 原 = JSON.parse(readFileSync(路径, "utf8"));
+            变异原文 = Buffer.from(JSON.stringify({ ...原, 证据完整: false }, null, 2));
+            writeFileSync(路径, 变异原文);
+          }
+        } catch { /* ignore */ }
+      }
+      return false;
+    };
+    const e = await 时限环境(t, { taskTimeoutMs: 5000, 故障注入: 注入 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒 } = 创建模拟收件箱();
+    e.agent.inbox = 盒;
+    const 会话服务 = e.ctx.get("sessions");
+    const 原flush = 会话服务.flush;
+    const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+    try {
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      const 记 = e.记录(e.宿主);
+      记环境 = 记;
+      状态路径 = 记.文件("状态.json");
+      const 管理 = join(记.路径, "admin");
+      if (场景 === "停止记录冲突") {
+        mkdirSync(管理, { recursive: true });
+        writeFileSync(join(管理, "stop.json"), Buffer.from("旧停止记录\n"));
+      }
+      writeFileSync(join(e.worktree, "sample.txt"), "断点场景改动\n");
+      会话服务.flush = async () => true;
+      e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+      e.agent.cancel = () => {
+        e.agent.status = "idle";
+        e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+        return Promise.resolve();
+      };
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      const 结果 = await 取结果(执行中.结果, 场景);
+      assert.deepEqual(结果, { ok: false }, 场景 + "不得宣告结单");
+      const 状态 = 记.读("状态.json");
+      if (场景 === "终态发布失败") assert.equal(状态.阶段, "结单中");
+      else assert.equal(状态.阶段, "等待核查", 场景 + "应转等待核查");
+      assert.equal(状态.需要人工核查, true);
+      assert.notEqual(状态.状态, "超时", 场景 + "不得发布超时终态");
+      assert.equal(协调.读锁(工作树键).状态, "好", 场景 + "应保留工作树锁");
+      assert.equal(协调.读锁("session:" + e.a).状态, "好");
+      if (场景 === "停止记录冲突") {
+        assert.deepEqual(readFileSync(join(管理, "stop.json")), Buffer.from("旧停止记录\n"), "冲突停止记录必须原样保留");
+      }
+      if (场景 === "终态前证据变化") {
+        assert.ok(变异原文, "应触发证据变化");
+        assert.deepEqual(readFileSync(记.文件("证据.json")), 变异原文, "变化原件必须保留");
+        assert.equal(existsSync(join(管理, "stop.json")), false);
+      }
+      const 待 = e.宿主.待核查执行();
+      assert.equal(待.length, 1, 场景 + "应保留占位");
+      assert.equal(e.宿主.核实结单(待[0]), false);
+      assert.equal(e.宿主.释放(e.ref), false);
+      assert.match(e.检查().reason, /待确认事项/);
+      await e.宿主.关闭();
+      const 新 = await e.打开();
+      const 待2 = 新.宿主.待核查执行();
+      assert.equal(待2.length, 1, 场景 + "重启后保留占位");
+      assert.equal(新.宿主.核实结单(待2[0]), false);
+      assert.equal(协调.读锁(工作树键).状态, "好");
+      assert.equal(记.读("状态.json").需要人工核查, true);
+      assert.notEqual(记.读("状态.json").状态, "超时");
+    } finally {
+      会话服务.flush = 原flush;
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+test("D7.1 超时终态：证明提交失败与丢回执重启均按实际提交结果复核", async t => {
+  const 故障 = 注入占位故障(t);
+  for (const 提交后 of [false, true]) {
+    const e = await 低层时限环境(t, { taskTimeoutMs: 5000 });
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { 盒 } = 创建模拟收件箱();
+    e.agent.inbox = 盒;
+    const 会话服务 = e.ctx.get("sessions");
+    const 原flush = 会话服务.flush;
+    const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+    try {
+      故障(2, 提交后);
+      const 执行中 = await 开始挂起执行(e);
+      await 等执行状态(e);
+      const 记 = e.记录(e.宿主);
+      const 管理 = join(记.路径, "admin");
+      writeFileSync(join(e.worktree, "sample.txt"), "证明断点改动\n");
+      会话服务.flush = async () => true;
+      e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+      e.agent.cancel = () => {
+        e.agent.status = "idle";
+        e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+        return Promise.resolve();
+      };
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      const 结果 = await 取结果(执行中.结果, "证明断点" + 提交后);
+      assert.equal(结果.ok, false, "证明写入异常时不得直接宣告成功");
+      assert.equal(记.读("状态.json").状态, "超时", "终态已写但摘要未确认时保留现场");
+      assert.equal(记.读("状态.json").阶段, "已结束");
+      assert.equal(existsSync(join(管理, "stop.json")), true);
+      assert.equal(existsSync(记.文件("证据.json")), true);
+      assert.equal(existsSync(记.文件("diff.txt")), true);
+      assert.equal(执行中.投递次数(), 1);
+      await e.宿主.关闭();
+      const 新 = await e.打开();
+      const 待 = 新.宿主.待核查执行();
+      assert.equal(待.length, 1, "重启后保留待核查占位");
+      const 项 = 待[0];
+      assert.equal(新.宿主.核实结单(项), 提交后, "仅在摘要已提交时可按实际记录复核放行");
+      assert.equal(协调.读锁(工作树键).状态, 提交后 ? "不存在" : "好");
+      assert.equal(新.宿主.释放(e.ref), 提交后);
+      assert.equal(新.宿主.待核查执行().length, 提交后 ? 0 : 1);
+      assert.equal(执行中.投递次数(), 1, "重启不得重投");
+    } finally {
+      会话服务.flush = 原flush;
+      t.mock.timers.reset();
+      性能.mock.restore();
+    }
+  }
+});
+
+
+test("D7.1 超时终态：释放前工作树锁换主保留占位与提问保护", async t => {
+  const e = await 低层时限环境(t, { taskTimeoutMs: 5000 });
+  let 假时 = 0;
+  const 性能 = t.mock.method(performance, "now", () => 假时);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { 盒 } = 创建模拟收件箱();
+  e.agent.inbox = 盒;
+  const 会话服务 = e.ctx.get("sessions");
+  const 原flush = 会话服务.flush;
+  const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+  try {
+    const 执行中 = await 开始挂起执行(e);
+    await 等执行状态(e);
+    const 记 = e.记录(e.宿主);
+    writeFileSync(join(e.worktree, "sample.txt"), "换锁场景改动\n");
+    会话服务.flush = async () => true;
+    e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+    e.agent.cancel = () => {
+      e.agent.status = "idle";
+      e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+      return Promise.resolve();
+    };
+    假时 = 5000;
+    t.mock.timers.tick(5000);
+    const 结果 = await 取结果(执行中.结果);
+    assert.deepEqual(结果, { ok: true, value: { executionId: 记.id } });
+    const [项] = e.宿主.待核查执行();
+    assert.ok(项);
+    const 旧锁 = 协调.读锁(工作树键);
+    assert.equal(旧锁.状态, "好");
+    assert.equal(协调.释放锁(工作树键, 旧锁.值.令牌), true);
+    const 新锁 = 协调.尝试取锁(工作树键, { 编号: "other-owner" });
+    assert.equal(新锁.ok, true);
+    assert.equal(e.宿主.核实结单(项), false, "锁换主后不得释放");
+    assert.equal(协调.读锁(工作树键).值.令牌, 新锁.令牌, "异主锁不得被清理");
+    assert.equal(e.宿主.待核查执行().length, 1);
+    assert.match(e.检查().reason, /待确认事项/);
+    assert.equal(协调.读锁("session:" + e.a).状态, "好");
+  } finally {
+    会话服务.flush = 原flush;
+    t.mock.timers.reset();
+    性能.mock.restore();
+  }
+});
+
+
+test("D7.1 超时首次采证首次写入竞争：每次实际替换前不覆盖既有文件，正常重试成功", async t => {
+  const 原link = fs.linkSync;
+  const 控制 = {
+    启用: false, 目标: null, 场景: "", 正常: false, 次数: 0, 首次失败: false,
+    动作异常: null, 冲突内容: null, 冲突路径: null, 旧账本路径: null, 旧账本内容: null,
+  };
+  fs.linkSync = (从, 到) => {
+    if (!控制.启用) return 原link(从, 到);
+    if (!控制.目标 || 规范化路径(到) !== 控制.目标) return 原link(从, 到);
+    控制.次数 += 1;
+    if (控制.次数 === 1) {
+      fs.mkdirSync(到);
+      try {
+        return 原link(从, 到);
+      } catch (err) {
+        控制.首次失败 = true;
+        try {
+          fs.rmdirSync(到);
+          if (控制.场景 === "账本旧归属") {
+            mkdirSync(dirname(控制.旧账本路径), { recursive: true });
+            writeFileSync(控制.旧账本路径, 控制.旧账本内容);
+          } else if (!控制.正常) {
+            writeFileSync(到, 控制.冲突内容);
+          }
+        } catch (e2) { 控制.动作异常 = e2; }
+        throw err;
+      }
+    }
+    return 原link(从, 到);
+  };
+  syncBuiltinESMExports();
+  const 场景们 = ["意图", "暂存正文", "暂存清单", "交付正文", "证据", "凭证", "账本", "账本旧归属"];
+  try {
+    for (const 场景 of 场景们) {
+      for (const 正常 of 场景 === "账本旧归属" ? [false] : [false, true]) {
+        Object.assign(控制, {
+          启用: false, 目标: null, 场景, 正常, 次数: 0, 首次失败: false,
+          动作异常: null, 冲突内容: null, 冲突路径: null, 旧账本路径: null, 旧账本内容: null,
+        });
+        const e = await 时限环境(t, { taskTimeoutMs: 5000 });
+        let 假时 = 0;
+        const 性能 = t.mock.method(performance, "now", () => 假时);
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+        const { 盒 } = 创建模拟收件箱();
+        e.agent.inbox = 盒;
+        const 会话服务 = e.ctx.get("sessions");
+        const 原flush = 会话服务.flush;
+        const 协调 = 取协调器(e.协调目录), 工作树键 = "worktree:" + 规范化路径(e.worktree);
+        try {
+          const 执行中 = await 开始挂起执行(e);
+          await 等执行状态(e);
+          const 记 = e.记录(e.宿主);
+          const 管理 = join(记.路径, "admin");
+          const 队列键 = createHash("sha256").update(规范化路径(记.路径)).digest("hex").slice(0, 10);
+          const 执行键 = createHash("sha256").update(记.id).digest("hex").slice(0, 10);
+          const 当前队列 = 记.读("状态.json").队列;
+          const 意图路径 = join(管理, "采集意图", 记.id + "." + 队列键 + "." + 执行键 + ".json");
+          const 暂存正文路径 = join(管理, "采集暂存", 记.id + "." + 队列键 + "." + 执行键 + ".diff.txt");
+          const 暂存清单路径 = join(管理, "采集暂存", 记.id + "." + 队列键 + "." + 执行键 + ".json");
+          const 交付路径 = 记.文件("diff.txt");
+          const 证据路径 = 记.文件("证据.json");
+          const 凭证路径 = 记.文件("证据凭证.json");
+          const 账本路径 = join(管理, "采集账本", 记.id + "." + 队列键 + "." + 执行键 + ".json");
+          const 旧账本路径 = join(管理, 记.id + "-采集账本.json");
+          const 目标路径 = 场景 === "意图" ? 意图路径 :
+            场景 === "暂存正文" ? 暂存正文路径 :
+            场景 === "暂存清单" ? 暂存清单路径 :
+            场景 === "交付正文" ? 交付路径 :
+            场景 === "证据" ? 证据路径 :
+            场景 === "凭证" ? 凭证路径 : 账本路径;
+          控制.冲突内容 = Buffer.from("竞争文件-" + 场景 + "\n");
+          控制.旧账本内容 = Buffer.from(JSON.stringify({
+            版本: 2, 编号: 记.id, 队列: 当前队列, 执行ID: 记.id,
+            工作区: 规范化路径(e.worktree),
+            条们: [{ 代次: 1, 摘要: "旧摘要", 字节: 3, 时间: "2026-01-01T00:00:00.000Z",
+              补采: false, 完整: true, 类别: null, 截断: false, 失败项: [], 审计版本: 1, 审计摘要: "旧" }],
+            最近代次: 1, 最近摘要: "旧摘要", 最近字节: 3, 最近时间: "2026-01-01T00:00:00.000Z",
+            更新时间: "2026-01-01T00:00:00.000Z",
+          }, null, 2));
+          Object.assign(控制, {
+            目标: 规范化路径(目标路径), 冲突路径: 目标路径,
+            旧账本路径, 旧账本内容: 控制.旧账本内容,
+          });
+          writeFileSync(join(e.worktree, "sample.txt"), "首次写入竞争改动\n");
+          会话服务.flush = async () => true;
+          e.agent.whenIdle = async () => { e.agent.status = "idle"; return undefined; };
+          e.agent.cancel = () => {
+            e.agent.status = "idle";
+            e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+            return Promise.resolve();
+          };
+          控制.启用 = true;
+          假时 = 5000;
+          t.mock.timers.tick(5000);
+          const 结果 = await 取结果(执行中.结果, 场景 + (正常 ? "正常" : "冲突") + "未结束本地等待");
+          assert.equal(控制.首次失败, true, 场景 + "必须确认首次 linkSync 实际失败");
+          assert.equal(控制.动作异常, null, 场景 + "动作异常");
+          if (正常) {
+            assert.equal(控制.次数, 2, 场景 + "应完成无冲突第二次替换");
+            await 断言超时成功(e, 记, 结果, 场景 + "正常重试");
+            assert.equal(existsSync(账本路径), true);
+            assert.equal(JSON.parse(readFileSync(账本路径, "utf8")).最近代次, 1);
+            assert.equal(existsSync(旧账本路径), false);
+          } else {
+            assert.deepEqual(结果, { ok: false }, 场景 + "竞争写盘失败不得宣告成功");
+            assert.equal(控制.次数, 1, 场景 + "竞争出现后不得再次实际替换");
+            if (场景 === "账本旧归属") {
+              assert.equal(existsSync(旧账本路径), true, "归属本次的旧版账本不得删除");
+              assert.deepEqual(readFileSync(旧账本路径), 控制.旧账本内容, 场景 + "旧版本次账本必须逐字节保留");
+              assert.equal(existsSync(账本路径), false, "不得另建新版账本");
+            } else {
+              assert.equal(existsSync(控制.冲突路径), true, 场景 + "竞争原件不得删除");
+              assert.deepEqual(readFileSync(控制.冲突路径), 控制.冲突内容, 场景 + "竞争文件必须逐字节保留");
+              assert.equal(existsSync(账本路径), 场景 === "账本" ? true : false);
+              if (场景 === "账本") assert.deepEqual(readFileSync(账本路径), 控制.冲突内容);
+            }
+            const 状态 = 记.读("状态.json");
+            assert.equal(状态.阶段, "等待核查", 场景 + "应转等待核查");
+            assert.equal(状态.需要人工核查, true);
+            assert.equal(状态.拟定终态, "超时");
+            assert.notEqual(状态.采集进度, "已采集");
+            assert.equal(existsSync(join(管理, "stop.json")), false);
+            assert.equal(协调.读锁(工作树键).状态, "好", 场景 + "不得放锁");
+            assert.equal(协调.读锁("session:" + e.a).状态, "好", 场景 + "不得放会话锁");
+            const 意图们 = existsSync(join(管理, "采集意图")) ? readdirSync(join(管理, "采集意图")).filter(n => n.endsWith(".json")) : [];
+            assert.ok(意图们.length >= 1, 场景 + "不得清理采集意图");
+            const 暂存目录 = join(管理, "采集暂存");
+            const 暂存们 = existsSync(暂存目录) ? readdirSync(暂存目录) : [];
+            if (场景 !== "意图") assert.ok(暂存们.length >= 1, 场景 + "不得清理已有暂存");
+            const 残余临时 = [];
+            for (const 目录 of [记.路径, join(管理, "采集意图"), 暂存目录, join(管理, "采集账本")]) {
+              if (existsSync(目录)) for (const 名 of readdirSync(目录)) if (名.startsWith(".") && 名.endsWith(".tmp")) 残余临时.push(join(目录, 名));
+            }
+            assert.deepEqual(残余临时, [], 场景 + "不得残留临时文件");
+            const 待 = e.宿主.待核查执行();
+            assert.equal(待.length, 1, 场景 + "应保留占位");
+            assert.equal(e.宿主.核实结单(待[0]), false);
+            assert.equal(e.宿主.释放(e.ref), false);
+            assert.match(e.检查().reason, /待确认事项/);
+          }
+        } finally {
+          控制.启用 = false;
+          会话服务.flush = 原flush;
+          t.mock.timers.reset();
+          性能.mock.restore();
+        }
+      }
+    }
+  } finally {
+    控制.启用 = false;
+    fs.linkSync = 原link;
+    syncBuiltinESMExports();
+  }
+});
+
+test("D7.1 超时首次采证：目标在核验后被抢占也不覆盖，静态更新仍可替换", async t => {
+  const { 原子写文件 } = await import("../lib/atomic.js");
+  const dir = mkdtempSync(join(tmpdir(), "wb-first-write-"));
+  const target = join(dir, "proof");
+  const original = fs.linkSync;
+  try {
+    let hit = 0;
+    fs.linkSync = (from, to) => {
+      if (to === target) {
+        hit++;
+        writeFileSync(target, "其他记录", { flag: "wx" });
+      }
+      return original(from, to);
+    };
+    syncBuiltinESMExports();
+    const r = 原子写文件(target, "本次记录", () => true, { 不覆盖: true });
+    assert.equal(hit, 1);
+    assert.equal(r.ok, false);
+    assert.equal(readFileSync(target, "utf8"), "其他记录");
+    assert.deepEqual(readdirSync(dir), ["proof"]);
+    assert.ok(原子写文件(target, "正常更新").ok);
+    assert.equal(readFileSync(target, "utf8"), "正常更新");
+  } finally {
+    fs.linkSync = original;
+    syncBuiltinESMExports();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const 领取 of [false, true]) test("D7.1 管道到期：查询与原号重试区分" + (领取 ? "执行超时" : "到期未领取"), async t => {
+  const e = await 任务站(t);
+  const { agent, client, 派, taskId, 终态, ctx, 发, 宿主 } = e;
+  ctx.provide("agents", { get: id => id === e.a ? agent : undefined });
+  const { 盒 } = 创建模拟收件箱();
+  agent.inbox = 盒;
+  agent.status = "running";
+  agent.cancel = async () => {
+    agent.status = "idle";
+    发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+  };
+  const 投递 = t.mock.method(agent, "followup", 消息 => {
+    if (!领取) return 盒.nextTurn.push(消息);
+    发("turn/start", { turn: 3 });
+    发("user/message", { id: 消息.id });
+  });
+  assert.equal((await client.发(派)).state, "accepted");
+  for (let i = 0; i < 200 && !投递.mock.callCount(); i++) await 等待(20);
+  assert.equal(投递.mock.callCount(), 1);
+  await 等执行状态(e, 领取 ? "已领取" : "已投递");
+  const 性能 = t.mock.method(performance, "now", () => 1e12);
+  try {
+    发("assistant/message", { turn: 3, message: { content: [{ type: "text", text: "到期" }] } });
+    await 时限事件循环();
+  } finally { 性能.mock.restore(); }
+  const 预期 = { state: 领取 ? "timeout" : "expired_unclaimed", taskId };
+  assert.deepEqual(await 终态(), 预期);
+  assert.deepEqual(await client.发(派), 预期);
+  assert.equal(投递.mock.callCount(), 1);
+  assert.deepEqual(宿主.待核查执行(), []);
+  assert.equal((await e.已绑定())[0].callCount, 领取 ? 1 : 0);
+});
+
+for (const 情况 of ["提交前失败", "提交后丢回执", "停止依据变化", "注入交付", "伪造领取时间"]) {
+  test("D7.1 未执行证明重启：" + 情况, async t => {
+    const 故障 = 注入占位故障(t);
+    const 计数 = 模拟计数故障(t);
+    const e = await 低层时限环境(t, { taskTimeoutMs: 5000 });
+    const { 盒, 记录 } = 创建模拟收件箱();
+    e.agent.inbox = 盒;
+    let 假时 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 假时);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      if (情况.startsWith("提交")) 故障(2, 情况 === "提交后丢回执");
+      const 投递 = await 开始未领取投递(e, 盒);
+      const 记 = e.记录();
+      writeFileSync(join(e.worktree, "sample.txt"), "无关工作");
+      假时 = 5000;
+      t.mock.timers.tick(5000);
+      const 结果 = await 取结果(投递.结果P);
+      assert.equal(结果.ok, !情况.startsWith("提交"));
+      assert.equal(记.读("状态.json").领取时间, null);
+      assert.equal(existsSync(记.文件("diff.txt")), false);
+      assert.equal(记录.摘除.length, 1);
+      await e.宿主.关闭();
+      if (情况 === "停止依据变化") writeFileSync(join(记.路径, "admin", "stop-basis.json"), "{}");
+      if (情况 === "注入交付") writeFileSync(记.文件("diff.txt"), "无关工作");
+      if (情况 === "伪造领取时间") writeFileSync(记.文件("状态.json"),
+        JSON.stringify({ ...记.读("状态.json"), 领取时间: new Date().toISOString() }));
+      const 新 = await e.打开();
+      const [项] = 新.宿主.待核查执行();
+      assert.ok(项);
+      const 放行 = 情况 === "提交后丢回执";
+      assert.equal(新.宿主.核实结单(项), 放行);
+      assert.equal(新.宿主.核实结单(项), false);
+      assert.equal(新.宿主.待核查执行().length, 放行 ? 0 : 1);
+      assert.equal(计数.写次数(), 0);
+      assert.equal(记录.摘除.length, 1);
+    } finally { t.mock.timers.reset(); 性能.mock.restore(); }
+  });
+}
+
+for (const 场景 of ["登记代理消失", "工作树换主", "分支变化", "交付变化", "停止记录冲突", "终态重试依据变化", "未领取原消息重现"]) {
+  test("D7.1 终态写入保护：" + 场景, async t => {
+    let 修订, 命中 = 0;
+    const 注入 = x => {
+      if (修订 && !命中 && x.操作 === "写状态" && x.阶段 === "已结束" &&
+          !["停止记录冲突", "终态重试依据变化"].includes(场景)) {
+        命中++;
+        修订();
+      }
+      return false;
+    };
+    const e = await 时限环境(t, { taskTimeoutMs: 5000, 故障注入: 注入 });
+    let 时间 = 0;
+    const 性能 = t.mock.method(performance, "now", () => 时间);
+    const { 盒 } = 创建模拟收件箱();
+    e.agent.inbox = 盒;
+    const 协调 = 取协调器(e.协调目录), 键 = "worktree:" + 规范化路径(e.worktree);
+    let 新锁;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const 原改名 = fs.renameSync, 原链接 = fs.linkSync;
+    try {
+      const 未领 = 场景 === "未领取原消息重现";
+      const 执行 = 未领 ? await 开始未领取投递(e, 盒) : await 开始挂起执行(e);
+      if (!未领) await 等执行状态(e);
+      const 记 = e.记录(), 管理 = join(记.路径, "admin");
+      const stop = join(管理, "stop.json");
+      修订 = () => {
+        if (未领) 盒.nextStep.push(执行.原消息);
+        if (场景 === "登记代理消失") e.代理登记.当前 = null;
+        if (场景 === "分支变化") e.git("switch", "-c", "new-branch");
+        if (场景 === "交付变化") fs.appendFileSync(记.文件("diff.txt"), "变化");
+        if (场景 === "工作树换主") {
+          协调.释放锁(键, 协调.读锁(键).值.令牌);
+          新锁 = 协调.尝试取锁(键, { 编号: "new-owner" });
+        }
+      };
+      if (场景 === "停止记录冲突") fs.linkSync = (从, 到) => {
+        if (到 === stop && !命中) { 命中++; writeFileSync(到, "保留原件", { flag: "wx" }); }
+        return 原链接(从, 到);
+      };
+      if (场景 === "终态重试依据变化") fs.renameSync = (从, 到) => {
+        if (到 === 记.文件("状态.json") && !命中 && JSON.parse(readFileSync(从)).阶段 === "已结束") {
+          命中++;
+          writeFileSync(join(管理, "stop-basis.json"), "{}");
+          throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        }
+        return 原改名(从, 到);
+      };
+      syncBuiltinESMExports();
+      e.agent.cancel = async () => {
+        e.agent.status = "idle";
+        e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+      };
+      时间 = 5000;
+      t.mock.timers.tick(5000);
+      assert.deepEqual(await 取结果(未领 ? 执行.结果P : 执行.结果), { ok: false });
+      assert.equal(命中, 1);
+      const 状态 = 记.读("状态.json");
+      assert.notEqual(状态.阶段, "已结束");
+      assert.equal(状态.工作区可接单, false);
+      const [项] = e.宿主.待核查执行();
+      assert.ok(项);
+      assert.equal(e.宿主.核实结单(项), false);
+      assert.equal(协调.读锁(键).状态, "好");
+      if (场景 === "工作树换主") assert.equal(协调.读锁(键).值.令牌, 新锁.令牌);
+      if (场景 === "停止记录冲突") assert.equal(readFileSync(stop, "utf8"), "保留原件");
+      if (场景 === "分支变化") assert.equal(e.git("branch", "--show-current").toString().trim(), "new-branch");
+    } finally {
+      fs.renameSync = 原改名;
+      fs.linkSync = 原链接;
+      t.mock.timers.reset();
+      性能.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+}
+
+test("D7.2 临时管道等待截止、续取与完成唤醒不重派", async t => {
+  const { client, 派, 查, taskId, agent, 已绑定, origin } = await 任务站(t);
+  const 命令 = { ...查, op: "wait", waitSeconds: 900 };
+  const 他方 = await 客户连接(t, origin);
+  const 开始 = Promise.withResolvers(), 收尾 = Promise.withResolvers();
+  const 投递 = t.mock.method(agent, "followup");
+  agent.whenIdle = () => { 开始.resolve(); return 收尾.promise; };
+  const 终 = { state: "completed", taskId };
+  try {
+    assert.deepEqual(await client.发(命令), { state: "unavailable" });
+    assert.equal((await client.发(派)).state, "accepted");
+    await 开始.promise;
+    assert.deepEqual(await 他方.发(命令), { state: "unavailable" });
+    const 截止 = { state: "wait_elapsed", taskId, progress: "running", canResume: true };
+    assert.deepEqual(await client.发({ ...命令, waitSeconds: 0 }), 截止);
+    const 起点 = performance.now();
+    assert.deepEqual(await client.发({ ...命令, waitSeconds: 1 }), 截止);
+    assert.ok(performance.now() - 起点 >= 990);
+    let 已回 = false;
+    const 等候 = client.发(命令).then(x => { 已回 = true; return x; });
+    await 等待(250);
+    assert.equal(已回, false);
+    收尾.resolve();
+    assert.deepEqual(await 等候, 终);
+    assert.deepEqual(await client.发({ ...命令, waitSeconds: 0 }), 终);
+    assert.equal(投递.mock.callCount(), 1);
+    assert.equal((await 已绑定())[0].callCount, 1);
+  } finally { 收尾.resolve(); }
+});
+
+for (const 撤权 of [false, true]) test("D7.2 登记调用中断等待后" + (撤权 ? "撤权唤醒且隐去任务号" : "并行续取原任务"), async t => {
+  const { 发令, 派, 查单, 身份, agent, 解绑, 已绑定 } = await 分次环境(t);
+  const 命令 = { ...查单, op: "wait", waitSeconds: 28800 };
+  const 投递 = t.mock.method(agent, "followup");
+  const 开始 = Promise.withResolvers(), 收尾 = Promise.withResolvers();
+  agent.whenIdle = () => { 开始.resolve(); return 收尾.promise; };
+  try {
+    assert.equal((await 发令(派)).state, "accepted");
+    await 开始.promise;
+    await 发令(命令, 身份, true);
+    for (const waitSeconds of [-1, 1.5, 28801, true, "900"]) {
+      assert.equal(await 发令({ ...命令, waitSeconds }), null);
+    }
+    assert.equal(await 发令({ ...命令, extra: 1 }), null);
+    assert.deepEqual(await 发令({ ...命令, taskId: crypto.randomUUID() }), { state: "unavailable" });
+    const 等候 = Promise.all([发令(命令), 发令(命令)]);
+    await 等待(250);
+    assert.equal((await 发令(查单)).state, "running");
+    if (撤权) {
+      assert.ok((await 解绑((await 已绑定())[0].actionId)).data.ok);
+      for (const r of await 等候) assert.deepEqual(r, { state: "unavailable" });
+      assert.deepEqual(await 发令(命令), { state: "unavailable" });
+    } else {
+      收尾.resolve();
+      for (const r of await 等候) assert.deepEqual(r, { state: "completed", taskId: 派.taskId });
+      assert.equal((await 已绑定())[0].callCount, 1);
+    }
+    assert.equal(投递.mock.callCount(), 1);
+  } finally { 收尾.resolve(); }
+});
+
+test("D7.2 单调时钟 899/900/901 秒，等待截止不结束任务，续等只交付一次", async t => {
+  const { client, 派, 查, taskId, agent } = await 任务站(t);
+  const 投递 = t.mock.method(agent, "followup");
+  const 开始 = Promise.withResolvers(), 收尾 = Promise.withResolvers();
+  agent.whenIdle = () => { 开始.resolve(); return 收尾.promise; };
+  const 命令 = { ...查, op: "wait", waitSeconds: 900 };
+  assert.equal((await client.发(派)).state, "accepted");
+  await 开始.promise;
+  const 起点 = performance.now();
+  let 现在 = 起点, 回调, 定时数 = 0;
+  const 定时们 = [];
+  const 时钟 = t.mock.method(performance, "now", () => 现在);
+  const 原定时 = globalThis.setTimeout;
+  const 计时 = t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    if (ms !== 900000 && !(定时数 === 1 && ms === 1000)) return 原定时(fn, ms, ...args);
+    定时数++;
+    回调 = fn;
+    const 定时 = 原定时(fn, 900000, ...args);
+    定时们.push(定时);
+    return 定时;
+  });
+  try {
+    const 等候 = client.发(命令);
+    for (let i = 0; i < 200 && !回调; i++) await 等待(10);
+    assert.ok(回调);
+    现在 = 起点 + 899000;
+    回调();
+    assert.equal(定时数, 2, "提前触发必须重新按剩余时间等待");
+    现在 = 起点 + 900000;
+    回调();
+    assert.deepEqual(await 等候, { taskId, state: "wait_elapsed", progress: "running", canResume: true });
+    现在 = 起点 + 901000;
+    assert.deepEqual(await client.发(查), { taskId, state: "running" });
+  } finally {
+    时钟.mock.restore();
+    计时.mock.restore();
+    for (const 定时 of 定时们) clearTimeout(定时);
+    收尾.resolve();
+  }
+  assert.deepEqual(await client.发(命令), { taskId, state: "completed" });
+  assert.equal(投递.mock.callCount(), 1);
+});
+
+test("D7.2 默认时限在1200秒确认停止，4340秒迟到结果不能覆盖或重投", async t => {
+  const e = await 时限环境(t);
+  let 时间 = 0;
+  const 时钟 = t.mock.method(performance, "now", () => 时间);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  e.agent.inbox = 创建模拟收件箱().盒;
+  const 取消 = e.agent.cancel = t.mock.fn(async () => {
+    e.agent.status = "idle";
+    e.发("turn/end", { turn: 3, reason: { kind: "aborted" } });
+  });
+  try {
+    const 执行 = await 开始挂起执行(e);
+    const 记 = e.记录();
+    时间 = 1200000;
+    t.mock.timers.tick(时间);
+    await 断言超时成功(e, 记, await 取结果(执行.结果));
+    const 文件 = 记.文件("状态.json"), 原件 = readFileSync(文件);
+    时间 = 4340000;
+    t.mock.timers.tick(3140000);
+    e.发("turn/end", { turn: 3, reason: { kind: "completed" } });
+    await 时限事件循环();
+    assert.deepEqual(readFileSync(文件), 原件);
+    assert.equal(执行.投递次数(), 1);
+    assert.equal(取消.mock.callCount(), 1);
+  } finally { t.mock.timers.reset(); 时钟.mock.restore(); }
 });
