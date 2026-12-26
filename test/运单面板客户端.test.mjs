@@ -70,7 +70,7 @@ const 假ctx = {
 const 处理器 = 面板.建面板处理器({ ctx: 假ctx, 包名: "dsh-waybill", 版本: 包版本,
   管理能力: () => ({ dynamicBinding: !!状态.动态, projectScope: !!状态.动态?.projects, targetSelection: !!状态.动态?.targets,
     invitationCodes: !!状态.动态?.invitations, applicationReview: !!状态.动态?.reviews,
-    applicationApproval: !!状态.动态?.reviews }) });
+    applicationApproval: !!状态.动态?.reviews, rebind: !!状态.动态?.rebind }) });
 
 function 捕获调用(req) {
   return new Promise((resolve) => {
@@ -1118,6 +1118,80 @@ test("D4 在途发码隐藏后丢弃迟到响应，复制失败仅允许用户�
   await 等待条件("document.body.innerText.includes('绑定指令已复制')");
   assert.equal(e.操作().length, 1);
   assert.deepEqual(异常们, []);
+});
+
+function 换绑样本(场景) {
+  const d = 邀请样本();
+  d.rebind = d.reviews = true;
+  const old = d.绑定;
+  d.respond = op => {
+    if (op !== "rebind") return [200, d.表];
+    if (场景 === "失权") return [403, {}];
+    d.表.bound = d.表.bound.filter(x => x !== old);
+    const r = { ok: true, rowId: old.rowId, pendingCleanup: 场景 === "收尾", invitation: null };
+    if (场景 === "收尾" || 场景 === "停发") return [200, r];
+    const deadline = d.期限, inviteView = crypto.randomUUID();
+    d.code = "DEMO".padEnd(22, "_") + "." + "REPLACE".padEnd(32, "0");
+    d.表.pending = [{ title: old.title, sessionShort: old.sessionShort, worktreeShort: old.worktreeShort,
+      branch: old.branch, deadline, inviteView, hasApplication: false }];
+    r.invitation = { ok: true, deadline, inviteView, code: d.code };
+    if (场景 === "错行") r.rowId = d.表.bound[0].rowId;
+    if (场景 === "重发") d.表.pending[0].inviteView = crypto.randomUUID();
+    if (场景 === "断流") return ["cut"];
+    return [200, r, 场景 === "隐藏" ? 420 : 60];
+  };
+  return d;
+}
+
+test("E1 换绑仅限生效行，核对客户端和历史，双击只发一次，新码核对后展示", async () => {
+  const d = 换绑样本();
+  await 打开动态页(d);
+  await 点按钮("换绑");
+  await 等待条件("!!window.__h.找弹窗('确认换绑')");
+  const 文本 = await 求值("document.querySelector('dialog').innerText");
+  for (const s of [d.绑定.clientId, "对话历史", "不会自动停止", "单独批准", "不会恢复"]) assert.ok(文本.includes(s), s);
+  assert.equal(await 求值("document.querySelector('dialog').scrollTop"), 0);
+  await 截图("E1-confirm.png");
+  await 点按钮("取消", "document.querySelector('dialog')");
+  assert.deepEqual(d.请求(), []);
+  await 点按钮("换绑");
+  await 等待条件("!!window.__h.找弹窗('确认换绑')");
+  await 求值("var b=document.querySelector('dialog .wb-danger');b.click();b.click()");
+  await 等待条件("!!document.querySelector('.wb-ticket')?.textContent");
+  assert.equal(await 求值("document.querySelector('.wb-ticket').textContent"), d.code);
+  assert.deepEqual(d.请求(), [["rebind", { actionId: d.绑定.actionId, rowId: d.绑定.rowId }]]);
+  assert.equal(await 求值("document.body.innerHTML.includes(" + JSON.stringify(d.绑定.clientId) + ")"), false);
+  await 点按钮("关闭", "document.querySelector('dialog')");
+  await 等待条件("!document.querySelector('dialog')");
+  assert.equal(await 求值("document.body.innerHTML.includes(" + JSON.stringify(d.code) + ")"), false);
+  assert.equal(await 求值("document.querySelectorAll('tr[data-binding-status=pending] .wb-ops button').length"), 1);
+});
+
+test("E1 不能确认换绑时不展示原码、不自动重试，也不能用迟到响应覆盖失权", async () => {
+  for (const 场景 of ["收尾", "停发", "错行", "断流", "重发", "隐藏", "失权"]) {
+    const d = 换绑样本(场景);
+    await 打开动态页(d);
+    await 点按钮("换绑");
+    await 等待条件("!!window.__h.找弹窗('确认换绑')");
+    await 点按钮("撤销并尝试生成新码");
+    if (场景 === "隐藏") {
+      for (let i = 0; !d.code && i < 60; i++) await 睡(10);
+      assert.ok(d.code);
+      await 求值("Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});document.dispatchEvent(new Event('visibilitychange'))");
+      await 求值("delete document.visibilityState;document.dispatchEvent(new Event('visibilitychange'))");
+      await 睡(500);
+    } else if (场景 === "失权") {
+      await 等待条件("!document.querySelector('tr[data-binding-status=bound]') && !document.querySelector('dialog')");
+      await 睡(150);
+    } else {
+      const 关键词 = { 收尾: "仍需收尾", 停发: "未能确认新码", 重发: "已失效" }[场景] || "未能确认换绑结果";
+      await 等待条件("document.body.innerText.includes('" + 关键词 + "')", 5000, 场景);
+    }
+    assert.equal(d.calls.filter(([op]) => op === "rebind").length, 1);
+    assert.equal(await 求值("!!document.querySelector('.wb-ticket')"), false);
+    if (d.code) assert.equal(await 求值("document.body.innerHTML.includes(" + JSON.stringify(d.code) + ")"), false);
+    assert.doesNotMatch(await 页面文本(), /撤销并尝试生成新码/);
+  }
 });
 
 function 动态样本() {
@@ -3138,6 +3212,28 @@ test("D6.2 未打开设置页时侧栏共享摘要，区分同名/未绑定并�
     console.log("SIDEBAR_SCREENSHOTS=" + JSON.stringify({ 浅色文件, 深色文件, 窄屏文件 }));
     assert.equal(异常们.length, 0);
   } finally { await 发("Emulation.clearDeviceMetricsOverride", {}, sid); }
+});
+
+test("E1 换绑立即移除旧侧栏标记，未批准不显示，其他同名对话仍保留", async () => {
+  const d = 换绑样本();
+  const id = "session-side-existing-0001", other = "session-side-existing-0002";
+  安装侧栏摘要(d, [id, other].map(sessionId => ({ sessionId, expiresAt: Date.now() + 600000 })));
+  const 原响应 = d.respond;
+  d.respond = op => {
+    const r = 原响应(op);
+    if (op === "rebind") d.摘要项 = d.摘要项.filter(x => x.sessionId !== id);
+    return r;
+  };
+  await 打开动态页(d);
+  await 挂载侧栏([id, other].map(id => ({ id, title: "发布前检查", time: "18:05" })), { hoverId: id, withApp: true });
+  await 等待条件("document.querySelectorAll('[data-waybill-sidebar-mark]').length === 2");
+  await 点按钮("换绑", "document.querySelector('tr[data-binding-status=bound]')");
+  await 等待条件("!!window.__h.找弹窗('确认换绑')");
+  await 点按钮("撤销并尝试生成新码");
+  await 等待条件("!!document.querySelector('.wb-ticket')?.textContent");
+  await 等待条件("document.querySelectorAll('[data-waybill-sidebar-mark]').length === 1");
+  assert.ok(await 求值("!!document.querySelector('[data-demo-row=\"" + other + "\"] [data-waybill-sidebar-mark]')"));
+  assert.equal(d.摘要调用, 2);
 });
 
 test("D6.2 审批与解绑触发侧栏摘要刷新，撤权后移除旧标记", async () => {

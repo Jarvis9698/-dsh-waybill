@@ -9076,3 +9076,319 @@ test("D8 读到原件时授权刚好过期，写回前必须再次拒绝", async
     syncBuiltinESMExports();
   }
 });
+
+async function 换绑操作(e) {
+  const [行] = (await e.授权("overview")).data.bound;
+  const { actionId, rowId } = 行;
+  return { actionId, rowId };
+}
+
+test("E1 换绑按当前授权撤权，B 二次确认前无权，旧回执和旧交付失效", async t => {
+  const e = await 任务站(t, "delivery");
+  const { client: A, 查, 派, 终态, 授权, origin, 已绑定, 待绑定, 核对, 答复, 检查 } = e;
+  const B = await 客户连接(t, origin);
+  assert.equal((await A.发(派)).state, "accepted");
+  assert.equal((await 终态()).state, "completed");
+  const result = { ...查, op: "result" };
+  const { delivery } = await A.发(result);
+  const 页 = { ...查, op: "evidence", ref: delivery.ref, part: "full", offset: 0, limit: 1 };
+  assert.equal((await A.发(页)).state, "page");
+  const 原 = (await 已绑定())[0];
+  assert.equal(原.callCount, 1);
+  const 旧 = await 换绑操作(e), 操作 = await 换绑操作(e);
+  assert.equal((await 授权("rebind", 旧)).status, 409);
+  for (const body of [{ actionId: 操作.actionId }, { ...操作, sessionId: e.b }, { ...操作, mode: "dispatch" }])
+    assert.equal((await 授权("rebind", body)).status, 400);
+  assert.equal((await 授权("rebind", { ...操作, rowId: randomUUID() })).status, 409);
+  assert.equal((await 授权("rebind", 操作, { headers: { ...e.headers, Origin: "https://example.invalid" } })).status, 403);
+  assert.equal((await A.发(页)).state, "page");
+  const r = await 授权("rebind", 操作);
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.data.rowId, 操作.rowId);
+  assert.equal(r.data.pendingCleanup, false);
+  const code = 检查签发({ ...r, data: r.data.invitation });
+  assert.equal((await 授权("rebind", 操作)).status, 409);
+  assert.equal((await e.解绑(操作.actionId)).status, 409);
+  assert.equal(检查(), undefined);
+  assert.equal((await 授权("indicators")).data.items.length, 0);
+  assert.deepEqual(await 已绑定(), []);
+  for (const x of [派, 查, result, 页]) assert.deepEqual(await A.发(x), { state: "unavailable" });
+  const { requestId } = await B.申请(code);
+  assert.ok(requestId);
+  assert.equal((await B.申请(code)).state, "unavailable");
+  const 新 = { ...派, requestId };
+  assert.equal((await B.发(新)).state, "unavailable");
+  assert.equal((await 授权("indicators")).data.items.length, 0);
+  const 审 = (await 核对((await 待绑定())[0].reviewChoiceId)).data;
+  assert.equal(审.clientId, B.clientId);
+  assert.equal(审.expiresAt, 原.expiresAt);
+  assert.deepEqual(审.actions, 原.actions);
+  assert.ok((await 答复(审.reviewId)).data.approved);
+  assert.equal((await 授权("indicators")).data.items.length, 1);
+  assert.match(检查().reason, /待确认事项/);
+  const [乙] = await 已绑定();
+  assert.equal(乙.clientId, B.clientId);
+  assert.equal(乙.sessionShort, 原.sessionShort);
+  assert.equal(乙.callCount, 0);
+  for (const x of [查, result, 页]) {
+    assert.deepEqual(await A.发(x), { state: "unavailable" });
+    assert.deepEqual(await B.发({ ...x, requestId }), { state: "unavailable" });
+  }
+  assert.equal((await B.发(新)).state, "accepted");
+  assert.equal((await B.发({ ...查, requestId, op: "wait", waitSeconds: 15 })).state, "completed");
+  assert.equal((await 已绑定())[0].callCount, 1);
+  assert.equal((await B.发({ ...页, requestId })).state, "unavailable");
+  assert.notEqual((await B.发({ ...result, requestId })).delivery.ref, delivery.ref);
+});
+
+for (const 时点 of ["投递前", "已领取"]) test("E1 换绑时旧任务" + 时点 + "立即失权，保留占位到收尾，不迟发码", async t => {
+  const e = await 任务站(t);
+  const 开始 = Promise.withResolvers(), 放行 = Promise.withResolvers();
+  const 投递 = t.mock.method(e.agent, "followup");
+  if (时点 === "投递前") e.控制器.resolveAgent = async () => { 开始.resolve(); await 放行.promise; return { agent: e.agent }; };
+  else e.agent.whenIdle = () => { 开始.resolve(); return 放行.promise; };
+  try {
+    assert.equal((await e.client.发(e.派)).state, "accepted");
+    await 开始.promise;
+    const op = await 换绑操作(e);
+    const r = await e.授权("rebind", op);
+    assert.deepEqual(r.data, { ok: true, rowId: op.rowId, pendingCleanup: true, invitation: null });
+    assert.deepEqual(await e.client.发(e.查), { state: "unavailable" });
+    assert.equal((await e.授权("indicators")).data.items.length, 0);
+    assert.equal(e.宿主.待收尾().length, 1);
+    assert.match(e.检查().reason, /待确认事项/);
+    const 行 = (await e.列对话((await e.列表()).targetsId))[0];
+    assert.equal(行.blocked, "unfinished");
+    assert.equal(行.choiceId, undefined);
+  } finally { 放行.resolve(); }
+  for (let i = 0; i < 150 && e.宿主.待收尾().length; i++) await 等待(20);
+  assert.deepEqual(e.宿主.待收尾(), []);
+  assert.equal(e.检查(), undefined);
+  assert.deepEqual(await e.待绑定(), []);
+  assert.equal(投递.mock.callCount(), 时点 === "投递前" ? 0 : 1);
+  检查签发(await e.签发(await e.选定()));
+});
+
+for (const 事件 of ["取消", "拒绝", "过期", "分支变化"]) test("E1 换绑不成功不会恢复 A：" + 事件, async t => {
+  const e = await 任务站(t);
+  const op = await 换绑操作(e);
+  if (事件 === "分支变化") e.git("switch", "-c", "other");
+  const r = await e.授权("rebind", op);
+  assert.equal(r.status, 200);
+  const 码 = r.data.invitation;
+  if (事件 === "分支变化") assert.equal(码, null);
+  else {
+    const b = await 客户连接(t, e.origin);
+    if (事件 === "取消") assert.equal((await e.取消((await e.待绑定())[0].actionId)).status, 200);
+    if (事件 === "拒绝") {
+      assert.equal((await b.申请(码.code)).state, "pending");
+      const 审 = await e.核对((await e.待绑定())[0].reviewChoiceId);
+      assert.equal((await e.答复(审.data.reviewId, "reject")).status, 200);
+    }
+    if (事件 === "过期") t.mock.method(Date, "now", () => 码.deadline + 1);
+    assert.equal((await b.申请(码.code)).state, "unavailable");
+  }
+  assert.deepEqual(await e.待绑定(), []);
+  assert.deepEqual(await e.已绑定(), []);
+  assert.equal((await e.client.发(e.派)).state, "unavailable");
+  assert.equal((await e.授权("indicators")).data.items.length, 0);
+});
+
+test("E2 旧队列到动态再回退，配置和运行登记分别阻止接管，复用原历史不重复投递", async t => {
+  const e = await 复核站环境(t);
+  // 动态宿主和旧版的模拟会话共用测试工作树、会话号和协调目录。只在夹具内显式移除和还原配置。
+  const { 建环境, 写请求, 读状态, 扫 } = await import("./helpers.mjs");
+  const 配置 = { sessionId: e.a, worktree: e.worktree, expectedBranch: "develop", 协调目录: e.协调目录,
+    队列: join(e.根, "legacy-queue"), 管理目录: join(e.根, "legacy-admin") };
+  const 旧入口 = { options: { name: "dsh-waybill", config: { sessionId: e.a, queueDir: 配置.队列 } } };
+  const 启动旧 = (参数 = 配置) => {
+    const 旧 = 建环境(参数);
+    assert.equal(旧.控制.是消费者, true);
+    t.after(() => 旧.控制.停机());
+    return 旧;
+  };
+  const 旧完成 = async (旧, id) => {
+    const 消息 = 读状态(旧.队列, id).消息ID;
+    assert.ok(消息);
+    旧.发射("turn/start", { turn: 1 });
+    旧.发射("user/message", { id: 消息 });
+    旧.发射("assistant/message", { turn: 1, step: 1, message: { content: [{ type: "text", text: "完成" }] } });
+    旧.发射("turn/end", { turn: 1, reason: { kind: "completed" } });
+    for (let i = 0; i < 150 && 旧.控制.取当前(); i++) await 等待(20);
+    assert.equal(读状态(旧.队列, id).状态, "已完成");
+    assert.equal(旧.控制.取当前(), null);
+  };
+  const 选择项 = async () => (await e.列对话((await e.列表()).targetsId)).find(x => x.sessionShort === "aaaaaaaa");
+  const 旧 = 启动旧();
+  e.entries.push(旧入口);
+  写请求(旧.队列, "OLD1", "旧入口任务");
+  await 扫(旧);
+  assert.equal(旧.计数.followup, 1);
+  assert.equal((await 选择项()).blocked, "legacy");
+  const 注销 = 登记运行快照(e.ctx, 旧.队列, () => { throw new Error("迁移选择不得读取旧队列内容"); }, { 会话: e.a });
+  e.entries.pop();
+  assert.equal((await 选择项()).blocked, "legacy");
+  e.entries.push(旧入口);
+  await 旧完成(旧, "OLD1");
+  旧.控制.停机();
+  注销();
+  assert.equal((await 选择项()).blocked, "legacy");
+  const 备份 = join(e.根, "legacy-backup");
+  const 来源 = [旧.队列, 旧.管理目录];
+  const 清单 = [];
+  for (const [i, 原目录] of 来源.entries()) {
+    const 副本 = join(备份, String(i));
+    fs.cpSync(原目录, 副本, { recursive: true });
+    for (const f of readdirSync(副本, { recursive: true })) {
+      if (fs.statSync(join(副本, f)).isFile()) 清单.push([join(原目录, f), join(副本, f)]);
+    }
+  }
+  const 核对备份 = () => {
+    assert.ok(清单.some(([f]) => f.endsWith("OLD1-diff.txt")));
+    assert.ok(清单.some(([f]) => f.startsWith(旧.管理目录)));
+    for (const [原, 副本] of 清单) assert.deepEqual(readFileSync(原), readFileSync(副本));
+  };
+  核对备份();
+  // 模拟维护者手工核对旧写入方。只核实测试进程能访问这些目录，不推断其他账号的 ACL。
+  for (const 目录 of 来源) fs.accessSync(目录, fs.constants.R_OK | fs.constants.W_OK);
+  assert.equal(读状态(旧.队列, "OLD1").工作区可接单, true);
+  assert.equal((await 选择项()).blocked, "legacy");
+  assert.equal(e.entries.pop(), 旧入口);
+  assert.ok((await 选择项()).choiceId);
+  assert.deepEqual(await e.已绑定(), []);
+  const client = await 客户连接(t, e.origin);
+  const { requestId } = await client.申请(检查签发(await e.签发(await e.选定())));
+  const 审 = (await e.核对((await e.待绑定())[0].reviewChoiceId)).data;
+  assert.ok((await e.答复(审.reviewId)).data.approved);
+  assert.equal((await e.已绑定())[0].callCount, 0);
+  // 独立实例即使没有共享配置登记，也不能利用同一协调目录抢走动态目标。
+  const 误启 = 启动旧({ ...配置, 队列: join(e.根, "parallel"), 管理目录: join(e.根, "parallel-admin") });
+  写请求(误启.队列, "BLOCK", "不得投递");
+  await 扫(误启);
+  assert.equal(误启.计数.followup, 0);
+  误启.控制.停机();
+  const x = { requestId, taskId: randomUUID() };
+  assert.equal((await client.发({ ...x, op: "dispatch", body: "YQ" })).state, "accepted");
+  assert.equal((await client.发({ ...x, op: "wait", waitSeconds: 10 })).state, "completed");
+  assert.equal((await e.解绑((await e.已绑定())[0].actionId)).data.pendingCleanup, false);
+  assert.deepEqual(e.宿主.待收尾(), []);
+  assert.deepEqual(e.宿主.待核查执行(), []);
+  assert.equal(e.检查(), undefined);
+  核对备份();
+  e.entries.push(旧入口);
+  const 回退 = 启动旧();
+  await 扫(回退);
+  assert.equal(回退.计数.followup, 0);
+  assert.equal((await 选择项()).blocked, "legacy");
+  assert.equal((await client.发({ ...x, op: "task" })).state, "unavailable");
+  写请求(回退.队列, "OLD2", "回退验证");
+  await 扫(回退);
+  assert.equal(回退.计数.followup, 1);
+  await 旧完成(回退, "OLD2");
+  核对备份();
+  回退.控制.停机();
+});
+
+test("E1 发码前重新确认旧授权已撤销且范围不变，禁止旧页恢复或覆盖另一项新邀请", async t => {
+  const e = await 任务站(t);
+  const op = await 换绑操作(e);
+  const 原型 = Object.getPrototypeOf(e.ctx.get("sessionQuery")), 查询 = 原型.listSessions;
+  const 阻塞 = Promise.withResolvers(), 放行 = Promise.withResolvers();
+  let 首次 = true;
+  t.mock.method(原型, "listSessions", async function (...args) {
+    if (首次) { 首次 = false; 阻塞.resolve(); await 放行.promise; }
+    return 查询.apply(this, args);
+  });
+  const 旧 = e.授权("rebind", op);
+  let 新;
+  try {
+    await 阻塞.promise;
+    assert.deepEqual(await e.client.发(e.派), { state: "unavailable" });
+    assert.equal((await e.授权("rebind", op)).status, 409);
+    assert.equal((await e.授权("indicators")).data.items.length, 0);
+    新 = 检查签发(await e.签发(await e.选定()));
+  } finally { 放行.resolve(); }
+  const r = await 旧;
+  assert.equal(r.status, 200);
+  assert.equal(r.data.invitation, null);
+  assert.equal((await e.待绑定()).length, 1);
+  const B = await 客户连接(t, e.origin);
+  assert.equal((await B.申请(新)).state, "pending");
+});
+
+test("E1 投递结果不明时换绑只撤权，重启后不放行、不发码、不重投", async t => {
+  const e = await 任务站(t);
+  const 投递 = t.mock.method(e.agent, "followup", () => { throw new Error("投递结果未知"); });
+  assert.equal((await e.client.发(e.派)).state, "accepted");
+  assert.equal((await e.终态()).state, "needs_review");
+  const { 项 } = e.记录();
+  const op = await 换绑操作(e);
+  assert.deepEqual((await e.授权("rebind", op)).data,
+    { ok: true, rowId: op.rowId, pendingCleanup: true, invitation: null });
+  assert.equal((await e.client.发(e.查)).state, "unavailable");
+  await e.宿主.关闭();
+  const 新 = await e.打开(e.ctx, undefined, { 当前管理入口: e.入口.当前管理入口, connection: e.ctx.get("connection") });
+  e.入口.挂载({ 管理: 新.m, 宿主: 新.宿主, 建立临时客户端: 新.建立临时客户端 });
+  assert.deepEqual(新.宿主.待核查执行(), [项]);
+  assert.deepEqual(await e.已绑定(), []);
+  assert.deepEqual(await e.待绑定(), []);
+  assert.equal((await e.授权("rebind", op)).status, 409);
+  const 项目 = await e.授权项目();
+  const 行 = (await e.列对话(项目.targetsId))[0];
+  assert.equal(行.blocked, "unfinished");
+  assert.equal(行.choiceId, undefined);
+  assert.match(e.检查().reason, /待确认事项/);
+  assert.equal(投递.mock.callCount(), 1);
+});
+
+test("E1 同一客户端两条同名绑定只更换指定行，错误登录与交叉编号不能代撤", async t => {
+  const e = await 复核站环境(t);
+  e.上线(e.rows[1].header);
+  await e.项目.attachSession(e.b);
+  t.mock.method(Object.getPrototypeOf(e.ctx.get("sessionProjections")), "getProjections", () => ({ values: { title: "同名" } }));
+  const client = await 客户连接(t, e.origin);
+  const ids = [];
+  for (const 短号 of ["aaaaaaaa", "bbbbbbbb"]) {
+    const x = (await e.列对话((await e.列表()).targetsId)).find(x => x.sessionShort === 短号);
+    const code = 检查签发(await e.签发((await e.选对话(x.choiceId)).data.selectionId));
+    const { requestId } = await client.申请(code);
+    ids.push(requestId);
+    const 审 = await e.核对((await e.待绑定())[0].reviewChoiceId);
+    assert.ok((await e.答复(审.data.reviewId)).data.approved);
+  }
+  const 行 = (await e.授权("overview")).data.bound;
+  const [a, b] = ["aaaaaaaa", "bbbbbbbb"].map(id => 行.find(x => x.sessionShort === id));
+  assert.equal(a.title, b.title);
+  const op = { actionId: a.actionId, rowId: a.rowId };
+  e.切换(e.登入());
+  assert.equal((await e.授权("rebind", op)).status, 409);
+  e.切换(e.owner);
+  assert.equal((await e.授权("rebind", { ...op, rowId: b.rowId })).status, 409);
+  for (const id of ids) assert.equal((await client.查(id)).state, "approved");
+  const r = await e.授权("rebind", op);
+  assert.ok(r.data.invitation);
+  assert.equal((await client.查(ids[0])).state, "inactive");
+  assert.equal((await client.查(ids[1])).state, "approved");
+  assert.deepEqual((await e.已绑定()).map(x => x.sessionShort), ["bbbbbbbb"]);
+  assert.deepEqual((await e.待绑定()).map(x => x.sessionShort), ["aaaaaaaa"]);
+});
+
+test("E1 投递后未领取时换绑不自动中断队列，不凭撤权发新码", async t => {
+  const e = await 任务站(t);
+  const 已投 = Promise.withResolvers();
+  const 原 = t.mock.method(e.agent, "followup", x => 已投.resolve(x));
+  assert.equal((await e.client.发(e.派)).state, "accepted");
+  const 消息 = await 已投.promise;
+  await 等执行状态(e, "已投递");
+  const r = await e.授权("rebind", await 换绑操作(e));
+  assert.ok(r.data.pendingCleanup);
+  assert.equal(r.data.invitation, null);
+  assert.match(e.检查().reason, /待确认事项/);
+  assert.deepEqual(await e.待绑定(), []);
+  assert.equal((await e.client.发(e.查)).state, "unavailable");
+  e.完成(消息);
+  for (let i = 0; i < 150 && e.宿主.待收尾().length; i++) await 等待(20);
+  assert.deepEqual(e.宿主.待收尾(), []);
+  assert.deepEqual(await e.待绑定(), []);
+  assert.equal(原.mock.callCount(), 1);
+});
