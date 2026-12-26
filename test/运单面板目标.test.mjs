@@ -3315,6 +3315,50 @@ test("D19 申请过期且回拨不恢复，旧回执不能跟随重新授权，�
   assert.equal((await a.退出()).state, "closed");
 });
 
+test("D19 通道冲突禁止发码和重发，保留旧码取消，重新挂载成功才恢复", async t => {
+  const e = await 复核站环境(t);
+  const 能力 = async () => (await (await fetch(e.origin + "/api/waybill/v1/overview",
+    { headers: { "Sec-Fetch-Site": "same-origin" } })).json()).capabilities;
+  检查签发(await e.签发(await e.选定()));
+  e.撤();
+  const 退出 = e.ctx.get("webServer").registerUpgrade({ path: "/api/waybill/client", auth: "anonymous",
+    handler(req, socket) { socket.destroy(); } });
+  const 关闭 = e.挂载();
+  const caps = await 能力();
+  assert.ok(caps.handshake && caps.dynamicBinding && caps.removeBinding && caps.invitationCancelOnly);
+  assert.equal(caps.invitationCodes, false);
+  assert.ok(!caps.rebind);
+  const [原] = await e.待绑定();
+  assert.equal((await e.重发(原.actionId)).status, 503);
+  assert.equal((await e.取消(原.actionId)).status, 200);
+  const r = await e.签发(await e.选定());
+  assert.equal(r.status, 503);
+  assert.equal(r.data.error.code, "client_unavailable");
+  assert.deepEqual(await e.待绑定(), []);
+  退出();
+  assert.equal((await 能力()).invitationCodes, false);
+  关闭();
+  e.挂载();
+  assert.ok((await 能力()).invitationCodes);
+  检查签发(await e.签发(await e.选定()));
+});
+
+test("D19 客户端通道缺失时拒绝换绑且不撤旧授权，仍可单独解绑", async t => {
+  const e = await 复核站环境(t);
+  await e.确认申请();
+  const [原] = await e.已绑定();
+  e.撤();
+  e.入口.挂载({ 管理: e.m, 宿主: e.宿主 });
+  const op = await 换绑操作(e);
+  assert.equal((await e.授权("rebind", op)).status, 503);
+  const [现] = await e.已绑定();
+  assert.equal(现.clientId, 原.clientId);
+  assert.match(e.检查().reason, /待确认事项/);
+  assert.equal((await e.解绑(现.actionId)).status, 200);
+  assert.deepEqual(await e.已绑定(), []);
+  assert.deepEqual(await e.待绑定(), []);
+});
+
 test("D19 路由冲突保留原处理器，默认只读面板不会挂载客户端入口", async t => {
   const { origin, ctx, 撤, 挂载, 已绑定 } = await 复核站环境(t);
   const { 应用管理入口 } = await import("../lib/panel.js");

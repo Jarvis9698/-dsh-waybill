@@ -69,7 +69,8 @@ const 假ctx = {
 };
 const 处理器 = 面板.建面板处理器({ ctx: 假ctx, 包名: "dsh-waybill", 版本: 包版本,
   管理能力: () => ({ dynamicBinding: !!状态.动态, projectScope: !!状态.动态?.projects, targetSelection: !!状态.动态?.targets,
-    invitationCodes: !!状态.动态?.invitations, applicationReview: !!状态.动态?.reviews,
+    invitationCodes: !!状态.动态?.invitations && !状态.动态?.仅取消, invitationCancelOnly: !!状态.动态?.仅取消,
+    applicationReview: !!状态.动态?.reviews,
     applicationApproval: !!状态.动态?.reviews, rebind: !!状态.动态?.rebind }) });
 
 function 捕获调用(req) {
@@ -967,6 +968,23 @@ test("D4 确认后只签发一次，主动复制申请指令，刷新保留原�
     assert.ok(!(await 求值("document.body.innerHTML+location.href+JSON.stringify(localStorage)+JSON.stringify(sessionStorage)")).includes(d.code));
     assert.equal(d.操作().length, 1);
   } finally { await 发("Emulation.clearDeviceMetricsOverride", {}, sid); }
+});
+
+test("D4 客户端通道不可用时清除原码，仅保留取消旧码", async () => {
+  const d = 邀请样本();
+  await 显示码(d);
+  d.仅取消 = true;
+  await 点按钮("刷新");
+  await 等待条件("!document.querySelector('dialog') && document.body.textContent.includes('客户端通道暂不可用')");
+  assert.ok(!(await 页面文本()).includes(d.code));
+  assert.equal(await 求值("[...document.querySelectorAll('button')].find(b => b.textContent.includes('新增绑定')).disabled"), true);
+  await 码详情();
+  assert.equal(await 求值("[...document.querySelectorAll('dialog button')].some(b => b.textContent === '重新生成')"), false);
+  await 点按钮("取消绑定码");
+  await 等待条件("!!window.__h.找弹窗('取消绑定码？')");
+  await 点按钮("确认取消绑定码");
+  await 等待条件("!document.querySelector('tr[data-binding-status=pending]')");
+  assert.deepEqual(d.操作().map(x => x[0]), ["invitations/issue", "invitations/list", "invitations/cancel"]);
 });
 
 test("D4 取消与重发须二次确认，返回不变更，已兑换不再提供操作", async () => {
