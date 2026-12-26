@@ -508,7 +508,7 @@ function 项目样本() {
     if (op === "list") return [200, d.list];
     if (op === "preview") {
       d.preview = { ok: true, reviewId: crypto.randomUUID(), title: p.title, cwd: p.cwd, previous: null, confirmBy: d.list.selectBy,
-        rule: { ...规则, cwd: p.cwd, worktree: "D:/Demo/waybill", actions: b.mode === "status" ? ["status"] : ["dispatch", "status"],
+        rule: { ...规则, cwd: p.cwd, worktree: "D:/Demo/waybill", actions: b.mode === "status" ? ["status"] : b.mode === "delivery" ? ["dispatch", "status", "result", "evidence"] : ["dispatch", "status"],
           expiresAt: Date.now() + b.hours * 3600000 } };
       return [200, d.preview];
     }
@@ -532,6 +532,18 @@ async function 核对项目(d) {
   await 等待条件("!!window.__h.找弹窗('核对项目范围')");
 }
 
+test("D8 只有主动选取交付档才提示读取源码、原有改动和失败片段", async () => {
+  const d = 项目样本();
+  await 打开动态页(d);
+  await 选项目();
+  await 求值("document.querySelectorAll('.wb-project input[name=mode]')[2].click()");
+  await 点按钮("预览范围");
+  await 等待条件("!!window.__h.找弹窗('核对项目范围')");
+  const 文本 = await 求值("document.querySelector('dialog').innerText");
+  for (const s of ["读取交付摘要", "读取代码补丁", "原有改动", "自述失败片段"]) assert.ok(文本.includes(s), s);
+  assert.deepEqual(d.请求().at(-1), ["preview", { choiceId: d.list.items[0].choiceId, mode: "delivery", hours: 1 }]);
+});
+
 test("D2 仅主动读取项目，核对目录和工作树、预设与期限，刷新总览不消耗决定，防重复批准", async () => {
   const d = 项目样本();
   await 发("Emulation.setDeviceMetricsOverride", { width: 1000, height: 760, deviceScaleFactor: 1, mobile: false }, sid);
@@ -545,7 +557,7 @@ test("D2 仅主动读取项目，核对目录和工作树、预设与期限，�
     await 等待条件("!!window.__h.找弹窗('设置项目权限')");
     assert.equal(await 求值("[...document.querySelectorAll('.wb-project :checked')].map(x=>x.parentElement.textContent).join()"), "仅查状态,1 小时");
     await 求值("document.querySelectorAll('.wb-project input')[1].click()");
-    await 求值("document.querySelectorAll('.wb-project input')[3].click()");
+    await 求值("document.querySelectorAll('.wb-project input[name=hours]')[1].click()");
     await 截图("D2-options.png");
     await 点按钮("预览范围");
     await 等待条件("!!window.__h.找弹窗('核对项目范围')");

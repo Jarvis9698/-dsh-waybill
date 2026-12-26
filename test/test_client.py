@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """client/it_master.py 的兼容性回归测试（标准库 unittest）。"""
+import base64
+import hashlib
 import contextlib
 import io
 import json
@@ -936,6 +938,54 @@ class D19绑定管道测试(unittest.TestCase):
             码, 输出 = self.运行(服务, b"".join(json.dumps(x).encode() + b"\n" for x in [派, 查, dict(op="logout")]))
             self.assertEqual((码, 输出[1:]), (0, 答复))
             self.assertEqual(服务.连接数, 1)
+
+    def test_D8_长页完整性与旧帧限制(self):
+        data = ("中文🚀" * 1024).encode()
+        命令 = dict(op="evidence", requestId=self.申请, taskId=self.客户, ref=self.申请, part="full")
+        页 = dict(state="page", taskId=self.客户, ref=self.申请, part="full", offset=0, total=len(data),
+                 bytes=len(data), sha256=hashlib.sha256(data).hexdigest(), chunkSha256=hashlib.sha256(data).hexdigest(), data=base64.b64encode(data).decode(),
+                 truncated=False, next=None)
+        服务 = self.服务([页])
+        rc, 输出 = self.运行(服务, json.dumps(命令).encode() + b"\n")
+        self.assertEqual((rc, 输出[-1]), (0, 页))
+        实发 = 服务.请求们[-1]
+        self.assertEqual((实发["offset"], 实发["limit"]), (0, 11264))
+        for 变更 in [dict(chunkSha256="0"*64), dict(offset=True), dict(bytes=0), dict(next=1), dict(sha256="0"*64), dict(part="patch"),
+                   dict(ref=self.客户), dict(data="abc"), dict(private="x"), dict(taskId=self.申请), dict(total=True)]:
+            with self.assertRaises(ValueError):
+                it_master._绑定结果(实发, dict(页, **变更))
+        for 变更 in [dict(limit=11265), dict(offset=False), dict(file=0), dict(part="file", file=-1),
+                   dict(part="../"), dict(path="x"), dict(ref="x"), dict(limit=1.5)]:
+            with self.assertRaises(ValueError):
+                it_master._绑定命令(json.dumps(dict(命令, **变更)).encode() + b"\n")
+        for op in ("task", "result"):
+            旧 = dict(op=op, requestId=self.申请, taskId=self.客户)
+            rc, 输出 = self.运行(self.服务([页]), json.dumps(旧).encode() + b"\n")
+            self.assertEqual((rc, 输出[-1]), (1, {"state": "failed"}))
+
+    def test_D8_摘要拒绝夹带正文和无依据通过(self):
+        cmd = dict(op="result", requestId=self.申请, taskId=self.客户)
+        d = dict(ref=self.申请, generation=1, sha256="0"*64, bytes=180, complete=True, truncated=False, gaps=[],
+                 dirtyBaseline=False, patchBytes=20, commits=0, untracked=0, files=1, added=1, deleted=1,
+                 tests=dict(source="unknown", first="unknown", retest="unknown", failureAvailable=False), decision=None)
+        答 = dict(taskId=self.客户, state="completed", cleanup="released", delivery=d)
+        self.assertEqual(it_master._绑定结果(cmd, 答), 答)
+        for 变更 in [dict(generation=True), dict(generation=2), dict(log="private"), dict(bytes=-1),
+                   dict(tests=dict(d["tests"], first="passed")), dict(complete=False), dict(truncated=True)]:
+            with self.assertRaises(ValueError):
+                it_master._绑定结果(cmd, dict(答, delivery=dict(d, **变更)))
+        for state, cleanup in [("needs_review", "needs_review"), ("running", "pending"),
+                               ("expired_unclaimed", "unclaimed"), ("not_sent", "not_sent")]:
+            无 = dict(答, state=state, cleanup=cleanup, delivery=None)
+            self.assertEqual(it_master._绑定结果(cmd, 无), 无)
+            with self.assertRaises(ValueError):
+                it_master._绑定结果(cmd, dict(无, delivery=d))
+
+        截断 = dict(答, state="needs_review", cleanup="needs_review", delivery=None,
+                  observation=dict(patchBytes=2100000, gaps=["truncated"], truncated=True))
+        self.assertEqual(it_master._绑定结果(cmd, 截断), 截断)
+        with self.assertRaises(ValueError):
+            it_master._绑定结果(cmd, dict(截断, delivery=d))
 
     def test_D72_等待截止后用同号续取(self):
         等 = dict(op="wait", requestId=self.申请, taskId=self.客户)

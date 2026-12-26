@@ -3513,8 +3513,9 @@ async function 分次调用(t, origin, 身份, 命令, 丢弃 = false) {
   return JSON.parse(raw);
 }
 
-async function 分次环境(t) {
+async function 分次环境(t, 模式) {
   const e = await 复核站环境(t);
+  if (模式) await e.授权项目(模式);
   const a = await 登记客户(t, e.origin);
   const 发 = (x, 身份 = a, 丢弃) => 分次调用(t, e.origin, 身份, x, 丢弃);
   const code = 检查签发(await e.签发(await e.选定()));
@@ -8618,7 +8619,7 @@ test("D7.1 超时首次采证：目标在核验后被抢占也不覆盖，静态
 });
 
 for (const 领取 of [false, true]) test("D7.1 管道到期：查询与原号重试区分" + (领取 ? "执行超时" : "到期未领取"), async t => {
-  const e = await 任务站(t);
+  const e = await 任务站(t, "delivery");
   const { agent, client, 派, taskId, 终态, ctx, 发, 宿主 } = e;
   ctx.provide("agents", { get: id => id === e.a ? agent : undefined });
   const { 盒 } = 创建模拟收件箱();
@@ -8648,6 +8649,11 @@ for (const 领取 of [false, true]) test("D7.1 管道到期：查询与原号重
   assert.equal(投递.mock.callCount(), 1);
   assert.deepEqual(宿主.待核查执行(), []);
   assert.equal((await e.已绑定())[0].callCount, 领取 ? 1 : 0);
+  const r = await client.发({ ...e.查, op: "result" });
+  assert.equal(r.state, 预期.state);
+  assert.equal(r.cleanup, 领取 ? "released" : "unclaimed");
+  if (领取) assert.equal(r.delivery.generation, 1);
+  else assert.equal(r.delivery, null);
 });
 
 for (const 情况 of ["提交前失败", "提交后丢回执", "停止依据变化", "注入交付", "伪造领取时间"]) {
@@ -8896,4 +8902,177 @@ test("D7.2 默认时限在1200秒确认停止，4340秒迟到结果不能覆盖�
     assert.equal(执行.投递次数(), 1);
     assert.equal(取消.mock.callCount(), 1);
   } finally { t.mock.timers.reset(); 时钟.mock.restore(); }
+});
+
+test("D8 旧档位不会因升级而取得摘要或源码", async t => {
+  const { client, 派, 查, 终态 } = await 任务站(t);
+  await client.发(派);
+  assert.equal((await 终态()).state, "completed");
+  assert.deepEqual(await client.发({ ...查, op: "result" }), { state: "unavailable" });
+  assert.deepEqual(await client.发({ ...查, op: "evidence", ref: randomUUID(), part: "patch", offset: 0, limit: 4 }), { state: "unavailable" });
+});
+
+test("D8 首采摘要、中文跨页和按文件取证均来自原件，撤权中止续取", async t => {
+  const { client, 查, taskId, 派, agent, 发, worktree, origin, 已绑定, 解绑, git } = await 任务站(t, "delivery");
+  const 他人 = await 客户连接(t, origin);
+  const 摘要 = { ...查, op: "result" };
+  const 文字 = "中文🚀".repeat(2800);
+  const 自述 = { first: "failed", retest: "passed", decision: true, failure: "首败附近\n第 4 行" };
+  const 结束 = Promise.withResolvers();
+  agent.whenIdle = () => 结束.promise;
+  agent.followup = 消息 => {
+    发("turn/start", { turn: 3 });
+    发("user/message", { id: 消息.id });
+    writeFileSync(join(worktree, "sample.txt"), 文字 + "\n");
+    writeFileSync(join(worktree, "z.txt"), "新文件\n");
+    git("add", "z.txt");
+    writeFileSync(join(worktree, "other.txt"), "未跟踪正文不应泄露");
+    发("assistant/message", { turn: 3, message: { content: [{ type: "text", text: 文字 + "\nWAYBILL_REPORT " + JSON.stringify(自述) }] } });
+    发("turn/end", { turn: 3, reason: { kind: "completed" } });
+  };
+  assert.equal((await client.发(派)).state, "accepted");
+  try {
+    assert.equal((await client.发(摘要)).delivery, null);
+  } finally { 结束.resolve(); }
+  assert.deepEqual(await client.发({ ...查, op: "wait", waitSeconds: 10 }), { state: "completed", taskId });
+  const r = await client.发(摘要);
+  assert.equal(r.cleanup, "released", JSON.stringify(r));
+  assert.ok(Buffer.byteLength(JSON.stringify(r) + "\n") <= 2048);
+  assert.doesNotMatch(JSON.stringify(r), /首败|中文|sample|worktree|other\.txt/);
+  const d = r.delivery;
+  assert.deepEqual([d.complete, d.truncated, d.files, d.added, d.deleted, d.untracked, d.generation], [true, false, 2, 2, 1, 1, 1]);
+  assert.deepEqual(d.tests, { source: "self_report", first: "failed", retest: "passed", failureAvailable: true });
+  assert.equal(d.decision, true);
+  const 页 = { ...查, op: "evidence", ref: d.ref, part: "full", offset: 0, limit: 11264 };
+  writeFileSync(join(worktree, "sample.txt"), "事后换掉工作树");
+  assert.deepEqual(await client.发(摘要), r);
+  for (const x of [页, 摘要]) assert.deepEqual(await 他人.发(x), { state: "unavailable" });
+  for (const 变 of [{ ref: randomUUID() }, { taskId: randomUUID() }, { offset: d.bytes }, { part: "file", file: 2 }]) {
+    assert.deepEqual(await client.发({ ...页, ...变 }), { state: "unavailable" });
+  }
+  async function 重组(参数) {
+    let offset = 0, chunks = [], p;
+    do {
+      const cmd = { ...页, ...参数, offset };
+      p = await client.发(cmd);
+      assert.equal(p.state, "page");
+      assert.ok(Buffer.byteLength(JSON.stringify(p) + "\n") <= 16384);
+      assert.deepEqual(await client.发(cmd), p);
+      const chunk = Buffer.from(p.data, "base64");
+      assert.equal(chunk.length, p.bytes);
+      assert.equal(createHash("sha256").update(chunk).digest("hex"), p.chunkSha256);
+      chunks.push(chunk);
+      offset = p.next;
+    } while (offset !== null);
+    const b = Buffer.concat(chunks);
+    assert.equal(b.length, p.total);
+    assert.equal(createHash("sha256").update(b).digest("hex"), p.sha256);
+    return b;
+  }
+  const full = await 重组({});
+  assert.equal(full.length, d.bytes);
+  assert.equal(createHash("sha256").update(full).digest("hex"), d.sha256);
+  assert.ok(full.toString().includes(文字));
+  assert.doesNotMatch(full.toString(), /事后|未跟踪正文|# 工作区|# 交付记录/);
+  assert.match(full.toString(), /other.txt/);
+  const patch = await 重组({ part: "patch" });
+  assert.equal(patch.length, d.patchBytes);
+  assert.match((await 重组({ part: "index" })).toString(), /1\tdiff --git a\/z.txt/);
+  const 文件 = await 重组({ part: "file", file: 1 });
+  assert.match(文件.toString(), /新文件/);
+  assert.doesNotMatch(文件.toString(), /sample/);
+  assert.equal((await 重组({ part: "failure", limit: 4 })).toString(), 自述.failure);
+  const [行] = await 已绑定();
+  assert.equal(行.callCount, 1);
+  await 解绑(行.actionId);
+  for (const x of [页, 摘要]) assert.deepEqual(await client.发(x), { state: "unavailable" });
+});
+
+test("D8 登记分次调用不接受路径、越界或换代受损原件", async t => {
+  const { 发令, 查单, 派, 根 } = await 分次环境(t, "delivery");
+  const 摘要 = { ...查单, op: "result" };
+  assert.equal((await 发令(派)).state, "accepted");
+  assert.equal((await 发令({ ...查单, op: "wait", waitSeconds: 15 })).state, "completed");
+  const r = await 发令(摘要);
+  assert.equal(r.cleanup, "released", JSON.stringify(r));
+  assert.equal(r.delivery.tests.source, "unknown");
+  assert.equal(r.delivery.decision, null);
+  const 页 = { ...查单, op: "evidence", ref: r.delivery.ref, part: "patch", offset: 0, limit: 8 };
+  assert.deepEqual(await 发令({ ...页, part: "failure" }), { state: "not_collected" });
+  for (const x of [{ path: "sample.txt" }, { part: "../" }, { offset: -1 }, { limit: 11265 }, { limit: 0 }, { part: "file", file: "1" }]) {
+    assert.equal(await 发令({ ...页, ...x }), null);
+  }
+  const 首 = await 发令(页);
+  assert.equal(首.bytes, 8);
+  const id = readdirSync(join(根, "db")).find(s => /^[a-f0-9-]{36}$/.test(s));
+  const 目录 = join(根, "db", id);
+  for (const 名 of ["证据.json", "diff.txt"]) {
+    const f = join(目录, id + "-" + 名);
+    const 原件 = readFileSync(f);
+    writeFileSync(f, 名 === "diff.txt" ? Buffer.alloc(原件.length, 65) : JSON.stringify({ ...JSON.parse(原件), 采集代次: 2 }));
+    for (const x of [页, 摘要]) assert.deepEqual(await 发令(x), { state: "unavailable" });
+    writeFileSync(f, 原件);
+    assert.deepEqual(await 发令(页), 首);
+  }
+});
+
+test("D8 超限中文字节截断不能当作完整交付，未知测试不报通过", async t => {
+  const { agent, 派, 查, client, worktree, 宿主 } = await 任务站(t, "delivery");
+  agent.whenIdle = async () => {
+    writeFileSync(join(worktree, "sample.txt"), "超大".repeat(350000) + "\n");
+  };
+  await client.发(派);
+  const 等 = await client.发({ ...查, op: "wait", waitSeconds: 20 });
+  assert.equal(等.state, "needs_review");
+  const r = await client.发({ ...查, op: "result" });
+  assert.equal(r.delivery, null);
+  assert.equal(r.cleanup, "needs_review");
+  assert.ok(r.observation.patchBytes > 2000000);
+  assert.deepEqual([r.observation.truncated, r.observation.gaps], [true, ["truncated"]]);
+  assert.equal(宿主.待核查执行().length, 1);
+  assert.deepEqual(await client.发({ ...查, op: "evidence", ref: randomUUID(), part: "patch", offset: 0, limit: 200 }),
+    { state: "unavailable" });
+});
+
+test("D8 同授权的第二单不能复用首单引用，原单仍可读", async t => {
+  const { 发令, 派, 查单, 已绑定 } = await 分次环境(t, "delivery");
+  const refs = [];
+  for (const taskId of [派.taskId, randomUUID()]) {
+    await 发令({ ...派, taskId });
+    assert.equal((await 发令({ ...查单, taskId, op: "wait", waitSeconds: 15 })).state, "completed");
+    const r = await 发令({ ...查单, taskId, op: "result" });
+    refs.push({ ...查单, taskId, op: "evidence", ref: r.delivery.ref, part: "patch", offset: 0, limit: 16 });
+  }
+  assert.notEqual(refs[0].ref, refs[1].ref);
+  for (const x of refs) {
+    assert.equal((await 发令(x)).state, "page");
+    assert.deepEqual(await 发令({ ...x, ref: x === refs[0] ? refs[1].ref : refs[0].ref }), { state: "unavailable" });
+  }
+  assert.equal((await 已绑定())[0].callCount, 2);
+});
+
+test("D8 读到原件时授权刚好过期，写回前必须再次拒绝", async t => {
+  const { client, 派, 查, 终态 } = await 任务站(t, "delivery");
+  await client.发(派);
+  assert.equal((await 终态()).state, "completed");
+  const { delivery } = await client.发({ ...查, op: "result" });
+  const { expiresAt } = await client.查(查.requestId);
+  const 原读 = fs.readFileSync, 原时 = Date.now;
+  let 已读 = false;
+  const 时钟 = t.mock.method(Date, "now", () => 已读 ? expiresAt + 1 : 原时());
+  const 钩 = t.mock.method(fs, "readFileSync", (...args) => {
+    const r = 原读(...args);
+    if (String(args[0]).endsWith("-diff.txt") && Buffer.isBuffer(r)) 已读 = true;
+    return r;
+  });
+  syncBuiltinESMExports();
+  try {
+    const r = await client.发({ ...查, op: "evidence", ref: delivery.ref, part: "patch", offset: 0, limit: 40 });
+    assert.ok(已读);
+    assert.deepEqual(r, { state: "unavailable" });
+  } finally {
+    时钟.mock.restore();
+    钩.mock.restore();
+    syncBuiltinESMExports();
+  }
 });

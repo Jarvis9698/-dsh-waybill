@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import math
 import os
@@ -886,9 +887,22 @@ def _绑定命令(raw):
     x = json.loads(raw.decode("utf-8"), object_pairs_hook=_握手读无重复对象)
     if not isinstance(x, dict) or (x.get("op") != "dispatch" and len(raw) > 512):
         raise ValueError()
-    if x.get("op") in ("dispatch", "task", "wait"):
+    if x.get("op") in ("dispatch", "task", "wait", "result", "evidence"):
         if not all(isinstance(x.get(k), str) and _绑定编号.fullmatch(x[k]) for k in ("requestId", "taskId")):
             raise ValueError()
+        if x["op"] == "evidence":
+            x.setdefault("offset", 0)
+            x.setdefault("limit", 11264)
+            字段 = {"op", "requestId", "taskId", "ref", "part", "offset", "limit"}
+            if x.get("part") == "file":
+                字段.add("file")
+                if not _交付整数(x.get("file")):
+                    raise ValueError()
+            if (set(x) != 字段 or x["part"] not in ("full", "index", "file", "patch", "failure")
+                    or not isinstance(x["ref"], str) or not _绑定编号.fullmatch(x["ref"])
+                    or not _交付整数(x["offset"]) or type(x["limit"]) is not int or not 1 <= x["limit"] <= 11264):
+                raise ValueError()
+            return x
         if x["op"] == "dispatch":
             正文 = x.pop("text", None)
             if not isinstance(正文, str) or not 正文.strip() or "\0" in 正文 or len(正文.encode()) > 16384:
@@ -914,14 +928,87 @@ def _绑定命令(raw):
     raise ValueError()
 
 
+_交付帧 = {"result": 2048, "evidence": 16384}  # 包括 LF
+
+
+def _交付整数(n):
+    return type(n) is int and 0 <= n < 2**53
+
+
+def _交付摘要有效(x):
+    keys = {"taskId", "state", "cleanup", "delivery"}
+    if set(x) == keys | {"observation"}:
+        obs = x["observation"]
+        if (x["state"] != "needs_review" or not isinstance(obs, dict) or set(obs) != {"patchBytes", "truncated", "gaps"}
+                or not isinstance(obs["gaps"], list) or not obs["gaps"] or type(obs["truncated"]) is not bool
+                or not all(g in ("diff", "rev-parse", "status", "log", "truncated") for g in obs["gaps"])
+                or len(obs["gaps"]) != len(set(obs["gaps"])) or obs["truncated"] != ("truncated" in obs["gaps"])
+                or (obs["patchBytes"] is not None and not _交付整数(obs["patchBytes"]))):
+            return False
+    elif set(x) != keys:
+        return False
+    d, state = x["delivery"], x["state"]
+    if state not in ("completed", "failed", "interrupted", "timeout"):
+        return (d is None and isinstance(state, str) and isinstance(x["cleanup"], str) and
+                x["cleanup"] == {"accepted": "pending", "running": "pending", "needs_review": "needs_review",
+                                 "not_sent": "not_sent", "expired_unclaimed": "unclaimed"}.get(state))
+    if x["cleanup"] != "released" or not isinstance(d, dict) or set(d) != {
+            "ref", "generation", "sha256", "bytes", "complete", "truncated", "gaps", "dirtyBaseline",
+            "patchBytes", "commits", "untracked", "files", "added", "deleted", "tests", "decision"}:
+        return False
+    t = d["tests"]
+    return (isinstance(d["ref"], str) and _绑定编号.fullmatch(d["ref"]) and
+            isinstance(d["sha256"], str) and re.fullmatch("[0-9a-f]{64}", d["sha256"]) and
+            _交付整数(d["generation"]) and d["generation"] == 1 and _交付整数(d["bytes"]) and
+            all(type(d[k]) is bool for k in ("complete", "truncated", "dirtyBaseline")) and
+            all(d[k] is None or _交付整数(d[k]) for k in ("patchBytes", "commits", "untracked", "files", "added", "deleted")) and
+            d["complete"] and not d["truncated"] and d["gaps"] == [] and
+            isinstance(t, dict) and set(t) == {"source", "first", "retest", "failureAvailable"} and
+            type(t["failureAvailable"]) is bool and (not t["failureAvailable"] or t["first"] == "failed") and
+            ((t["source"] == "unknown" and t["first"] == t["retest"] == "unknown" and d["decision"] is None) or
+             (t["source"] == "self_report" and type(d["decision"]) is bool and
+              all(t[k] in ("passed", "failed", "unknown") for k in ("first", "retest")))))
+
+
+def _交付页有效(cmd, x):
+    if x == {"state": "not_collected"}:
+        return True
+    keys = {"state", "taskId", "ref", "part", "offset", "bytes", "total", "sha256", "next", "truncated", "chunkSha256", "data"}
+    if cmd["part"] == "file":
+        keys.add("file")
+        if not _交付整数(x.get("file")) or x["file"] != cmd["file"]:
+            return False
+    if (set(x) != keys or x["state"] != "page" or any(cmd[k] != x[k] for k in ("taskId", "ref", "part", "offset"))
+            or not all(_交付整数(x[k]) for k in ("offset", "bytes", "total")) or x["truncated"] is not False
+            or not isinstance(x["sha256"], str) or not re.fullmatch("[0-9a-f]{64}", x["sha256"])
+            or not isinstance(x["data"], str)):
+        return False
+    data = base64.b64decode(x["data"], validate=True)
+    offset, total = x["offset"], x["total"]
+    end = offset + len(data)
+    return (hashlib.sha256(data).hexdigest() == x["chunkSha256"] and
+            base64.b64encode(data).decode("ascii") == x["data"] and (offset == 0 or offset < total)
+            and len(data) == x["bytes"] == min(cmd["limit"], total - offset)
+            and (x["next"] is None if end == total else _交付整数(x["next"]) and x["next"] == end)
+            and (offset > 0 or end < total or hashlib.sha256(data).hexdigest() == x["sha256"]))
+
+
 def _绑定结果(命令, x):
     # 只交付固定字段，不透传远端文本、原码、凭据或内部定位。
     if not isinstance(x, dict):
         raise ValueError()
     状态 = x.get("state")
     op = 命令["op"]
-    if x == {"state": "unavailable"} and op in ("apply", "status", "dispatch", "task", "wait"):
+    if x == {"state": "unavailable"} and op in ("apply", "status", "dispatch", "task", "wait", "result", "evidence"):
         return x
+    if op in _交付帧:
+        if len(json.dumps(x, separators=(",", ":")).encode()) + 1 > _交付帧[op]:
+            raise ValueError()
+        if op == "result" and x.get("taskId") == 命令["taskId"] and _交付摘要有效(x):
+            return x
+        if op == "evidence" and _交付页有效(命令, x):
+            return x
+        raise ValueError()
     if x == {"state": "limit"} and op in ("apply", "dispatch"):
         return x
     if op == "dispatch" and x == {"state": "conflict"}:
@@ -945,7 +1032,7 @@ def _绑定结果(命令, x):
             return x
         if 状态 == "pending" and set(x) == {"state", "confirmBy"} and type(x["confirmBy"]) is int and 0 < x["confirmBy"] < 2**53:
             return x
-        if 状态 == "approved" and set(x) == {"state", "actions", "expiresAt"} and x["actions"] in (["status"], ["dispatch", "status"]):
+        if 状态 == "approved" and set(x) == {"state", "actions", "expiresAt"} and x["actions"] in (["status"], ["dispatch", "status"], ["dispatch", "status", "result", "evidence"]):
             if type(x["expiresAt"]) is int and 0 < x["expiresAt"] < 2**53:
                 return x
     raise ValueError()
@@ -1042,13 +1129,13 @@ def _绑定会话入口(args, 模式="binding-session"):
                 if 读取器.读行(128) != header:
                     raise ValueError()
 
-            def 接收():
+            def 接收(上限=513):
                 # 升级后的协议逐行分隔，与 HTTP 头的 CRLF 分开。
                 while b"\n" not in 读取器.缓冲:
-                    if not 读取器._读(513 - len(读取器.缓冲)):
+                    if not 读取器._读(上限 - len(读取器.缓冲)):
                         raise ValueError()
                 raw, _, 剩余 = 读取器.缓冲.partition(b"\n")
-                if len(raw) > 512 or 剩余:
+                if len(raw) + 1 > 上限 or 剩余:
                     raise ValueError()
                 读取器.缓冲.clear()
                 return json.loads(raw.decode("ascii"), object_pairs_hook=_握手读无重复对象)
@@ -1067,7 +1154,7 @@ def _绑定会话入口(args, 模式="binding-session"):
                 s.settimeout(5)
                 数据 = json.dumps({**命令, "credential": 身份["credential"]}, separators=(",", ":"))
                 s.sendall(数据.encode("ascii") + b"\n")
-                return 接收()
+                return 接收(_交付帧.get(命令["op"], 513))
 
             if 单次:
                 结果 = _绑定结果(命令, 请求({**命令, "clientId": 身份["clientId"]}))

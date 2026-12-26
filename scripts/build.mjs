@@ -7,7 +7,7 @@
  *   candidate：     node scripts/build.mjs --mode candidate --commit <40位提交号> --preview-sha256 <64位预览清单摘要> --rc <RC序号> --out <仓库外的新绝对目录>
  *
  * 依据 docs/双构建与试用统计.md 第 2、4 节：
- *   - 从同一份输入快照（白名单 17 个文件 + 试用采集器）在独立临时目录生成两个 staging 目录；
+ *   - 从同一份输入快照（白名单 18 个文件 + 试用采集器）在独立临时目录生成两个 staging 目录；
  *   - 只把试用包临时 package.json 的 version 换成 <基础版本>-rc.<RC序号>，并换上真实试用采集器；
  *   - 在 staging 内 npm pack --offline --ignore-scripts（不联网、不装、不发布、不跑生命周期脚本）；
  *   - 解析实际 tgz：路径、类型、重复项、内容 SHA-256、两包差异、版本/入口一致性、实际加载能力；
@@ -35,7 +35,7 @@ import { 读tgz } from "./build-tar.mjs";
 const 脚本目录 = dirname(fileURLToPath(import.meta.url));
 const 仓库根 = dirname(脚本目录);
 /** 包内文件白名单（按路径排序；预期清单变更须评审）。 */
-const 白名单 = ["LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client.js", "lib/coordinator.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-targets.js", "lib/panel.js", "lib/trial-stats.js", "package.json"];
+const 白名单 = ["LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client.js", "lib/coordinator.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-delivery.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-targets.js", "lib/panel.js", "lib/trial-stats.js", "package.json"];
 /** 试用统计采集器源文件：只进试用包（替换 lib/trial-stats.js），原路径不打包。 */
 const 试用采集器相对 = "trial/trial-stats.js";
 /** 两包允许的差异文件（除 package.json 的 version 字段外，只允许统计模块不同）。 */
@@ -169,7 +169,7 @@ function 读git信息() {
 }
 
 // ── 候选模式：Git 来源与受审输入原始 blob 校验（全部只读） ──────
-/** 候选模式受审输入（按路径排序）：17 个白名单文件 + 试用采集器 + 客户端 + 本项目构建脚本。 */
+/** 候选模式受审输入（按路径排序）：18 个白名单文件 + 试用采集器 + 客户端 + 本项目构建脚本。 */
 const 受审输入们 = [...白名单, 试用采集器相对, 客户端相对, "scripts/build.mjs", "scripts/build-tar.mjs"].sort();
 /** 会重定向仓库 / 工作树 / 索引 / 对象库定位或注入 Git 配置的环境变量：候选模式一律拒绝。 */
 const 禁用Git重定向变量 = [
@@ -267,7 +267,7 @@ function 跑git批blob(oids) {
  *  - 拒绝 Git 环境重定向；
  *  - 仓库根 == Git 工作树根；HEAD == --commit；暂存区/工作树/未跟踪全部干净；
  *  - 候选标签存在且为注释标签、内部名称一致、直接指向该提交；标签对象 ID 构建期间不得变化；
- *  - 21 个受审输入：磁盘（常规文件安全检查）== 指定提交的原始 blob 逐字节 == 用于打包的固定快照；构建期间不得变化。
+ *  - 22 个受审输入：磁盘（常规文件安全检查）== 指定提交的原始 blob 逐字节 == 用于打包的固定快照；构建期间不得变化。
  */
 function 候选来源校验({ commit, 标签名, 对照, 快照, 标签对象 }) {
   校验Git环境();

@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 const 此处 = dirname(fileURLToPath(import.meta.url));
 const 仓库根 = join(此处, "..");
 const 真npm = join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
-const 文件们 = ["package.json", "LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client.js", "lib/coordinator.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-targets.js", "lib/panel.js", "lib/trial-stats.js", "trial/trial-stats.js", "client/it_master.py", "scripts/build.mjs", "scripts/build-tar.mjs"];
+const 文件们 = ["package.json", "LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client.js", "lib/coordinator.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-delivery.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-targets.js", "lib/panel.js", "lib/trial-stats.js", "trial/trial-stats.js", "client/it_master.py", "scripts/build.mjs", "scripts/build-tar.mjs"];
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
 
 /** 宿主可能继承的 Git 配置注入/重定向变量：测试子进程统一清除，避免影响临时仓库定位或触发候选构建保护。 */
@@ -69,7 +69,7 @@ function 跑构建(参数们, 选项 = {}) {
 const 读清单 = (out) => JSON.parse(readFileSync(join(out, "manifest.json"), "utf8"));
 const 预载参 = (路径) => ["--import", "file:///" + 路径.replace(/\\/g, "/")];
 
-/** 准备一个独立临时仓库：复制 21 个受审输入 → git init/commit → 预览 → 注释标签。 */
+/** 准备一个独立临时仓库：复制 22 个受审输入 → git init/commit → 预览 → 注释标签。 */
 function 备仓库(选项 = {}) {
   const rc = 选项.rc ?? 1;
   const 根 = 建临时("wb-cand-" + (选项.名 ?? "t") + "-");

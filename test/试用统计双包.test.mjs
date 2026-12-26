@@ -14,7 +14,7 @@ import { 建仓库, 写请求, 读状态, 睡 } from "./helpers.mjs";
 const 此处 = dirname(fileURLToPath(import.meta.url));
 const 仓库根 = join(此处, "..");
 const 构建脚本 = join(仓库根, "scripts", "build.mjs");
-const 白名单 = ["LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client.js", "lib/coordinator.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-targets.js", "lib/panel.js", "lib/trial-stats.js", "package.json"];
+const 白名单 = ["LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client.js", "lib/coordinator.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-delivery.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-targets.js", "lib/panel.js", "lib/trial-stats.js", "package.json"];
 const 允许差异 = new Set(["package.json", "lib/trial-stats.js"]);
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
 
@@ -71,13 +71,13 @@ function 取产物() {
   return 产物;
 }
 
-test("A1 双包静态：各 17 个文件，只差 version 与 lib/trial-stats.js；正式包无采集器；manifest 与实际一致", () => {
+test("A1 双包静态：各 18 个文件，只差 version 与 lib/trial-stats.js；正式包无采集器；manifest 与实际一致", () => {
   const { out, m } = 取产物();
   const 试用 = 包内容(join(out, "dsh-waybill-0.7.0-rc.1.tgz"));
   const 正式 = 包内容(join(out, "dsh-waybill-0.7.0.tgz"));
   assert.deepEqual([...试用.keys()].sort(), [...白名单].sort());
   assert.deepEqual([...正式.keys()].sort(), [...白名单].sort());
-  assert.equal(试用.size, 17); assert.equal(正式.size, 17);
+  assert.equal(试用.size, 18); assert.equal(正式.size, 18);
   for (const 相对 of 白名单) {
     if (允许差异.has(相对)) continue;
     assert.ok(试用.get(相对).equals(正式.get(相对)), "只允许两处差异：" + 相对);
@@ -90,7 +90,7 @@ test("A1 双包静态：各 17 个文件，只差 version 与 lib/trial-stats.js
     "正式包不得含真实采集器");
   const 试用统计 = 试用.get("lib/trial-stats.js").toString("utf8");
   assert.ok(试用统计.includes("local-jsonl") && 试用统计.includes(".dsh-waybill-stats"));
-  // 试用包不依赖仓库外部源码（17 个文件都在包里；路径可见引用只有相对模块）
+  // 试用包不依赖仓库外部源码（18 个文件都在包里；路径可见引用只有相对模块）
   const 引用 = [...试用统计.matchAll(/from\s+"([^"]+)"/g)].map((x) => x[1]);
   for (const r of 引用) assert.ok(r.startsWith("node:") || r.startsWith("./"), "试用统计不得引用包外模块：" + r);
   // manifest 与实际一致
@@ -110,7 +110,7 @@ test("A1 双包静态：各 17 个文件，只差 version 与 lib/trial-stats.js
     }
   }
   assert.deepEqual(m.differences.differentFiles, ["package.json", "lib/trial-stats.js"]);
-  assert.deepEqual(m.differences.identicalFiles, ["LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client.js", "lib/coordinator.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-targets.js", "lib/panel.js"]);
+  assert.deepEqual(m.differences.identicalFiles, ["LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client.js", "lib/coordinator.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-delivery.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-targets.js", "lib/panel.js"]);
   assert.deepEqual(m.inputs.map((x) => x.path), [...白名单, "trial/trial-stats.js"].sort());
   assert.equal(m.inputs.find((x) => x.path === "trial/trial-stats.js").sha256, sha256(readFileSync(join(仓库根, "trial", "trial-stats.js"))));
 });

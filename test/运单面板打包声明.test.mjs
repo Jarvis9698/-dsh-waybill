@@ -41,7 +41,7 @@ test("D1 package.json 客户端声明、exports、files 与本地信息排查", 
     { 名: "桌面绝对路径", 式: /[A-Za-z]:[\\/]Desktop[\\/]/i },
     { 名: "真实会话 UUID", 式: /session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i },
   ];
-  for (const 相对 of ["lib/client.js", "lib/panel.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-targets.js", "cordis.patch.yml", "package.json"]) {
+  for (const 相对 of ["lib/client.js", "lib/panel.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-delivery.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-targets.js", "cordis.patch.yml", "package.json"]) {
     const 文本 = readFileSync(join(仓库根, 相对), "utf8");
     for (const 项 of 禁则) assert.ok(!项.式.test(文本), 相对 + " 含本机信息模式：" + 项.名);
   }
