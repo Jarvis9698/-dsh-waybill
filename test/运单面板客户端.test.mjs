@@ -425,7 +425,7 @@ async function 等待条件(表达式, 超时 = 5000, 说明 = "") {
 const 睡 = (ms) => new Promise((r) => setTimeout(r, ms));
 async function 页面文本() { return String(await 求值("document.querySelector('.wb-root') ? document.querySelector('.wb-root').innerText : ''")); }
 async function 点按钮(文本, 范围表达式 = "document") {
-  const ok = await 求值("(function(){var root=" + 范围表达式 + "; if(!root) return false; var bs=Array.from(root.querySelectorAll('button')); var b=bs.find(function(x){return x.textContent.trim()===" + JSON.stringify(文本) + "}); if(!b) return false; b.click(); return true;})()", { userGesture: true });
+  const ok = await 求值("(function(){var root=" + 范围表达式 + "; if(!root) return false; var bs=Array.from(root.querySelectorAll('button')); var b=bs.find(function(x){return x.textContent.trim()===" + JSON.stringify(文本) + "}); if(!b) return false; var d=b.closest('details'); if(d) d.open=true; b.click(); return true;})()", { userGesture: true });
   assert.equal(ok, true, "找不到按钮：" + 文本 + "（范围 " + 范围表达式 + "）");
 }
 async function 等待详情按钮(文本, 超时 = 6000) {
@@ -441,8 +441,20 @@ async function 打开使用说明() {
 }
 async function 求值JSON(表达式) { return JSON.parse(String(await 求值(表达式))); }
 async function 点行标题(id) {
-  const ok = await 求值("(function(){var tr=window.__h.行(" + JSON.stringify(id) + "); if(!tr) return false; var b=tr.querySelector('button.wb-title-btn') || tr.querySelector('button'); if(!b || b.disabled) return false; b.click(); return true;})()", { userGesture: true });
+  const ok = await 求值("(function(){var tr=window.__h.行(" + JSON.stringify(id) + "); if(!tr) return false; var d=tr.closest('details.wb-legacy'); if(d) d.open=true; var b=tr.querySelector('button.wb-title-btn') || tr.querySelector('button'); if(!b || b.disabled) return false; b.click(); return true;})()", { userGesture: true });
   assert.equal(ok, true, "找不到可点的绑定行：" + id);
+}
+async function 点首个待绑定标题() {
+  const ok = await 求值("(function(){var b=document.querySelector('tr[data-binding-status=pending] button.wb-title-btn'); if(!b || b.disabled) return false; b.click(); return true;})()", { userGesture: true });
+  assert.equal(ok, true, "找不到可点的待绑定对话标题");
+}
+async function 打开旧版区() {
+  const ok = await 求值("(function(){var d=document.querySelector('details.wb-legacy'); if(!d) return false; d.open=true; return true;})()");
+  assert.equal(ok, true, "找不到旧版文件队列折叠区");
+}
+async function 打开行更多(id) {
+  const ok = await 求值("(function(){var tr=window.__h.行(" + JSON.stringify(id) + "); if(!tr) return false; var d=tr.querySelector('details.wb-more'); if(!d) return false; d.open=true; return true;})()");
+  assert.equal(ok, true, "找不到更多菜单：" + id);
 }
 async function 读剪贴板() { return String(await 求值("navigator.clipboard.readText()", { userGesture: true })).replace(/\r\n/g, "\n"); }
 async function 安装模拟剪贴板() {
@@ -1182,7 +1194,7 @@ test("E1 换绑仅限生效行，核对客户端和历史，双击只发一次�
   await 点按钮("关闭", "document.querySelector('dialog')");
   await 等待条件("!document.querySelector('dialog')");
   assert.equal(await 求值("document.body.innerHTML.includes(" + JSON.stringify(d.code) + ")"), false);
-  assert.equal(await 求值("document.querySelectorAll('tr[data-binding-status=pending] .wb-ops button').length"), 1);
+  assert.equal(await 求值("document.querySelectorAll('tr[data-binding-status=pending] .wb-ops button').length"), 0);
 });
 
 test("E1 不能确认换绑时不展示原码、不自动重试，也不能用迟到响应覆盖失权", async () => {
@@ -1244,7 +1256,7 @@ test("D1 动态列表分开旧队列，区分零次与未知、两种待绑定�
     await 截图("D1-list.png");
     await 求值("document.querySelectorAll('.wb-tabs button')[2].click()");
     await 等待条件("!document.querySelector('tr[data-binding-status=bound]')");
-    await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+    await 点首个待绑定标题();
     await 等待条件("!!window.__h.找弹窗('待绑定详情')");
     await 点按钮("关闭", "document.querySelector('dialog')");
     await 求值("document.querySelectorAll('.wb-tabs button')[1].click()");
@@ -1347,8 +1359,12 @@ test("D1 隐藏收起确认，回来重新核实，失去动态入口时只显�
   await 等待条件("!!window.__h.找弹窗('确认解绑')");
   状态.动态 = null;
   await 点按钮("刷新");
-  await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('运单插件开发')");
+  await 等待条件("!document.querySelector('dialog') && document.querySelector('.wb-root').innerText.includes('只读模式：动态绑定尚未启用')");
+  assert.ok(!(await 页面文本()).includes("更新标题"));
   assert.doesNotMatch(await 页面文本(), /更新标题|发布前检查/);
+  assert.match(await 求值("document.querySelector('details.wb-legacy summary').innerText"), /旧版文件队列配置（2）/);
+  await 打开旧版区();
+  await 等待条件("document.body.innerText.includes('运单插件开发')");
   assert.ok(d.calls.every(([op]) => op === "overview"));
 });
 
@@ -1391,33 +1407,36 @@ test("D1 解绑断流只核对列表，解绑失权立即清屏，页面只发�
   }
 });
 
-test("C1 V4 精简列表：表头/旧版队列标记/标题/外部智能体/调用次数/操作，无旧字段或虚构数据", async () => {
+test("C1 UI-1 精简主页面：页头、只读空态、底部旧版折叠区与不计入统计", async t => {
   await 打开页();
   await 等待列表();
   const 文本 = await 页面文本();
-  assert.match(文本, /共 2 个绑定/);
-  assert.ok(文本.includes("插件版本 v" + 包版本), "应显示包自身版本");
-  assert.ok(!文本.includes("离线原型") && !文本.includes("虚构数据") && !文本.includes("模拟"));
-  const 表头 = await 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('table.wb-table thead th')).map(function(x){return x.textContent.trim()}))");
-  assert.deepEqual(表头, ["DSH 对话", "绑定状态", "外部智能体", "调用次数", "操作"]);
-  const 文本2 = await 求值("document.querySelector('table.wb-table').innerText");
+  assert.ok(文本.includes("v" + 包版本), "应弱化显示版本号");
+  assert.ok(文本.includes("只读模式：动态绑定尚未启用"), "只读模式应明确提示");
+  assert.ok(!文本.includes("设置 / Waybill 运单") && !文本.includes("选择 DSH 对话，授权外部智能体调用"), "不得保留重复面包屑和功能介绍");
+  assert.equal(await 求值("[...document.querySelectorAll('.wb-root button')].some(function(b){return b.textContent.includes('新增绑定');})"), false, "只读模式隐藏新增绑定按钮");
+  assert.deepEqual(await 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('.wb-tabs .wb-count')).map(function(x){return x.textContent.trim();}))"), ["0", "0", "0"], "旧版配置不计入全部/已绑定/待绑定");
+  assert.equal(await 求值("!!document.querySelector('details.wb-legacy')"), true, "旧版配置应单独放在折叠区");
+  assert.equal(await 求值("document.querySelector('details.wb-legacy').open"), false, "旧版配置默认收起");
+  assert.match(await 求值("document.querySelector('details.wb-legacy summary').textContent"), /旧版文件队列配置（2）/);
+  assert.ok(!文本.includes("旧版文件队列实例"), "不得保留常驻旧版警告横幅");
+  assert.ok(!文本.includes("调用次数只统计本次动态绑定"), "页尾大段解释应移除");
+  await 打开旧版区();
+  const 表头 = await 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('details.wb-legacy table.wb-table thead th')).map(function(x){return x.textContent.trim();}))");
+  assert.deepEqual(表头, ["DSH 对话", "绑定状态", "接入方", "调用次数", "操作"]);
+  const 文本2 = await 求值("document.querySelector('details.wb-legacy table.wb-table').innerText");
   assert.ok(文本2.includes("运单插件开发") && 文本2.includes("文档校对"));
-  assert.ok(文本2.includes("旧版文件队列"));
   assert.ok(文本2.includes("未验证（旧版）"));
-  assert.ok(文本2.includes("—"));
-  assert.ok(文本2.includes("查看详情"));
+  assert.ok(!文本2.includes("查看详情"), "标题可点后不再重复显示查看详情按钮");
   for (const 禁 of ["显示名", "备注", "最近运单", "任务明细", "接单状态", "暂停", "运行中", "被动", "统计看板"]) {
-    assert.ok(!文本.includes(禁), "V4 列表不应出现：" + 禁);
+    assert.ok(!文本.includes(禁), "精简列表不应出现：" + 禁);
   }
-  const 旧横幅 = await 求值("document.querySelector('.wb-root').innerText.includes('旧版文件队列实例')");
-  assert.equal(旧横幅, true);
   const 第一行 = await 求值JSON("JSON.stringify((function(){var tr=window.__h.行('waybill-a');return {id:tr.getAttribute('data-waybill-id'), status:tr.getAttribute('data-binding-status'), addressable:tr.getAttribute('data-addressable'), text:tr.innerText};})())");
   assert.equal(第一行.id, "waybill-a");
   assert.equal(第一行.status, "legacy-queue");
   assert.equal(第一行.addressable, "true");
   assert.ok(第一行.text.includes("运单插件开发"));
   assert.ok(第一行.text.includes("qt-jia / main") || 第一行.text.includes("wt-jia / main"));
-  // 无自定义显示名输入/备注输入
   assert.equal(await 求值("document.querySelectorAll('input, textarea').length"), 0);
   assert.equal(状态.列表调用, 0, "客户端/接口不得使用 listSessions 全量扫描");
   assert.equal(异常们.length, 0);
@@ -1432,6 +1451,7 @@ test("C2 标题：刷新更新、重名追加短标识、无标题回退、仅�
   状态.标题[甲配置.sessionId] = "同名对话";
   状态.标题[乙配置.sessionId] = "同名对话";
   await 点按钮("刷新");
+  await 打开旧版区();
   await 等待条件("document.querySelector('table.wb-table').innerText.includes('同名对话')", 5000);
   const 重名文本 = await 求值("document.querySelector('table.wb-table').innerText");
   const 短甲 = 甲配置.sessionId.startsWith("session-") ? 甲配置.sessionId.slice(8, 16) : 甲配置.sessionId.slice(0, 8);
@@ -1441,6 +1461,7 @@ test("C2 标题：刷新更新、重名追加短标识、无标题回退、仅�
   delete 状态.标题[甲配置.sessionId];
   状态.标题[乙配置.sessionId] = "唯一标题";
   await 点按钮("刷新");
+  await 打开旧版区();
   await 等待条件("document.querySelector('table.wb-table').innerText.includes('唯一标题')", 5000);
   const 文本 = await 求值("document.querySelector('table.wb-table').innerText");
   assert.ok(文本.includes(短甲), "无标题时用会话短标识作为标题");
@@ -1454,7 +1475,7 @@ test("C3 使用说明：教程文案、握手指令与文档一致、复制不�
   await 等待列表();
   // 先切到「已绑定」筛选验证返回列表不改状态
   await 求值("Array.from(document.querySelectorAll('.wb-tabs button')).find(function(b){return b.textContent.indexOf('已绑定')>=0}).click(); true");
-  await 等待条件("document.querySelector('.wb-blank') && document.querySelector('.wb-blank').innerText.includes('暂无已绑定对话')", 3000);
+  await 等待条件("document.querySelector('.wb-empty') && document.querySelector('.wb-empty').innerText.includes('尚未启用动态绑定')", 3000);
   await 点按钮("使用说明", "document.querySelector('.wb-root')");
   await 等待条件("!!window.__h.找弹窗('使用说明')", 3000, "使用说明弹窗");
   const 说明 = await 求值("window.__h.找弹窗('使用说明').innerText");
@@ -1485,7 +1506,7 @@ test("C3 使用说明：教程文案、握手指令与文档一致、复制不�
   await 睡(80);
   assert.equal(await 求值("window.__h.活动文本()"), "使用说明");
   // 返回列表不破坏筛选状态
-  assert.ok((await 页面文本()).includes("暂无已绑定对话"), "返回列表后保留原筛选状态");
+  assert.ok((await 页面文本()).includes("尚未启用动态绑定"), "返回列表后保留原筛选状态");
   assert.equal(异常们.length, 0);
 });
 
@@ -1494,7 +1515,7 @@ test("C4 使用说明可离线：管理数据失败/无权限/零绑定时仍可
     { 总览模式: "server500", 应含: "加载失败" },
     { 总览模式: "nonowner", 应含: "权限不足" },
     { 总览模式: "notfound", 应含: "宿主不可用" },
-    { 条目们: [], 应含: "暂无绑定对话" },
+    { 条目们: [], 应含: "尚未启用动态绑定" },
   ]) {
     await 打开页({ 总览模式: 场景.总览模式, 条目们: 场景.条目们 });
     await 等待条件("document.querySelector('.wb-root').innerText.includes(" + JSON.stringify(场景.应含) + ")", 5000, "页面状态 " + 场景.应含);
@@ -1511,7 +1532,7 @@ test("C4 使用说明可离线：管理数据失败/无权限/零绑定时仍可
   assert.equal(异常们.length, 0);
 });
 
-test("C5 旧版详情、配置查看、复制接入信息、旧版说明与新增绑定入口", async () => {
+test("C5 旧版详情、配置查看、复制接入信息、旧版说明与只读新增隐藏", async () => {
   await 打开页();
   await 等待列表();
   await 点行标题("waybill-a");
@@ -1557,20 +1578,16 @@ test("C5 旧版详情、配置查看、复制接入信息、旧版说明与新�
   const 归焦文本 = String(await 求值("window.__h.活动文本()"));
   assert.ok(归焦文本.indexOf("运单插件开发") === 0, "关闭详情后焦点应回到标题按钮，实际：" + 归焦文本.slice(0, 40));
   // 旧版说明弹窗
-  await 点按钮("了解旧版队列", "document.querySelector('.wb-root')");
+  await 打开旧版区();
+  await 点按钮("旧版说明", "document.querySelector('details.wb-legacy')");
   await 等待条件("!!window.__h.找弹窗('旧版文件队列')", 3000);
   const 旧说明 = await 求值("window.__h.找弹窗('旧版文件队列').innerText");
   assert.ok(旧说明.includes("无法核实谁有写入权限") && 旧说明.includes("不会自动迁移"));
   await 点按钮("知道了", "window.__h.找弹窗('旧版文件队列')");
   await 等待条件("window.__h.找弹窗('旧版文件队列') === null", 3000);
-  // 新增绑定入口明确提示暂不可用
-  await 点按钮("＋ 新增绑定", "document.querySelector('.wb-root')");
-  await 等待条件("!!window.__h.找弹窗('新增绑定')", 3000);
-  const 新增文本 = await 求值("window.__h.找弹窗('新增绑定').innerText");
-  assert.ok(新增文本.includes("暂不可用") && 新增文本.includes("后续版本"));
-  assert.equal(await 求值("window.__h.找弹窗('新增绑定').querySelectorAll('input, select, textarea').length"), 0, "不得提供看似可用的假表单");
-  await 点按钮("知道了", "window.__h.找弹窗('新增绑定')");
-  await 等待条件("window.__h.找弹窗('新增绑定') === null", 3000);
+  // 只读模式隐藏新增绑定入口并明确提示
+  assert.equal(await 求值("[...document.querySelectorAll('.wb-root button')].some(function(b){return b.textContent.includes('新增绑定');})"), false);
+  assert.ok((await 页面文本()).includes("只读模式：动态绑定尚未启用"));
   assert.equal(异常们.length, 0);
 });
 
@@ -1650,12 +1667,14 @@ test("C7 P0-1 慢总览迟到成功不得恢复权限失效数据；连续刷新
   状态.总览模式 = "normal";
   await 点按钮("重试", "document.querySelector('.wb-root')");
   await 等待列表();
+  await 打开旧版区();
   // 连续刷新：慢的旧数据不得覆盖新数据
   状态.延迟下一次总览 = 900;
   await 点按钮("刷新", "document.querySelector('.wb-root')");
   await 睡(80);
   状态.标题[甲配置.sessionId] = "新数据标题";
   await 点按钮("刷新", "document.querySelector('.wb-root')");
+  await 打开旧版区();
   await 等待条件("document.querySelector('table.wb-table') && document.querySelector('table.wb-table').innerText.includes('新数据标题')", 5000);
   await 睡(1100);
   const 文本2 = await 求值("document.querySelector('table.wb-table').innerText");
@@ -1726,7 +1745,7 @@ test("C9 P1-3 异常响应不得误报零绑定；详情 ID 不符/缺字段报�
   }
   // 合法空列表仍为零绑定
   await 打开页({ 条目们: [] });
-  await 等待条件("document.querySelector('.wb-root').innerText.includes('暂无绑定对话')", 5000);
+  await 等待条件("document.querySelector('.wb-root').innerText.includes('尚未启用动态绑定')", 5000);
   // 详情格式异常（id 不符）
   await 打开页({ 详情模式: "malformed-detail-id" });
   await 等待列表();
@@ -1745,10 +1764,10 @@ test("C9 P1-3 异常响应不得误报零绑定；详情 ID 不符/缺字段报�
   状态.总览模式 = "malformed-empty";
   await 点按钮("刷新", "document.querySelector('.wb-root')");
   await 等待条件("document.querySelector('.wb-root').innerText.includes('刷新失败') && document.querySelector('.wb-root').innerText.includes('格式异常')", 5000, "过期横幅");
-  const 禁用 = await 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('tr[data-waybill-id] button')).map(function(b){return b.disabled}))");
-  assert.ok(禁用.length >= 2 && 禁用.every(Boolean), "数据过期时依赖数据的操作必须禁用");
+  const 禁用 = await 求值JSON("JSON.stringify({buttons: Array.from(document.querySelectorAll('tr[data-waybill-id] button')).map(function(b){return b.disabled}), staticTitles: document.querySelectorAll('tr[data-waybill-id] .wb-title-box').length})");
+  assert.equal(禁用.buttons.length, 0, "数据过期时依赖数据的操作必须禁用");
+  assert.ok(禁用.staticTitles >= 2, "数据过期时标题降级为不可点静态块");
   await 点行标题("waybill-a").then(() => { throw new Error("过期数据不应能打开详情"); }).catch(() => {});
-  // 标题按钮已不是可点击按钮；改用 查看详情 禁用检查
   状态.总览模式 = "normal";
   await 点按钮("刷新", "document.querySelector('.wb-root')");
   await 等待条件("!document.querySelector('.wb-root').innerText.includes('刷新失败')", 5000);
@@ -1821,6 +1840,7 @@ test("C12 手动刷新、可见时轮询、隐藏停止、恢复可见立即刷�
   // 手动刷新看到服务端变化
   状态.标题[甲配置.sessionId] = "刷新后的标题";
   await 点按钮("刷新", "document.querySelector('.wb-root')");
+  await 打开旧版区();
   await 等待条件("document.querySelector('table.wb-table').innerText.includes('刷新后的标题')", 5000);
   // 隐藏不轮询
   await 求值("Object.defineProperty(document, 'visibilityState', { configurable: true, get: function(){ return 'hidden'; } }); document.dispatchEvent(new Event('visibilitychange')); true");
@@ -1840,6 +1860,7 @@ test("C12 手动刷新、可见时轮询、隐藏停止、恢复可见立即刷�
   await 睡(80);
   状态.标题[甲配置.sessionId] = "新响应标题";
   await 点按钮("刷新", "document.querySelector('.wb-root')");
+  await 打开旧版区();
   await 等待条件("document.querySelector('table.wb-table').innerText.includes('新响应标题')", 5000);
   状态.标题[甲配置.sessionId] = "慢响应标题";
   await 睡(900);
@@ -2013,7 +2034,7 @@ test("C24 使用说明同步可选拆单技巧：文案、离线可读与握手�
     { 选项: { 总览模式: "server500" }, 等待文本: "加载失败" },
     { 选项: { 总览模式: "nonowner" }, 等待文本: "权限不足" },
     { 选项: { 总览模式: "notfound" }, 等待文本: "宿主不可用" },
-    { 选项: { 条目们: [] }, 等待文本: "暂无绑定对话" },
+    { 选项: { 条目们: [] }, 等待文本: "尚未启用动态绑定" },
   ]) {
     await 打开页(场景.选项);
     await 等待条件("document.querySelector('.wb-root').innerText.includes(" + JSON.stringify(场景.等待文本) + ")", 5000, "离线状态 " + 场景.等待文本);
@@ -2034,7 +2055,7 @@ test("C24 使用说明同步可选拆单技巧：文案、离线可读与握手�
 });
 
 
-test("C23 标题按钮边界与焦点框：五种宽度、长短标题换行、点击与键盘打开详情", async () => {
+test("C23 标题按钮边界与焦点框：六种宽度、长短标题换行、点击与键盘打开详情", async () => {
   const 原标题 = { 甲: 状态.标题[甲配置.sessionId], 乙: 状态.标题[乙配置.sessionId] };
   status: {
     const 长标题 = {
@@ -2044,6 +2065,7 @@ test("C23 标题按钮边界与焦点框：五种宽度、长短标题换行、�
     try {
       await 打开页({ 标题: 长标题 });
       await 等待列表();
+      await 打开旧版区();
       await 等待条件("document.querySelector('.wb-table').innerText.includes('超长中文标题') && document.querySelector('.wb-table').innerText.includes('VeryLongUnbrokenEnglishTitleWord')", 4000, "长标题渲染");
 
       // 键盘聚焦到第一个标题按钮，后续多宽度复测同一焦点有效性
@@ -2056,15 +2078,15 @@ test("C23 标题按钮边界与焦点框：五种宽度、长短标题换行、�
       }
       assert.equal(已聚焦, true, "Tab 应可聚焦到绑定标题按钮");
 
-      const 宽度们 = [360, 480, 810, 811, 1180];
+      const 宽度们 = [360, 480, 640, 690, 691, 1180];
       for (const 宽 of 宽度们) {
         await 发("Emulation.setDeviceMetricsOverride", { width: 宽, height: 900, deviceScaleFactor: 1, mobile: false }, sid);
         await 等待条件("window.innerWidth === " + 宽, 2000, "视口宽度 " + 宽);
         await 求值("new Promise(function(r){requestAnimationFrame(function(){requestAnimationFrame(function(){r(true);});});})");
-        const 测量 = await 求值JSON("JSON.stringify((function(){var 行A=window.__h.行('waybill-a'),行B=window.__h.行('waybill-b');function 量(tr){var tds=Array.from(tr.querySelectorAll('td'));var td=tds[0];var btn=td.querySelector('button.wb-title-btn');var text=btn.querySelector('.wb-title-text');var br=btn.getBoundingClientRect(),cr=td.getBoundingClientRect(),rr=tr.getBoundingClientRect();var others=tds.slice(1).map(function(x){return x.getBoundingClientRect();});var overlaps=others.some(function(o){return !(br.right<=o.left+0.5||br.left>=o.right-0.5||br.bottom<=o.top+0.5||br.top>=o.bottom-0.5);});var cs=getComputedStyle(btn);var trRect=text.getBoundingClientRect();return {btn:{left:br.left,right:br.right,top:br.top,bottom:br.bottom,width:br.width,height:br.height},td:{left:cr.left,right:cr.right,top:cr.top,bottom:cr.bottom,width:cr.width,height:cr.height},row:{left:rr.left,right:rr.right,top:rr.top,bottom:rr.bottom},btnScrollWidth:btn.scrollWidth,btnClientWidth:btn.clientWidth,textScrollWidth:text.scrollWidth,textClientWidth:text.clientWidth,textRect:{left:trRect.left,right:trRect.right,width:trRect.width,height:trRect.height},boxSizing:cs.boxSizing,paddingLeft:parseFloat(cs.paddingLeft)||0,paddingRight:parseFloat(cs.paddingRight)||0,borderLeftWidth:parseFloat(cs.borderLeftWidth)||0,borderRightWidth:parseFloat(cs.borderRightWidth)||0,outlineStyle:cs.outlineStyle,outlineWidth:parseFloat(cs.outlineWidth)||0,outlineOffset:parseFloat(cs.outlineOffset)||0,focusVisible:btn.matches(':focus-visible'),active:document.activeElement===btn,overlapsOthers:overlaps};}var box=document.querySelector('.wb-box').getBoundingClientRect();var head=document.querySelector('.wb-table thead');return {width:window.innerWidth,overflow:document.documentElement.scrollWidth>window.innerWidth+1,box:{left:box.left,right:box.right,top:box.top,bottom:box.bottom},theadDisplay:head?getComputedStyle(head).display:'',a:量(行A),b:量(行B)};})())");
+        const 测量 = await 求值JSON("JSON.stringify((function(){var 行A=window.__h.行('waybill-a'),行B=window.__h.行('waybill-b');function 量(tr){var tds=Array.from(tr.querySelectorAll('td'));var td=tds[0];var btn=td.querySelector('button.wb-title-btn');var text=btn.querySelector('.wb-title-text');var br=btn.getBoundingClientRect(),cr=td.getBoundingClientRect(),rr=tr.getBoundingClientRect();var others=tds.slice(1).map(function(x){return x.getBoundingClientRect();});var overlaps=others.some(function(o){return !(br.right<=o.left+0.5||br.left>=o.right-0.5||br.bottom<=o.top+0.5||br.top>=o.bottom-0.5);});var cs=getComputedStyle(btn);var trRect=text.getBoundingClientRect();return {btn:{left:br.left,right:br.right,top:br.top,bottom:br.bottom,width:br.width,height:br.height},td:{left:cr.left,right:cr.right,top:cr.top,bottom:cr.bottom,width:cr.width,height:cr.height},row:{left:rr.left,right:rr.right,top:rr.top,bottom:rr.bottom},btnScrollWidth:btn.scrollWidth,btnClientWidth:btn.clientWidth,textScrollWidth:text.scrollWidth,textClientWidth:text.clientWidth,textRect:{left:trRect.left,right:trRect.right,width:trRect.width,height:trRect.height},boxSizing:cs.boxSizing,paddingLeft:parseFloat(cs.paddingLeft)||0,paddingRight:parseFloat(cs.paddingRight)||0,borderLeftWidth:parseFloat(cs.borderLeftWidth)||0,borderRightWidth:parseFloat(cs.borderRightWidth)||0,outlineStyle:cs.outlineStyle,outlineWidth:parseFloat(cs.outlineWidth)||0,outlineOffset:parseFloat(cs.outlineOffset)||0,focusVisible:btn.matches(':focus-visible'),active:document.activeElement===btn,overlapsOthers:overlaps};}var box=(行A.closest('.wb-box')||document.querySelector('.wb-box')).getBoundingClientRect();var head=行A.closest('.wb-table').querySelector('thead');return {width:window.innerWidth,overflow:document.documentElement.scrollWidth>window.innerWidth+1,box:{left:box.left,right:box.right,top:box.top,bottom:box.bottom},theadDisplay:head?getComputedStyle(head).display:'',a:量(行A),b:量(行B)};})())");
         assert.equal(测量.width, 宽);
         assert.equal(测量.overflow, false, "页面不应出现水平溢出：" + 宽);
-        if (宽 <= 810) assert.equal(测量.theadDisplay, "none", "窄屏应进入卡片布局：" + 宽);
+        if (宽 <= 640) assert.equal(测量.theadDisplay, "none", "窄屏应进入卡片布局：" + 宽);
         else assert.notEqual(测量.theadDisplay, "none", "桌面宽度应保留表头布局：" + 宽);
 
         for (const [名, 项] of [["waybill-a", 测量.a], ["waybill-b", 测量.b]]) {
@@ -2312,7 +2334,7 @@ test("C21 使用说明握手指令复制：无权限、离线、零绑定均可�
   const 场景们 = [
     { 选项: { 总览模式: "nonowner" }, 等待文本: "权限不足" },
     { 选项: { 总览模式: "server500" }, 等待文本: "加载失败" },
-    { 选项: { 条目们: [] }, 等待文本: "暂无绑定对话" },
+    { 选项: { 条目们: [] }, 等待文本: "尚未启用动态绑定" },
   ];
   for (const 场景 of 场景们) {
     await 打开页(场景.选项);
@@ -2687,7 +2709,7 @@ function 审批样本() {
 }
 
 async function 打开审批(d) {
-  await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+  await 点首个待绑定标题();
   await 等待条件("!!window.__h.找弹窗('核对绑定申请')", 4000, "打开申请复核");
   await 等待条件("!!window.__h.找弹窗('核对绑定申请') && window.__h.找弹窗('核对绑定申请').innerText.includes('确认绑定')", 4000, "复核详情加载");
 }
@@ -2781,7 +2803,7 @@ test("D5.2 申请匹配与版本：缺失/重复/换版/错配停止并提示，
     await 打开动态页(d);
     const 旧 = d.申请;
     d.表.pending = [{ ...旧, applicationView: crypto.randomUUID() }];
-    await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+    await 点首个待绑定标题();
     await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('申请已变化、缺失或存在重复，请刷新后重新核对')", 4000);
     assert.equal(d.状态.listCalls, 1);
     assert.equal(d.状态.reviewCalls, 0, "缺失匹配不得按标题/短号/期限回退");
@@ -2802,7 +2824,7 @@ test("D5.2 申请匹配与版本：缺失/重复/换版/错配停止并提示，
     const d = 审批样本();
     d.列表修改 = items => [...items, { ...items[0], reviewChoiceId: crypto.randomUUID() }];
     await 打开动态页(d);
-    await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+    await 点首个待绑定标题();
     await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('请刷新后重新核对')", 4000);
     assert.equal(d.状态.reviewCalls, 0, "重复 applicationView 不得继续打开");
     assert.equal(d.状态.decideCalls, 0);
@@ -2812,7 +2834,7 @@ test("D5.2 申请匹配与版本：缺失/重复/换版/错配停止并提示，
     const d = 审批样本();
     d.复核修改 = x => ({ ...x, title: "错配的对话" });
     await 打开动态页(d);
-    await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+    await 点首个待绑定标题();
     await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('申请详情与当前列表不一致')", 4000);
     assert.equal(d.状态.reviewCalls, 1);
     assert.equal(d.状态.decideCalls, 0);
@@ -2936,7 +2958,7 @@ test("D5.2 审批防重、过期、断流与失权：不自动重提且不误批
     const 原 = d.invitations;
     d.invitations = (op, body) => [...原(op, body), 260];
     await 打开动态页(d);
-    await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+    await 点首个待绑定标题();
     await 等待条件("!!window.__h.找弹窗('核对绑定申请')", 3000);
     await 求值("Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});document.dispatchEvent(new Event('visibilitychange')); true");
     await 等待条件("!document.querySelector('dialog')", 3000);
@@ -3043,7 +3065,7 @@ test("D5.2 返修：详情迟到与旧总览撤回申请/能力，关闭重开�
       return r;
     };
     await 打开动态页(d);
-    await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+    await 点首个待绑定标题();
     for (let i = 0; i < 100 && d.状态.reviewCalls < 1; i++) await 睡(10);
     assert.equal(d.状态.reviewCalls, 1);
     // 详情尚未返回时，另一窗口已拒绝：总览延迟到详情之后才回来
@@ -3070,7 +3092,7 @@ test("D5.2 返修：详情迟到与旧总览撤回申请/能力，关闭重开�
       return r;
     };
     await 打开动态页(d);
-    await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+    await 点首个待绑定标题();
     for (let i = 0; i < 100 && d.状态.reviewCalls < 1; i++) await 睡(10);
     delete d.reviews;
     d.respond = op => op === "overview" ? [200, d.表, 300] : [200, d.表];
@@ -3093,7 +3115,7 @@ test("D5.2 返修：详情迟到与旧总览撤回申请/能力，关闭重开�
       return r;
     };
     await 打开动态页(d);
-    await 点按钮("查看详情", "document.querySelector('tr[data-binding-status=pending]')");
+    await 点首个待绑定标题();
     for (let i = 0; i < 100 && d.状态.reviewCalls < 1; i++) await 睡(10);
     await 等待条件("!!window.__h.找弹窗('核对绑定申请')", 2000);
     await 点按钮("关闭", "window.__h.找弹窗('核对绑定申请')");
@@ -3502,5 +3524,109 @@ test("D6.2 返修：404/405 不支持状态跨卸载重挂保留，宿主重置�
     assert.equal(await 求值("document.querySelectorAll('[data-waybill-sidebar-mark]').length"), 0);
     await 求值("window.__harness.卸载侧栏(); true");
     await 睡(50);
+  }
+});
+
+
+test("UI1 精简主页面：停用旧配置、空态、正常动态与混合态在 690px、窄屏及深浅主题下", async () => {
+  const 设宽 = async (宽, 高 = 900) => {
+    await 发("Emulation.setDeviceMetricsOverride", { width: 宽, height: 高, deviceScaleFactor: 1, mobile: false }, sid);
+    await 等待条件("window.innerWidth === " + 宽, 2000, "视口宽度 " + 宽);
+    await 求值("new Promise(function(r){requestAnimationFrame(function(){requestAnimationFrame(function(){r(true);});});})");
+  };
+  const 图 = {};
+  try {
+    await 设宽(714);
+    const 停用 = 条目("waybill-a", 甲配置, { disabled: true });
+    const 异常 = 条目("waybill-b", 乙配置, { fiberState: 3 });
+    // 1) 仅有停用旧配置：主列表为空，旧版默认折叠，停用条目中性灰且无“需要处理”
+    await 打开页({ 条目们: [停用] });
+    await 等待列表();
+    const 旧文本 = await 页面文本();
+    assert.ok(旧文本.includes("只读模式：动态绑定尚未启用"));
+    assert.ok(!旧文本.includes("需要处理"));
+    assert.deepEqual(await 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('.wb-tabs .wb-count')).map(function(x){return x.textContent.trim();}))"), ["0", "0", "0"]);
+    assert.equal(await 求值("document.querySelector('details.wb-legacy').open"), false);
+    assert.equal(await 求值("document.querySelectorAll('.wb-header button').length"), 2, "只读页头仅保留刷新与使用说明");
+    assert.equal(await 求值("[...document.querySelectorAll('.wb-header button')].some(function(b){return b.textContent.includes('新增绑定');})"), false);
+    const 停用布局 = await 求值JSON("JSON.stringify((function(){var r=document.querySelector('.wb-root').getBoundingClientRect();var h=document.querySelector('.wb-header h1').getBoundingClientRect();var a=document.querySelector('.wb-actions').getBoundingClientRect();return {rootWidth:r.width,innerWidth:innerWidth,overflow:document.documentElement.scrollWidth>innerWidth+1,sameRow:a.top<h.bottom&&a.bottom>h.top};})())");
+    assert.ok(停用布局.rootWidth >= 680 && 停用布局.rootWidth <= 700, "内容宽度应约 690px：" + 停用布局.rootWidth);
+    assert.equal(停用布局.overflow, false);
+    assert.equal(停用布局.sameRow, true, "标题与操作应尽量同行");
+    图.停用旧配置 = await 截图("UI1-disabled-legacy-690-light.png");
+    await 打开旧版区();
+    const 停用行 = await 求值JSON("JSON.stringify((function(){var tr=window.__h.行('waybill-a');return {text:tr.innerText,disabled:tr.getAttribute('data-legacy-disabled'),off:!!tr.querySelector('.wb-badge.wb-off'),ops:tr.querySelectorAll('.wb-ops button').length};})())");
+    assert.ok(停用行.text.includes("已停用"));
+    assert.ok(!停用行.text.includes("需要处理"));
+    assert.equal(停用行.disabled, "true");
+    assert.equal(停用行.off, true);
+    assert.equal(停用行.ops, 0);
+    图.停用旧配置展开 = await 截图("UI1-disabled-legacy-open-690-light.png");
+    // 2) 空列表：简洁空态，不把旧配置计入绑定
+    await 打开页({ 条目们: [] });
+    await 等待条件("document.querySelector('.wb-empty') && document.querySelector('.wb-empty').innerText.includes('尚未启用动态绑定')", 4000);
+    assert.equal(await 求值("!!document.querySelector('details.wb-legacy')"), false);
+    assert.ok((await 页面文本()).includes("当前为只读模式，暂无绑定。"));
+    图.空列表 = await 截图("UI1-empty-690-light.png");
+    // 3) 正常动态绑定：列头不折行，操作收纳到更多菜单，标题可点
+    const 动态 = 换绑样本();
+    await 打开页({ 动态, 条目们: [] });
+    await 等待条件("document.querySelectorAll('tr[data-binding-status=bound]').length === 2");
+    const 表头 = await 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('.wb-table thead th')).map(function(x){return x.textContent.trim();}))");
+    assert.deepEqual(表头, ["DSH 对话", "绑定状态", "接入方", "调用次数", "操作"]);
+    assert.equal(await 求值("document.querySelector('details.wb-more').open"), false, "更多菜单默认收起");
+    const 布局 = await 求值JSON("JSON.stringify((function(){var root=document.querySelector('.wb-root').getBoundingClientRect();var h=document.querySelector('.wb-header h1').getBoundingClientRect();var a=document.querySelector('.wb-actions').getBoundingClientRect();var ths=Array.from(document.querySelectorAll('.wb-table thead th'));var more=document.querySelector('details.wb-more summary');return {rootWidth:root.width,overflow:document.documentElement.scrollWidth>innerWidth+1,sameRow:a.top<h.bottom&&a.bottom>h.top,ths:ths.map(function(th){var cs=getComputedStyle(th);return {text:th.textContent.trim(),nowrap:cs.whiteSpace==='nowrap',fits:th.scrollWidth<=th.clientWidth+1,height:th.getBoundingClientRect().height};}),moreNowrap:getComputedStyle(more).whiteSpace==='nowrap',moreFits:more.scrollWidth<=more.clientWidth+1,moreText:more.textContent.trim()};})())");
+    assert.ok(布局.rootWidth >= 680 && 布局.rootWidth <= 700);
+    assert.equal(布局.overflow, false);
+    assert.equal(布局.sameRow, true);
+    for (const th of 布局.ths) {
+      assert.equal(th.nowrap, true, th.text + " 列头不应折行");
+      assert.equal(th.fits, true, th.text + " 列头不得被挤压截断");
+      assert.ok(th.height <= 32, th.text + " 列头应为单行");
+    }
+    assert.equal(布局.moreNowrap, true);
+    assert.equal(布局.moreFits, true);
+    assert.equal(布局.moreText, "更多");
+    await 求值("document.querySelector('details.wb-more summary').click(); true");
+    await 等待条件("document.querySelector('details.wb-more').open === true");
+    const 菜单 = await 求值JSON("JSON.stringify(Array.from(document.querySelector('tr[data-binding-status=bound] .wb-more-menu').querySelectorAll('button')).map(function(b){return {text:b.textContent.trim(),width:b.getBoundingClientRect().width};}))");
+    assert.ok(菜单.some(x => x.text === "换绑") && 菜单.some(x => x.text === "解绑"), "更多菜单应包含换绑与解绑：" + JSON.stringify(菜单));
+    assert.ok(菜单.every(x => x.width > 0), "更多菜单打开后操作应可见");
+    await 求值("document.querySelector('details.wb-more summary').click(); true");
+    await 等待条件("document.querySelector('details.wb-more').open === false");
+    图.动态绑定 = await 截图("UI1-dynamic-690-light.png");
+    await 点按钮("换绑", "document.querySelector('tr[data-binding-status=bound]')");
+    await 等待条件("!!window.__h.找弹窗('确认换绑')", 3000);
+    await 点按钮("取消", "document.querySelector('dialog')");
+    await 等待条件("!document.querySelector('dialog')", 3000);
+    // 4) 混合态：动态列表数量不含旧配置；旧配置折叠在底部，含停用与真实异常；深色与窄屏
+    await 打开页({ 动态, 条目们: [停用, 异常] });
+    await 等待条件("document.querySelectorAll('tr[data-binding-status=bound]').length === 2");
+    assert.deepEqual(await 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('.wb-tabs .wb-count')).map(function(x){return x.textContent.trim();}))"), ["2", "2", "0"], "旧配置不得计入动态绑定数量");
+    assert.equal(await 求值("document.querySelector('details.wb-legacy').open"), false);
+    assert.match(await 求值("document.querySelector('details.wb-legacy summary').innerText"), /旧版文件队列配置（2）/);
+    assert.ok(!(await 页面文本()).includes("需要处理"), "旧配置折叠时不得常驻异常提示");
+    图.混合浅色 = await 截图("UI1-mixed-690-light.png");
+    await 求值("document.body.setAttribute('data-ds-dark-theme','1'); true");
+    await 睡(120);
+    const 深色卡 = await 求值("getComputedStyle(document.querySelector('.wb-box')).backgroundColor");
+    await 求值("document.querySelector('details.wb-legacy').open=true; true");
+    const 异常文本 = await 求值("document.querySelector('details.wb-legacy').innerText");
+    assert.ok(异常文本.includes("已停用") && !异常文本.includes("需要处理：条目已停用"));
+    assert.ok(异常文本.includes("需要处理：条目启动失败或已卸载"));
+    图.混合深色 = await 截图("UI1-mixed-690-dark.png");
+    await 求值("document.querySelector('details.wb-legacy').open=false; document.body.removeAttribute('data-ds-dark-theme'); true");
+    await 睡(120);
+    await 设宽(480);
+    const 窄布局 = await 求值JSON("JSON.stringify((function(){var root=document.querySelector('.wb-root').getBoundingClientRect();var thead=document.querySelector('.wb-table thead');return {rootWidth:root.width,overflow:document.documentElement.scrollWidth>innerWidth+1,theadDisplay:getComputedStyle(thead).display};})())");
+    assert.ok(窄布局.rootWidth <= 480);
+    assert.equal(窄布局.overflow, false);
+    assert.equal(窄布局.theadDisplay, "none");
+    图.窄屏混合 = await 截图("UI1-mixed-480-light.png");
+    console.log("UI1_SCREENSHOTS=" + JSON.stringify(图));
+    assert.equal(异常们.length, 0);
+  } finally {
+    await 求值("document.body.removeAttribute('data-ds-dark-theme'); true").catch(() => {});
+    await 发("Emulation.clearDeviceMetricsOverride", {}, sid);
   }
 });
