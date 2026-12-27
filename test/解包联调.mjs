@@ -1,14 +1,13 @@
-// Windows 双包解包后独立运行，需另放同一快照的 client/it_master.py。见 docs/第七批隔离验收.md。
+// Windows 双包解包后独立运行，需另放同一快照的 client/it_master.py。见 docs/RC6直接对话.md。
 // 不使用现有端口、凭据或 profile。仅模拟存储、认证、配置来源、代理和系统提示服务。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { 客户端, 加载会话 } from "./解包服务.mjs";
+import { 客户端, 加载会话, 模拟答复 } from "./解包服务.mjs";
 import { setTimeout as 等待 } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { 取管理站摘要, 取宿主登记表, 登记运行快照 } from "../lib/panel-host.js";
@@ -32,10 +31,10 @@ async function 加载插件(ctx, 插件, config) {
   return 实例;
 }
 
-async function 启动(ctx, 树, agent, id) {
+async function 启动(ctx, agent, id) {
   const entries = [];
   ctx.provide("configEditor", { entries: () => entries });
-  const 停写 = await 加载会话(ctx, 树, agent, id, 加载, 等服务);
+  const 停写 = await 加载会话(ctx, undefined, agent, id, 加载, 等服务);
 
   const { WebServer } = await 加载("dsh-host-webserver");
   let origin;
@@ -61,9 +60,9 @@ async function 启动(ctx, 树, agent, id) {
   return { origin, 停写, entries };
 }
 
-test("解包联调：同一包入口默认只读、显式启用、双客户端派单、撤权与重启保护", { timeout: 120000 }, async t => {
+test("解包联调：默认入口、普通模式直选、双客户端等待和按需答复、撤权与重启保护", { timeout: 120000 }, async t => {
   const 根 = realpathSync.native(mkdtempSync(join(tmpdir(), "waybill-unpack-")));
-  const 树 = join(根, "临时 工作树"), 目录 = join(根, "库"), 协调目录 = join(根, "coord"), 身份 = join(根, "client");
+  const 队列 = join(根, "旧队列"), 目录 = join(根, "库"), 协调目录 = join(根, "coord"), 身份 = join(根, "client");
   const { Context } = await 加载("cordis");
   const ctx = new Context();
   const 收尾 = Promise.withResolvers(), 到达空闲检查 = Promise.withResolvers();
@@ -72,28 +71,21 @@ test("解包联调：同一包入口默认只读、显式启用、双客户端�
     await ctx.fiber.dispose();
     rmSync(根, { recursive: true, force: true });
   });
-  for (const d of [树, 协调目录, 身份]) mkdirSync(d);
-  const git = (...args) => execFileSync("git", ["-C", 树, ...args], { windowsHide: true, stdio: "pipe" });
-  git("init", "-b", "develop");
-  const 文件 = join(树, "sample.txt");
-  writeFileSync(文件, "before\n");
-  git("add", ".");
-  git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "baseline");
+  for (const d of [队列, 协调目录, 身份]) mkdirSync(d);
 
+  // 不创建项目、工作目录或 Git 仓库。真实会话确认持久化，模拟代理只写入本轮事件。
   let 投递 = 0;
   const id = "session-" + randomUUID(), 样本 = "中文🚀".repeat(5400);
   const agent = {
+    status: "idle", inbox: { nextTurn: [], nextStep: [] },
     followup(消息) {
       const turn = ++投递;
-      agent.session.append("turn/start", { turn });
-      agent.session.append("user/message", { id: 消息.id }, { surfaceOp: "append" });
-      writeFileSync(文件, turn === 1 ? 样本 : "B\n");
-      agent.session.append("assistant/message", { turn, message: { content: [{ type: "text", text: "完成" }] } }, { surfaceOp: "append" });
-      agent.session.append("turn/end", { turn, reason: { kind: "completed" } });
+      模拟答复(agent, 消息, turn, turn === 1 ? 样本 : "本轮答复 " + turn);
     },
     whenIdle() { 到达空闲检查.resolve(); return 收尾.promise; },
   };
-  const { origin, 停写, entries } = await 启动(ctx, 树, agent, id);
+  const { origin, 停写, entries } = await 启动(ctx, agent, id);
+  assert.equal(agent.session.header.cwd, undefined);
   const { 单次, 临时 } = 客户端(t, origin, 身份);
   const headers = { Origin: origin, "Sec-Fetch-Site": "same-origin", "X-Waybill-Panel": "1", "Content-Type": "application/json" };
   async function 请求(path, data, 预期 = 200) {
@@ -160,7 +152,7 @@ test("解包联调：同一包入口默认只读、显式启用、双客户端�
   assert.equal(取管理站摘要(ctx).成员数, 1);
   await 多余只读.dispose();
   await 重复.dispose();
-  const 旧队列 = { options: { name: 行.name, id: "old", config: { queueDir: 树, sessionId: "old", coordDir: 根 } } };
+  const 旧队列 = { options: { name: 行.name, id: "old", config: { queueDir: 队列, sessionId: "old", coordDir: 根 } } };
   entries.push(旧队列);
   assert.equal((await 能力()).coordinationConflict, true);
   assert.equal((await 能力()).invitationCodes, false);
@@ -170,14 +162,28 @@ test("解包联调：同一包入口默认只读、显式启用、双客户端�
   assert.equal((await 能力()).coordinationConflict, true);
   撤();
   const 开放 = await 能力();
-  for (const key of ["handshake", "dynamicBinding", "projectScope", "targetSelection", "invitationCodes", "applicationReview", "rebind"])
+  for (const key of ["handshake", "dynamicBinding", "sessionScope", "targetSelection", "invitationCodes", "applicationReview", "rebind"])
     assert.equal(开放[key], true, key);
   assert.equal((await 单次("handshake")).compatible, true);
-  const 项目 = async () => (await 请求("projects/list", {})).items.find(x => x.cwd === 树);
-  const 预览 = await 请求("projects/preview", { choiceId: (await 项目()).choiceId, mode: "delivery", hours: 1 });
-  assert.ok((await 请求("projects/decide", { reviewId: 预览.reviewId, decision: "approve" })).applied);
-  const [目标] = (await 请求("targets/list", { choiceId: (await 项目()).targetsId })).items;
-  const { selectionId } = await 请求("targets/preview", { choiceId: 目标.choiceId });
+  assert.equal(开放.projectScope, false);
+  await 请求("projects/list", {}, 400);
+  await 请求("targets/list", { choiceId: randomUUID() }, 400);
+  await 请求("sessions/preview", { sessionId: id }, 400);
+  const 动作 = ["dispatch", "status", "reply"];
+  const 对话列表 = async () => (await 请求("sessions/list", {})).items;
+  const 目标们 = await 对话列表();
+  assert.equal(目标们.length, 1);
+  const [目标] = 目标们;
+  assert.equal(目标.sessionShort, id.slice(8, 16));
+  assert.deepEqual(Object.keys(目标).sort(), ["blocked", "choiceId", "sessionShort", "title"]);
+  const 起点 = Date.now();
+  const 预览 = await 请求("sessions/preview", { choiceId: 目标.choiceId });
+  const { selectionId } = 预览;
+  assert.equal(预览.sessionShort, 目标.sessionShort);
+  assert.deepEqual(预览.actions, 动作);
+  assert.equal(预览.disableDynamicQuestions, true);
+  assert.ok(预览.expiresAt >= 起点 + 8 * 3600000 && 预览.expiresAt <= Date.now() + 8 * 3600000);
+  for (const key of ["worktree", "branch", "cwd", "sessionId"]) assert.ok(!(key in 预览));
   entries.push(旧队列);
   await 请求("invitations/issue", { selectionId }, 503);
   entries.pop();
@@ -188,6 +194,10 @@ test("解包联调：同一包入口默认只读、显式启用、双客户端�
     const [申请] = (await 请求("invitations/list", {})).items;
     const 页 = await 请求("invitations/review", { reviewChoiceId: 申请.reviewChoiceId });
     assert.equal(页.clientId, clientId);
+    assert.equal(页.sessionShort, 预览.sessionShort);
+    assert.deepEqual(页.actions, 动作);
+    assert.ok(页.expiresAt <= 预览.expiresAt);
+    for (const key of ["worktree", "branch", "cwd", "sessionId"]) assert.ok(!(key in 页));
     entries.push(旧队列);
     await 请求("invitations/decide", { reviewId: 页.reviewId, decision: "approve" }, 503);
     entries.pop();
@@ -203,39 +213,57 @@ test("解包联调：同一包入口默认只读、显式启用、双客户端�
   assert.equal(甲.state, "pending");
   await 确认(A.clientId);
   const a = { taskId: randomUUID(), requestId: 甲.requestId };
-  assert.equal((await 问({ ...a, op: "dispatch", text: "测试 A" })).state, "accepted");
+  const 权限 = await 问({ op: "status", requestId: a.requestId });
+  assert.equal(权限.state, "approved");
+  assert.deepEqual(权限.actions, 动作);
+  const 首单 = { ...a, op: "dispatch", text: "测试 A" };
+  assert.deepEqual(await 问(首单), { taskId: a.taskId, state: "accepted" });
   assert.equal(await Promise.race([到达空闲检查.promise.then(() => true), 等待(15000, false, { ref: false })]), true);
   assert.equal(投递, 1);
+  const 取答复 = { ...a, op: "reply" };
+  assert.deepEqual(await 问(取答复), { state: "unavailable" });
   const 截止 = await 问({ ...a, op: "wait", waitSeconds: 0 });
-  assert.equal(截止.state, "wait_elapsed");
-  assert.equal(截止.canResume, true);
+  assert.deepEqual(截止, { taskId: a.taskId, state: "wait_elapsed", progress: "running", canResume: true });
   setTimeout(() => 收尾.resolve(), 6100).unref();
   const 开始 = performance.now();
-  assert.equal((await 问({ ...a, op: "wait", waitSeconds: 30 })).state, "completed");
+  const 等到终态 = await A.收发({ ...a, op: "wait", waitSeconds: 30 });
   const 经过 = Math.round(performance.now() - 开始);
   assert.ok(经过 > 5900);
-  assert.equal((await 问({ ...a, op: "wait", waitSeconds: 0 })).state, "completed");
-  const 摘要 = await A.收发({ ...a, op: "result" });
-  assert.equal(摘要.内容.cleanup, "released");
-  const d = 摘要.内容.delivery;
-  const 取证 = { ...a, op: "evidence", ref: d.ref, part: "full" };
-  let offset = 0, 总计 = 0;
-  const 分页 = [];
-  do {
-    const { 内容, 字节 } = await A.收发({ ...取证, offset });
-    assert.equal(内容.state, "page");
-    总计 += 字节;
-    分页.push(Buffer.from(内容.data, "base64"));
-    assert.ok(内容.next === null || (内容.next > offset && 内容.next < d.bytes));
-    offset = 内容.next;
-  } while (offset !== null);
-  const 原件 = Buffer.concat(分页);
-  assert.equal(createHash("sha256").update(原件).digest("hex"), d.sha256);
-  assert.equal(原件.length, d.bytes);
-  assert.ok(分页.length > 1 && 原件.toString().includes(样本));
+  const 完成 = { taskId: a.taskId, state: "completed" };
+  assert.deepEqual(等到终态.内容, 完成);
+  assert.deepEqual(await 问({ ...a, op: "task" }), 完成);
+  assert.deepEqual(await 问({ ...a, op: "wait", waitSeconds: 0 }), 完成);
+  assert.deepEqual(await 问(首单), 完成);
+  assert.deepEqual(await 问({ ...首单, text: "不同正文" }), { state: "conflict" });
+  assert.deepEqual(await 问({ ...a, op: "result" }), { state: "unavailable" });
+  assert.deepEqual(await 问({ ...a, op: "evidence", ref: randomUUID(), part: "full" }), { state: "unavailable" });
   assert.equal(投递, 1);
   assert.equal((await 已绑定())[0].callCount, 1);
-  t.diagnostic(JSON.stringify({ 经过, 摘要: 摘要.字节, 原件: 原件.length, 页数: 分页.length, 总计 }));
+
+  // 首单跳过答复也能继续派单。完成第二轮后回读前一轮，不应串入第二轮、工具或思考。
+  const 续单 = { requestId: a.requestId, taskId: randomUUID() };
+  assert.equal((await 问({ ...续单, op: "dispatch", text: "测试 A 第二轮" })).state, "accepted");
+  assert.deepEqual(await 问({ ...续单, op: "wait", waitSeconds: 30 }), { taskId: 续单.taskId, state: "completed" });
+  assert.equal((await 问({ ...续单, op: "reply" })).text, "本轮答复 2");
+  let offset = 0, 总计 = 0;
+  const 分页 = [];
+  for (;;) {
+    const { 内容, 字节 } = await A.收发({ ...取答复, offset, limit: 8192 });
+    assert.equal(内容.taskId, a.taskId);
+    assert.equal(内容.state, "completed");
+    assert.equal(内容.truncated, false);
+    assert.equal(内容.offset, offset);
+    assert.equal(内容.nextOffset, offset + Buffer.byteLength(内容.text));
+    assert.ok(内容.nextOffset > offset && 内容.nextOffset <= Buffer.byteLength(样本));
+    总计 += 字节;
+    分页.push(内容.text);
+    offset = 内容.nextOffset;
+    if (!内容.more) break;
+  }
+  assert.ok(分页.length > 1 && 分页.join("") === 样本);
+  assert.equal(投递, 2);
+  assert.equal((await 已绑定())[0].callCount, 2);
+  t.diagnostic(JSON.stringify({ 经过, 短回执: 等到终态.字节, 正文: offset, 页数: 分页.length, 总计 }));
 
   const [{ actionId, rowId }] = (await 请求("grants/overview", {})).bound;
   entries.push(旧队列);
@@ -245,7 +273,7 @@ test("解包联调：同一包入口默认只读、显式启用、双客户端�
   const 换绑 = await 请求("grants/rebind", { actionId, rowId });
   assert.equal(换绑.pendingCleanup, false);
   assert.equal(await 标记数(), 0);
-  assert.equal((await 问(取证)).state, "unavailable");
+  assert.equal((await 问(取答复)).state, "unavailable");
   const B = await 单次("binding-open");
   assert.equal(B.state, "ready");
   assert.equal(readdirSync(身份).length, 1);
@@ -255,14 +283,14 @@ test("解包联调：同一包入口默认只读、显式启用、双客户端�
   const b = { requestId: 乙.requestId, taskId: randomUUID() };
   const 新单 = { ...b, op: "dispatch", text: "测试 B" };
   assert.equal((await 调用(新单)).state, "unavailable");
-  assert.equal(投递, 1);
-  await 确认(B.clientId);
-  assert.equal((await 问({ ...a, op: "result" })).state, "unavailable");
-  assert.equal((await 调用({ ...取证, requestId: b.requestId })).state, "unavailable");
-  assert.equal((await 调用(新单)).state, "accepted");
-  assert.equal((await 调用({ ...b, op: "wait", waitSeconds: 30 })).state, "completed");
-  assert.equal((await 调用({ ...b, op: "result" })).cleanup, "released");
   assert.equal(投递, 2);
+  await 确认(B.clientId);
+  assert.equal((await 问({ ...续单, op: "reply" })).state, "unavailable");
+  assert.equal((await 调用({ ...取答复, requestId: b.requestId })).state, "unavailable");
+  assert.equal((await 调用(新单)).state, "accepted");
+  assert.deepEqual(await 调用({ ...b, op: "wait", waitSeconds: 30 }), { taskId: b.taskId, state: "completed" });
+  assert.equal((await 调用({ ...b, op: "reply" })).text, "本轮答复 3");
+  assert.equal(投递, 3);
   assert.equal((await 已绑定())[0].callCount, 1);
 
   // 真实会话服务缺少落盘监听时，即便模拟代理已发出完成事件，也不能签收或重投。
@@ -271,15 +299,13 @@ test("解包联调：同一包入口默认只读、显式启用、双客户端�
   const 异常单 = { ...c, op: "dispatch", text: "无落盘确认" };
   assert.equal((await 调用(异常单)).state, "accepted");
   assert.equal((await 调用({ ...c, op: "wait", waitSeconds: 30 })).state, "needs_review");
-  const 异常摘要 = await 调用({ ...c, op: "result" });
-  assert.equal(异常摘要.cleanup, "needs_review");
-  assert.equal(异常摘要.delivery, null);
+  assert.deepEqual(await 调用({ ...c, op: "reply" }), { state: "unavailable" });
   assert.equal((await 调用(异常单)).state, "needs_review");
-  assert.equal(投递, 3);
+  assert.equal(投递, 4);
   const [行B] = await 已绑定();
   await 请求("grants/revoke", { actionId: 行B.actionId });
   assert.equal(await 标记数(), 0);
-  assert.equal((await 调用({ ...b, op: "result" })).state, "unavailable");
+  assert.equal((await 调用({ ...b, op: "reply" })).state, "unavailable");
   assert.equal((await 调用({ op: "logout" })).state, "closed");
   assert.deepEqual(readdirSync(身份), []);
   assert.equal((await 问({ op: "logout" })).state, "closed");
@@ -290,10 +316,8 @@ test("解包联调：同一包入口默认只读、显式启用、双客户端�
   assert.equal((await 能力()).pendingCleanup, true);
   assert.deepEqual(await 已绑定(), []);
   assert.match(ctx.get("tools").checkGuards({ name: "ask_user_question", agent }).reason, /待确认事项/);
-  const 重审 = await 请求("projects/preview", { choiceId: (await 项目()).choiceId, mode: "delivery", hours: 1 });
-  assert.ok((await 请求("projects/decide", { reviewId: 重审.reviewId, decision: "approve" })).applied);
-  const [遗留] = (await 请求("targets/list", { choiceId: (await 项目()).targetsId })).items;
+  const [遗留] = await 对话列表();
   assert.equal(遗留.blocked, "unfinished");
   assert.equal(遗留.choiceId, undefined);
-  assert.equal(投递, 3);
+  assert.equal(投递, 4);
 });

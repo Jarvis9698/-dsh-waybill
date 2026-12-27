@@ -542,6 +542,26 @@ test("RC5 项目子目录独立但 Git 根包含数据时，面板和宿主都�
   }
 });
 
+test("RC5 独立的旧项目入口继续保护整个普通数据目录和历史队列", async t => {
+  const e = await 规则环境(t);
+  await e.宿主.关闭();
+  const home = join(e.根, "host"), data = join(home, "waybill"), 相邻 = join(home, "waybill-other");
+  const 重叠 = [home, data, join(data, "coord", "locks"), join(data, "profiles", "web"), join(data, "queues")];
+  for (const path of [...重叠, 相邻]) {
+    mkdirSync(path, { recursive: true });
+    await e.归档.create(path);
+  }
+  const { m } = await e.打开(e.ctx, undefined, { 普通数据目录: data });
+  const { items } = m.列出项目(e.owner);
+  for (const path of 重叠) {
+    const 行 = items.find(x => x.cwd === path);
+    assert.equal(行.blocked, "waybill-data");
+    assert.equal(行.rule, null);
+    assert.ok(!("choiceId" in 行) && !("targetsId" in 行));
+  }
+  assert.ok(items.find(x => x.cwd === 相邻).choiceId);
+});
+
 test("D09 只有宿主指定项目中的活跃成员可选，浏览器不能提交目标或扩大权限", async t => {
   const { m, owner, 上线, rows, a, b, 规则, 配置, 宿主, worktree, 申请, 读取 } = await 项目环境(t);
   上线(rows[1].header);
@@ -1911,6 +1931,7 @@ test("UI3 插件默认入口拒绝写入，个人入口仅对本机登录提供�
   assert.notEqual((await e.发("preview", e.参数)).status, 200);
   assert.equal(readFileSync(e.patchPath, "utf8"), e.原文);
   await 只读.dispose();
+  e.ctx.provide("agents", new Map());
   writeFileSync(e.patchPath, JSON.stringify([{ insert: [e.row] }, { insert: [e.other] }]));
   const 个人 = await 上线(await 初始化个人面板(join(e.根, "personal"), e.协调目录));
   try {
@@ -2189,6 +2210,11 @@ test("F1 入口遇到冲突、原库缺失、异库、独占失败不建库不�
   const queueDir = join(根, "not-a-queue");
   await 拒绝({ ...config, queueDir, sessionId: e.a });
   assert.equal(existsSync(queueDir), false);
+  await 拒绝(config); // 缺少代理登记服务时不启用普通模式，也不回到项目授权。
+  const 错误服务 = ctx.provide("agents", {});
+  await 拒绝(config);
+  错误服务();
+  ctx.provide("agents", new Map());
   const 原 = join(根, "preserved.sqlite");
   fs.renameSync(路径, 原);
   await 拒绝(config);
@@ -2207,7 +2233,10 @@ test("F1 入口遇到冲突、原库缺失、异库、独占失败不建库不�
   const 端 = await 加载配置(config);
   for (let i = 0; i < 300 && !取管理站摘要(ctx).有路由; i++) await 等待(10);
   assert.equal(取管理站摘要(ctx).成员数, 1);
-  assert.ok(await e.列表());
+  assert.equal((await e.请求("list")).status, 400);
+  const r = await e.请求("list", {}, {}, e.origin + "/api/waybill/v1/sessions/");
+  assert.equal(r.status, 200, r.text);
+  assert.ok(r.data.items.some(x => x.choiceId));
   await e.web.dispose();
   assert.equal(取管理站摘要(ctx).成员数, 0);
   assert.ok(表.个人入口, "失去网服仍持有执行宿主");
@@ -9245,12 +9274,11 @@ for (const 场景 of ["登记代理消失", "工作树换主", "分支变化", "
   });
 }
 
-// RC.6-A 仅装配受信入口。真实 Cordis 服务配合内存会话，目录内没有 Git 仓库或项目规则。
+// 低层用例装配受信入口，回环用例加载真实普通模式插件。目录内没有 Git 仓库或项目规则。
 async function 直接任务站(t, 启用回环 = false) {
   const 根 = realpathSync.native(mkdtempSync(join(tmpdir(), "wb-session-")));
   const 目录 = join(根, "db"), 协调目录 = join(根, "coord");
   mkdirSync(协调目录);
-  const 库 = { 目录, 库号: await 初始化占位库(目录) };
   const 同目录 = join(根, "材料");
   mkdirSync(同目录);
   const rows = ["aaaaaaaa", "bbbbbbbb", "cccccccc"].map((短, i) => ({
@@ -9303,10 +9331,24 @@ async function 直接任务站(t, 启用回环 = false) {
   let 内核;
   try { 内核 = await import("../lib/index.js"); }
   finally { hook.deregister(); }
-  const 登录 = 启用回环 && await 本机测试登录(ctx);
+  if (启用回环) {
+    const 登录 = await 本机测试登录(ctx);
+    const { 取管理站摘要, 取宿主登记表 } = await import("../lib/panel-host.js");
+    const 插件 = ctx.plugin(内核, await 初始化个人面板(目录, 协调目录));
+    t.after(async () => {
+      await 插件.dispose();
+      for (let i = 0; i < 300 && 取宿主登记表(ctx).个人入口; i++) await 等待(10);
+      assert.equal(取宿主登记表(ctx).个人入口, undefined);
+      rmSync(根, { recursive: true, force: true });
+    });
+    for (let i = 0; i < 300 && !取管理站摘要(ctx).有路由; i++) await 等待(10);
+    assert.equal(取管理站摘要(ctx).成员数, 1);
+    return { ...登录, agents, origin: ctx.get("webServer").getOrigin(), 次数: () => 次数 };
+  }
+  const 库 = { 目录, 库号: await 初始化占位库(目录) };
   const 端 = await 内核.启动对话执行宿主(ctx, 库, {
-    协调目录, 当前管理入口: 登录 ? 登录.入口.当前管理入口 : o => o === owner ? 路由.signal : null,
-    connection: 登录 ? ctx.get("connection") : { createPeer(opts) {
+    协调目录, 当前管理入口: o => o === owner ? 路由.signal : null,
+    connection: { createPeer(opts) {
       const c = new AbortController();
       return { ...opts, signal: c.signal, dispose: () => c.abort() };
     } },
@@ -9365,10 +9407,6 @@ async function 直接任务站(t, 启用回环 = false) {
     }
     return { 先取, 发, 派, agent, requestId };
   }
-  if (登录) {
-    登录.入口.挂载(端);
-    return { ...登录, agents, origin: ctx.get("webServer").getOrigin(), 次数: () => 次数 };
-  }
   return { m, owner, 绑定, 客户, 受限, 目录, 次数: () => 次数 };
 }
 
@@ -9386,7 +9424,7 @@ test("RC6 旧项目的交付权限不授予对话直选和读取答复", async t
   assert.equal((await client.发(查)).state, "completed");
 });
 
-test("RC6 直选管理入口与真实回环客户端仅向原申请人提供本轮答复", { timeout: 30000 }, async t => {
+test("RC6 普通模式真实插件与回环客户端仅向原申请人提供本轮答复", { timeout: 30000 }, async t => {
   const { origin, agents, 次数 } = await 直接任务站(t, true);
   const api = origin + "/api/waybill/v1/";
   const headers = { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "same-origin", "X-Waybill-Panel": "1" };

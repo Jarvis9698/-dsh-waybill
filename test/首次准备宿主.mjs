@@ -1,6 +1,6 @@
 // RC.4 机制、接口、浏览器及双包演练。只有临时 profile 和模拟身份。
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -55,39 +55,29 @@ async function 等到(fn, 说明) {
 const 服务 = 名 => 等到(() => ctx.get(名), 名);
 
 async function 启动服务() {
-  const 样本 = 双包 && await 双包.准备会话(ctx, 根, 加载, 服务);
-  if (!双包) await 启动替身();
+  const 样本 = 双包 ? await 双包.准备会话(ctx, 根, 加载, 服务) : await 启动替身();
   return 启动网服(样本);
 }
 
 async function 启动替身() {
-  const header = { id: "session-" + randomUUID(), cwd: join(根, "sample"), createdAt: Date.now() };
-  const live = { id: header.id, header };
-  const 示例 = { id: "fixture", title: "本机示例", path: header.cwd, sessionIds: [header.id], getSessionHeaders: () => [header] };
   const 重叠 = 场景 === "B-同项目路径";
-  if (浏览器演练 || 重叠) {
-    mkdirSync(示例.path);
-    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
-    const git = (...args) => execFileSync("git", ["-C", 示例.path, ...args], { env, windowsHide: true });
-    git("init", "-q", "-b", "develop");
-    git("-c", "user.name=fixture", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
-      "commit", "-q", "--allow-empty", "-m", "fixture");
-  }
+  const 示例 = 浏览器演练 || 重叠;
+  const header = { id: "session-" + randomUUID(), createdAt: Date.now(), ...(重叠 && { cwd: home }) };
+  const live = { id: header.id, header };
   ctx.provide("systemPrompt", { tools() {}, section() {}, getSectionOrder: () => 0 });
   ctx.plugin((await 加载("dsh-tools")).ToolsService);
   ctx.provide("sessionController", { resolveAgent: () => assert.fail("不允许启动模型") });
-  ctx.provide("sessions", { flush() {}, get: id => 浏览器演练 && id === live.id ? live : undefined });
-  ctx.provide("sessionQuery", { listSessions: () => 浏览器演练 ? [{ header, live: true }] : assert.fail("不应读取对话") });
+  const 撤回代理 = 场景 !== "B-缺代理" && ctx.provide("agents", new Map());
+  ctx.provide("sessions", { flush() {}, get: id => 示例 && id === live.id ? live : undefined });
+  ctx.provide("sessionQuery", { listSessions: () => 示例 ? [{ header, live: true }] :
+    ["B-全新", "B-断线"].includes(场景) ? [] : assert.fail("不应读取对话") });
   ctx.provide("sessionProjections", { getProjections: () => ({ values: { title: "临时示例对话" } }) });
-  const 项目们 = 浏览器演练 ? [示例] : 重叠 ? [dirname(home), home, join(home, "waybill"),
-    join(home, "waybill", "coord", "locks"), join(home, "waybill", "profiles", "web"),
-    join(home, "waybill", "queues"), join(home, "waybill-other")].map((path, i) =>
-      ({ id: "path-" + i, path, getSessionHeaders: () => assert.fail("不应查询重叠项目") })).concat(示例) : [];
+  // 普通模式只需知道已归档对话，不提供 workingDirectory，也不允许查项目或读取工作树。
   ctx.provide("workspaceRegistry", { archivedSessionIds: [],
-    get: id => 项目们.find(p => p.id === id),
-    list: () => 项目们 });
-  ctx.provide("workingDirectory", { get: () => 示例.path, host: () => undefined });
+    get: () => assert.fail("不应查询项目"),
+    list: () => assert.fail("不应列举项目") });
   await 服务("tools");
+  return { 撤回代理 };
 }
 
 async function 启动网服(样本) {
@@ -259,11 +249,20 @@ async function 演练() {
     assert.equal(x.capabilities.dynamicBinding, 动态);
     if (场景.startsWith("B-")) assert.equal(x.capabilities.firstSetup, 动态 ? undefined : true);
     if (动态) {
+      if (!双包) {
+        assert.equal(x.capabilities.sessionScope, true);
+        assert.equal(x.capabilities.projectScope, false);
+      }
       assert.equal(x.capabilities.invitationCodes, 场景 !== "B-通道冲突");
       assert.equal(核对个人面板(config).库号, config.storeId);
       const grants = await 请求("grants/overview", "POST");
       assert.equal(grants.status, 200);
-      assert.deepEqual(await grants.json(), { ok: true, bound: [], pending: [] });
+      const 总表 = await grants.json();
+      if (浏览器演练 && "targetView" in 总表) {
+        assert.match(总表.targetView, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+        delete 总表.targetView;
+      }
+      assert.deepEqual(总表, { ok: true, bound: [], pending: [] });
     }
   }
   await 复核(手工配置 ? 原[0].config : 声明.config, 原);
@@ -303,7 +302,8 @@ async function 演练() {
     }
     if (场景 === "B-同项目路径") mkdirSync(join(coord, "locks"), { recursive: true });
     if (场景 === "B-实际仓库") mkdirSync(join(根, ".git"));
-    const 拒绝原因 = { "B-临时目录": "setup_directory", "B-上层覆盖": "setup_profile", "B-实际仓库": "setup_git" }[场景];
+    const 拒绝原因 = { "B-临时目录": "setup_directory", "B-上层覆盖": "setup_profile", "B-实际仓库": "setup_git",
+      "B-缺代理": "setup_host" }[场景];
     if (拒绝原因) {
       for (const op of ["status", "preview"]) assert.deepEqual(await 设置(op), { status: 503, ok: false, reason: 拒绝原因 });
       未动();
@@ -346,6 +346,14 @@ async function 演练() {
     const { reviewId } = preview, x = { reviewId, confirmed: true };
     assert.deepEqual(目录快照(), 预检前);
     未动();
+    if (场景 === "B-代理更换") {
+      样本.撤回代理();
+      ctx.provide("agents", new Map());
+      assert.equal((await 设置("confirm", x)).reason, "setup_stale");
+      assert.equal((await 设置("status")).state, "available");
+      未动();
+      return;
+    }
     if (场景 === "B-兼容变化") {
       const file = join(dir, "node_modules", "other", "package.json");
       const pkg = JSON.parse(readFileSync(file, "utf8"));
@@ -498,29 +506,26 @@ async function 演练() {
     assert.deepEqual(await 设置("status", { reviewId }), { status: 200, ok: true,
       state: 场景 === "B-通道冲突" ? "limited" : "ready" });
     if (场景 === "B-同项目路径") {
-      const { items } = await (await 请求("projects/list", "POST")).json();
-      assert.equal(items.length, 8);
-      for (const row of items.slice(0, 6)) {
-        assert.equal(row.blocked, "waybill-data");
-        assert.equal(row.rule, null);
-        assert.ok(!("choiceId" in row) && !("targetsId" in row));
+      assert.equal((await 请求("projects/list", "POST")).status, 400);
+      const { items } = await (await 请求("sessions/list", "POST")).json();
+      assert.equal(items.length, 1);
+      assert.equal(items[0].title, "临时示例对话");
+      const 预览 = await (await 请求("sessions/preview", "POST", { choiceId: items[0].choiceId })).json();
+      assert.deepEqual(预览.actions, ["dispatch", "status", "reply"]);
+      assert.equal(预览.disableDynamicQuestions, true);
+      for (const 行 of [items[0], 预览]) {
+        for (const k of ["sessionId", "cwd", "branch", "worktree", "worktreeShort"]) assert.ok(!(k in 行), k);
       }
-      assert.ok(items[6].choiceId);
-      const 公共 = { mode: "status", hours: 1 };
-      const 预览 = await (await 请求("projects/preview", "POST", { ...公共, choiceId: items[7].choiceId })).json();
-      assert.equal(预览.rule.worktree, join(根, "sample"));
-      const 应用 = await (await 请求("projects/decide", "POST", { reviewId: 预览.reviewId, decision: "approve" })).json();
-      assert.equal(应用.applied, true);
       assert.deepEqual(readdirSync(join(coord, "locks")), []);
     }
     if (场景 === "B-全新" || 场景 === "B-断线") {
       const { capabilities } = await (await 请求("overview")).json();
-      for (const key of ["projectScope", "targetSelection", "invitationCodes", "applicationReview", "applicationApproval"])
+      for (const key of ["sessionScope", "targetSelection", "invitationCodes", "applicationReview", "applicationApproval"])
         assert.equal(capabilities[key], true, key);
-      const 列表 = await (await 请求("projects/list", "POST")).json();
+      const 列表 = await (await 请求("sessions/list", "POST")).json();
       assert.equal(列表.ok, true);
       assert.deepEqual(列表.items, []);
-      assert.ok(列表.selectBy > Date.now());
+      assert.ok(列表.confirmBy > Date.now());
     }
     assert.equal((await 设置("status", { reviewId }, { "X-Test": otherKey })).status, 409);
     assert.equal((await 设置("confirm", x)).status, 409);
