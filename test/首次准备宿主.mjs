@@ -64,7 +64,8 @@ async function 启动替身() {
   const header = { id: "session-" + randomUUID(), cwd: join(根, "sample"), createdAt: Date.now() };
   const live = { id: header.id, header };
   const 示例 = { id: "fixture", title: "本机示例", path: header.cwd, sessionIds: [header.id], getSessionHeaders: () => [header] };
-  if (浏览器演练) {
+  const 重叠 = 场景 === "B-同项目路径";
+  if (浏览器演练 || 重叠) {
     mkdirSync(示例.path);
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
     const git = (...args) => execFileSync("git", ["-C", 示例.path, ...args], { env, windowsHide: true });
@@ -78,9 +79,13 @@ async function 启动替身() {
   ctx.provide("sessions", { flush() {}, get: id => 浏览器演练 && id === live.id ? live : undefined });
   ctx.provide("sessionQuery", { listSessions: () => 浏览器演练 ? [{ header, live: true }] : assert.fail("不应读取对话") });
   ctx.provide("sessionProjections", { getProjections: () => ({ values: { title: "临时示例对话" } }) });
+  const 项目们 = 浏览器演练 ? [示例] : 重叠 ? [dirname(home), home, join(home, "waybill"),
+    join(home, "waybill", "coord", "locks"), join(home, "waybill", "profiles", "web"),
+    join(home, "waybill", "queues"), join(home, "waybill-other")].map((path, i) =>
+      ({ id: "path-" + i, path, getSessionHeaders: () => assert.fail("不应查询重叠项目") })).concat(示例) : [];
   ctx.provide("workspaceRegistry", { archivedSessionIds: [],
-    get: id => 浏览器演练 && id === 示例.id ? 示例 : undefined,
-    list: () => 浏览器演练 ? [示例] : 场景 === "B-同项目路径" ? [{ path: home }] : [] });
+    get: id => 项目们.find(p => p.id === id),
+    list: () => 项目们 });
   ctx.provide("workingDirectory", { get: () => 示例.path, host: () => undefined });
   await 服务("tools");
 }
@@ -296,8 +301,11 @@ async function 演练() {
       未动();
       return;
     }
-    if (场景 === "B-同项目路径" || 场景 === "B-临时目录" || 场景 === "B-上层覆盖") {
-      assert.equal((await 设置("preview")).status, 503);
+    if (场景 === "B-同项目路径") mkdirSync(join(coord, "locks"), { recursive: true });
+    if (场景 === "B-实际仓库") mkdirSync(join(根, ".git"));
+    const 拒绝原因 = { "B-临时目录": "setup_directory", "B-上层覆盖": "setup_profile", "B-实际仓库": "setup_git" }[场景];
+    if (拒绝原因) {
+      for (const op of ["status", "preview"]) assert.deepEqual(await 设置(op), { status: 503, ok: false, reason: 拒绝原因 });
       未动();
       return;
     }
@@ -309,7 +317,7 @@ async function 演练() {
       return;
     }
     if (场景 === "B-已有只读" || 场景 === "B-协调冲突") {
-      assert.equal((await 设置("preview")).reason, 场景 === "B-已有只读" ? "setup_unavailable" : "setup_coordination");
+      assert.equal((await 设置("preview")).reason, 场景 === "B-已有只读" ? "setup_profile" : "setup_coordination");
       未动();
       return;
     }
@@ -317,7 +325,7 @@ async function 演练() {
       const m = JSON.parse(manifest);
       m.dependencies["@deepseek-ai/dsh-cua-bundle"] = "1";
       writeFileSync(清单, JSON.stringify(m));
-      assert.equal((await 设置("preview")).reason, "setup_unavailable");
+      assert.equal((await 设置("preview")).reason, "setup_profile");
       assert.equal(readFileSync(清单, "utf8"), JSON.stringify(m));
       return;
     }
@@ -489,6 +497,22 @@ async function 演练() {
     await 复核(config, [...原, { id, name: 包名, config }]);
     assert.deepEqual(await 设置("status", { reviewId }), { status: 200, ok: true,
       state: 场景 === "B-通道冲突" ? "limited" : "ready" });
+    if (场景 === "B-同项目路径") {
+      const { items } = await (await 请求("projects/list", "POST")).json();
+      assert.equal(items.length, 8);
+      for (const row of items.slice(0, 6)) {
+        assert.equal(row.blocked, "waybill-data");
+        assert.equal(row.rule, null);
+        assert.ok(!("choiceId" in row) && !("targetsId" in row));
+      }
+      assert.ok(items[6].choiceId);
+      const 公共 = { mode: "status", hours: 1 };
+      const 预览 = await (await 请求("projects/preview", "POST", { ...公共, choiceId: items[7].choiceId })).json();
+      assert.equal(预览.rule.worktree, join(根, "sample"));
+      const 应用 = await (await 请求("projects/decide", "POST", { reviewId: 预览.reviewId, decision: "approve" })).json();
+      assert.equal(应用.applied, true);
+      assert.deepEqual(readdirSync(join(coord, "locks")), []);
+    }
     if (场景 === "B-全新" || 场景 === "B-断线") {
       const { capabilities } = await (await 请求("overview")).json();
       for (const key of ["projectScope", "targetSelection", "invitationCodes", "applicationReview", "applicationApproval"])

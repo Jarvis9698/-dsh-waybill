@@ -519,6 +519,28 @@ async function 项目环境(t, 创建 = 创建项目接入端) {
   return { ...e, 项目, 规则, 配置, 选择, 发码 };
 }
 
+test("RC5 项目子目录独立但 Git 根包含数据时，面板和宿主都不能授权", async t => {
+  const { m, owner, 规则, 归档, 宿主, 根, 协调目录 } = await 规则环境(t);
+  const cwd = join(根, "demo");
+  mkdirSync(cwd);
+  const git = (...args) => execFileSync("git", ["-C", 根, ...args], { windowsHide: true, stdio: "pipe" });
+  git("init", "-b", "develop");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "fixture");
+  const 项目 = await 归档.create(cwd);
+  const p = m.列出项目(owner).items.find(x => x.cwd === cwd);
+  assert.ok(p.choiceId);
+  assert.deepEqual(await m.预览项目规则(owner, p.choiceId, "delivery", 1), { ok: false, reason: "waybill-data" });
+  assert.equal(宿主.更新项目规则(项目.id, { ...规则, cwd, worktree: 根 }), false);
+  for (const path of [根, join(根, "db"), 协调目录]) {
+    const 项 = await 归档.create(path);
+    assert.equal(宿主.更新项目规则(项.id, { ...规则, cwd: path, worktree: path }), false);
+    const 行 = m.列出项目(owner).items.find(x => x.cwd === path);
+    assert.equal(行.blocked, "waybill-data");
+    assert.equal(行.choiceId, undefined);
+    assert.equal(行.targetsId, undefined);
+  }
+});
+
 test("D09 只有宿主指定项目中的活跃成员可选，浏览器不能提交目标或扩大权限", async t => {
   const { m, owner, 上线, rows, a, b, 规则, 配置, 宿主, worktree, 申请, 读取 } = await 项目环境(t);
   上线(rows[1].header);

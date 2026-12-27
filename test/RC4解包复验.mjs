@@ -10,11 +10,15 @@ import { 加载会话, 客户端 } from "./解包服务.mjs";
 const 摘要 = b => createHash("sha256").update(b).digest("hex");
 const 路径 = name => fileURLToPath(new URL("../" + name, import.meta.url));
 const 新版 = JSON.parse(readFileSync(路径("package.json"))).version;
-const 原版 = "0.7.0-rc.3";
+const tgz = readFileSync(process.argv[3]);
+const 原版 = new Map([
+  ["93e811a3f591bc3e885d3f62dcca6b1743dae44a748886740b6a85f47780879b", "0.7.0-rc.3"],
+  ["453188c9f9962ea76d5b24d9899dcfbd5f374f6379542431a061097de58a987f", "0.7.0-rc.4"],
+]).get(摘要(tgz));
+assert.ok(原版, "只接受已核实的 RC.3 或 RC.4 试用包");
+const 含首次准备 = 原版 === "0.7.0-rc.4";
 
 export function 装入旧包(包) {
-  const tgz = readFileSync(process.argv[3]);
-  assert.equal(摘要(tgz), "93e811a3f591bc3e885d3f62dcca6b1743dae44a748886740b6a85f47780879b");
   execFileSync("tar", ["-xzf", "-", "-C", 包, "--strip-components=1"], { input: tgz, windowsHide: true });
   assert.equal(JSON.parse(readFileSync(join(包, "package.json"))).version, 原版);
 }
@@ -40,6 +44,7 @@ export async function 准备会话(ctx, 根, 加载, 服务) {
     async whenIdle() {},
   };
   await 加载会话(ctx, 树, agent, id, 加载, (_, name) => 服务(name));
+  if (含首次准备) await ctx.get("workspaceRegistry").create(根);
   const 对照 = { session: { header: { id: "session-" + randomUUID() } } };
   return { 树, id, 检查(n, 保护 = false) {
     assert.equal(投递, n);
@@ -65,7 +70,7 @@ export async function 演练({ 场景, 样本, 根, home, 包, patchPath, ce, �
     const 前 = 条目().fiber;
     await 管理器.runExclusive(async () => {
       // 在独立测试根内保留旧目录，重建同一物理路径。避免删除、覆盖或修改已加载文件。
-      renameSync(包, join(根, 升级 ? "rc3" : "rc4"));
+      renameSync(包, join(根, 升级 ? "before" : "after"));
       mkdirSync(包);
       if (升级) {
         for (const f of ["lib", "cordis.patch.yml", "package.json", "LICENSE", "README.md"])
@@ -77,7 +82,7 @@ export async function 演练({ 场景, 样本, 根, home, 包, patchPath, ce, �
       assert.equal(r.restartReason, undefined);
     });
     assert.notEqual(条目().fiber, 前);
-    assert.equal(existsSync(join(包, "lib", "panel-setup.js")), 升级);
+    assert.equal(existsSync(join(包, "lib", "panel-setup.js")), 升级 || 含首次准备);
     await 复核(声明.config, 原);
     assert.equal(await 版本(), 升级 ? 新版 : 原版);
     assert.equal((await (await 请求("overview")).json()).capabilities.dynamicBinding, false);
@@ -98,6 +103,7 @@ export async function 演练({ 场景, 样本, 根, home, 包, patchPath, ce, �
     检查(n);
   };
   assert.equal(await 版本(), 原版);
+  if (含首次准备) assert.deepEqual(await 设置("status"), { status: 503, ok: false, reason: "setup_unavailable" });
   await 切包(true);
   const 甲 = join(根, "甲"), 乙 = join(根, "乙");
   mkdirSync(甲); mkdirSync(乙);
@@ -143,7 +149,9 @@ export async function 演练({ 场景, 样本, 根, home, 包, patchPath, ce, �
   const 回退前 = 快照();
   await 切包(false);
   assert.equal((await a("handshake")).compatible, true);
-  assert.equal((await 请求("setup/preview", "POST")).status, 405);
+  if (含首次准备) {
+    assert.equal((await 设置("preview")).reason, 场景 === "D-仅打开" ? "setup_unavailable" : "setup_review");
+  } else assert.equal((await 请求("setup/preview", "POST")).status, 405);
   assert.deepEqual(快照(), 回退前);
   assert.equal(readFileSync(join(data, "coord", "locks", "unrelated"), "utf8"), "keep");
   检查(场景 === "D-全程" ? 1 : 0);

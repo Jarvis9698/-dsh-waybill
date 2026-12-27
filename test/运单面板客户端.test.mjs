@@ -580,6 +580,7 @@ function 首次样本(情况 = "正常") {
     }
     if (op === "status") {
       if (情况 === "残留") return [409, { ok: false, reason: "setup_review" }];
+      if (情况.startsWith("setup_")) return [503, { ok: false, reason: 情况 }];
       if (!x.reviewId) return [200, { ok: true, state: "available" }];
       if (情况 === "待核实") return [503, {}];
       if (x.reviewId === 准备.id) return [200, { ok: true, state: d.仅取消 ? "limited" : "ready" }];
@@ -699,6 +700,17 @@ for (const 情况 of ["正常", "断线", "重复送达", "受限", "失权", "�
   });
 }
 
+test("RC5 首次准备分别提示宿主、配置、目录和 Git 检查结果", async () => {
+  for (const [原因, 文案] of [["setup_host", "宿主服务不可用"], ["setup_profile", "无法核实插件配置"],
+    ["setup_directory", "临时目录或依赖目录"], ["setup_git", "位于 Git 工作树内"]]) {
+    const { 准备 } = 首次样本(原因);
+    await 打开页({ 准备, 条目们: [] });
+    await 等待条件("document.body.innerText.includes(" + JSON.stringify(文案) + ")");
+    assert.doesNotMatch(await 页面文本(), /还没有绑定对话|＋ 新增绑定/);
+    assert.deepEqual(准备.calls, [["status", "{}"]]);
+  }
+});
+
 test("RC4-C 既有准备记录冲突不显示空列表，重新检查仅查状态", async () => {
   const { 准备 } = 首次样本("残留");
   await 打开页({ 准备, 条目们: [] });
@@ -787,6 +799,23 @@ async function 核对项目(d) {
   await 点按钮("预览范围");
   await 等待条件("!!window.__h.找弹窗('核对项目范围')");
 }
+
+test("RC5 重叠项目不提供选择，其他项目可预览并提示工作树冲突", async () => {
+  const d = 项目样本(), 原 = d.projects;
+  d.list.items.push({ title: "DSH", cwd: "D:/Demo/host", blocked: "waybill-data", rule: null });
+  d.projects = (op, b) => op === "preview" ? [409, { ok: false, reason: "waybill-data" }] : 原(op, b);
+  await 打开动态页(d);
+  await 点按钮("＋ 新增绑定");
+  await 等待条件("document.querySelectorAll('.wb-projects button').length === 4");
+  assert.match(await 求值("document.querySelector('.wb-projects button:disabled').innerText"), /与 Waybill 数据目录重叠/);
+  await 求值("document.querySelector('.wb-projects button:disabled').click()");
+  assert.deepEqual(d.请求(), [["list", {}]]);
+  await 求值("document.querySelector('.wb-projects button').click()");
+  await 等待条件("!!window.__h.找弹窗('设置项目权限')");
+  await 点按钮("预览范围");
+  await 等待条件("document.querySelector('dialog').innerText.includes('Git 工作树与 Waybill 数据目录重叠')");
+  assert.deepEqual(d.请求().map(([k]) => k), ["list", "preview"]);
+});
 
 test("D8 只有主动选取交付档才提示读取源码、原有改动和失败片段", async () => {
   const d = 项目样本();
