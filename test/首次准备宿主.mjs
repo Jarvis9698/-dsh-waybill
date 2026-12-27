@@ -1,8 +1,11 @@
-// RC.4-A 可行性演练。只有临时 profile 和模拟身份。这里的检查点不是产品 API。
+// RC.4-A 机制演练与 B 批产品接口复验。只有临时 profile 和模拟身份。
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
+import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -20,8 +23,14 @@ const { Context } = await 加载("cordis");
 const { Loader } = await 加载("cordis-plugin-loader");
 const { ConfigEditor } = await 加载("dsh-config-editor");
 const boot = await 加载("dsh-app-boot");
-const ctx = new Context();
+let ctx = new Context();
 const 根 = realpathSync.native(mkdtempSync(join(tmpdir(), "wb-setup-")));
+// 单独进程模拟持久目录和临时目录分离，所有写入仍留在测试根下。
+if (场景.startsWith("B-") && 场景 !== "B-临时目录") {
+  const 临时 = join(根, "tmp");
+  mkdirSync(临时);
+  process.env.TEMP = process.env.TMP = process.env.TMPDIR = 临时;
+}
 const home = join(根, "模拟宿主"), dir = boot.resolveProfileDir("web", home);
 const 清单 = join(dir, "package.json"), patchPath = join(dir, "cordis.patch.yml");
 const 包名 = "dsh-waybill", id = "waybill-panel", 包 = join(dir, "node_modules", 包名);
@@ -49,7 +58,8 @@ async function 启动服务() {
   ctx.provide("sessions", { flush() {}, get() {} });
   ctx.provide("sessionQuery", { listSessions: () => assert.fail("不应读取对话") });
   ctx.provide("sessionProjections", {});
-  ctx.provide("workspaceRegistry", { archivedSessionIds: new Set() });
+  ctx.provide("workspaceRegistry", { archivedSessionIds: new Set(),
+    list: () => 场景 === "B-同项目路径" ? [{ path: home }] : [] });
   ctx.provide("workingDirectory", {});
   await 服务("tools");
   const { WebServer } = await 加载("dsh-host-webserver");
@@ -71,23 +81,35 @@ async function 启动服务() {
   const hub = await 服务("deviceHub"), auth = await 服务("connection.authentication");
   const owner = ctx.get("connection").createPeer({ principal: { kind: "owner" }, interactions: "answer" });
   hub.bindLogin(owner, { id: randomUUID(), kind: "browser", secure: false, loginAt: Date.now() });
-  const key = randomUUID();
-  auth.register({ authenticate: req => req.headers["x-test"] === key ? owner : undefined });
+  const key = randomUUID(), otherKey = randomUUID();
+  const other = ctx.get("connection").createPeer({ principal: { kind: "owner" }, interactions: "answer" });
+  hub.bindLogin(other, { id: randomUUID(), kind: "browser", secure: false, loginAt: Date.now() });
+  auth.register({ authenticate: req => req.headers["x-test"] === key ? owner :
+    req.headers["x-test"] === otherKey ? other : undefined });
   const headers = { Origin: origin, "Sec-Fetch-Site": "same-origin", "X-Waybill-Panel": "1",
     "X-Test": key, "Content-Type": "application/json" };
   const 请求 = (path, method = "GET") => fetch(origin + "/api/waybill/v1/" + path,
     { headers, method, body: method === "POST" ? "{}" : undefined, redirect: "error", signal: AbortSignal.timeout(8000) });
-  return { 请求, key, origin };
+  const 设置 = async (op, x = {}, extra = {}) => {
+    const r = await fetch(origin + "/api/waybill/v1/setup/" + op, { method: "POST", headers: { ...headers, ...extra },
+      body: typeof x === "string" ? x : JSON.stringify(x), redirect: "error", signal: AbortSignal.timeout(10000) });
+    const text = await r.text();
+    if (r.status === 403 && text === "forbidden") return { status: 403 }; // 宿主在插件之前拒绝跨站请求
+    assert.ok(!text.includes("storeId") && !text.includes("locationId") && !text.includes("stateDir") && !text.includes("coordDir"));
+    return { status: r.status, ...JSON.parse(text) };
+  };
+  return { 请求, key, origin, 设置, otherKey, owner };
 }
 
-async function 加载宿主() {
+async function 加载宿主(缺库 = false) {
   const baseUrl = pathToFileURL(dir + "/").href;
   await ctx.plugin(Loader, { baseUrl });
   ctx.provide("profileContext", profile);
   const installed = boot.loadProfileDirectory("dsh", dir, profile.installAnchor);
   assert.deepEqual(installed.skippedBundles, []);
-  assert.equal(realpathSync.native(installed.layers[0].packageDir), 包);
-  assert.deepEqual(installed.layers.map(x => x.patches), [[{ insert: [声明] }]]);
+  const layer = installed.layers.find(x => x.packageName === 包名);
+  assert.equal(realpathSync.native(layer.packageDir), 包);
+  assert.deepEqual(layer.patches, [{ insert: [声明] }]);
   const resolution = await boot.createRuntimeResolution({ installAnchor: profile.installAnchor, home, profile: installed });
   ctx.plugin(boot.PluginPackages, { resolution });
   await 服务("pluginPackages");
@@ -102,7 +124,10 @@ async function 加载宿主() {
   await 等到(() => ready, "HMR 未注册");
   await boot.mountRootInclude(ctx, join(dir, "cordis.yml"), boot.readProfilePatches("dsh", profile),
     pathToFileURL(join(dir, "app.js")).href);
-  await 等到(() => 取管理站摘要(ctx).有路由, "默认管理入口未挂载");
+  if (缺库) {
+    await 等到(() => ce.entries().some(x => x.options.id === id && x.fiber?.state === 2), "等待管理条目启动");
+    assert.equal(取管理站摘要(ctx).成员数, 0);
+  } else await 等到(() => 取管理站摘要(ctx).有路由, "默认管理入口未挂载");
   ready();
   return { ...http, ce };
 }
@@ -113,7 +138,7 @@ function 路径(ctx) {
   assert.equal(p.patchPath, join(p.dir, "cordis.patch.yml"));
   for (const x of [p.home, p.dir]) assert.equal(realpathSync.native(x), x);
   const data = join(p.home, "waybill");
-  const parent = join(data, "profiles", p.name);
+  const parent = join(data, "fixture", p.name);
   return { parent, state: join(parent, "state"), mark: join(parent, "setup.json"), coord: join(data, "coord") };
 }
 
@@ -133,27 +158,47 @@ async function 演练() {
   mkdirSync(包, { recursive: true });
   mkdirSync(dirname(profile.installAnchor));
   writeFileSync(profile.installAnchor, JSON.stringify({ name: "fixture", version: "0.3.0-rc.2" }));
+  // 临时启动器按自己的安装锚点解析两个宿主模块，仅转出已核准的运行时依赖。
+  for (const host of ["dsh-app-boot", "dsh-official-bundles"]) {
+    const path = join(dirname(profile.installAnchor), "node_modules", "@deepseek-ai", host);
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, "package.json"), JSON.stringify({ name: "@deepseek-ai/" + host, type: "module", main: "index.js" }));
+    writeFileSync(join(path, "index.js"), "export * from " + JSON.stringify(地址(host)));
+  }
   for (const f of ["lib", "cordis.patch.yml", "package.json"]) {
     cpSync(fileURLToPath(new URL("../" + f, import.meta.url)), join(包, f), { recursive: true });
   }
-  const manifest = JSON.stringify({ name: "demo", dependencies: { [包名]: "file:test.tgz" }, dsh: { profile: { bundles: [包名] } } });
+  if (场景 === "B-多插件" || 场景 === "B-兼容变化") {
+    const other = join(dir, "node_modules", "other");
+    mkdirSync(other);
+    writeFileSync(join(other, "package.json"), JSON.stringify({ name: "other", version: "1.0.0",
+      type: "module", main: "index.js", dsh: { bundle: { patch: "./cordis.patch.yml" } } }));
+    writeFileSync(join(other, "index.js"), "export function apply(ctx) { ctx.provide('fixture', {}); }");
+    writeFileSync(join(other, "cordis.patch.yml"), JSON.stringify([{ insert: [{ id: "other", name: "other" }] }]));
+    profile.startedBundles.unshift("other");
+  }
+  const manifest = JSON.stringify({ name: "demo", dependencies: { [包名]: "file:test.tgz" }, dsh: { profile: { bundles: profile.startedBundles } } });
+  if (场景 === "B-热安装") profile.startedBundles = [];
   writeFileSync(清单, manifest);
   writeFileSync(join(dir, "cordis.yml"), "[]\n");
   const 原 = [];
-  if (场景 === "清理后升级") {
+  if (场景 === "清理后升级" || 场景 === "B-多插件") {
     原.push({ insert: [{ id: "fixture", name: "fixture", disabled: true, config: { keep: 1 } }] });
     mkdirSync(join(home, "waybill", "coord", "locks"), { recursive: true });
     writeFileSync(join(home, "waybill", "coord", "locks", "unrelated"), "keep");
   }
-  if (场景 === "已有配置") {
+  const 手工配置 = 场景 === "已有配置" || 场景 === "B-手工旧库";
+  if (手工配置) {
     const coord = join(根, "existing-coord");
     mkdirSync(coord);
     原.push({ id, name: 包名, config: await 初始化个人面板(join(根, "existing-state"), coord) });
   }
-  if (场景 === "来源冲突") writeFileSync(join(home, "cordis.patch.yml"), JSON.stringify([声明]));
-  if (场景 === "显式只读") 原.push(声明);
-  if (场景 !== "全新") writeFileSync(patchPath, "# fixture\n" + JSON.stringify(原));
-  const { ce, 请求, key, origin } = await 加载宿主();
+  if (场景 === "来源冲突" || 场景 === "B-上层覆盖") writeFileSync(join(home, "cordis.patch.yml"), JSON.stringify([声明]));
+  if (场景 === "显式只读" || 场景 === "B-已有只读") 原.push(声明);
+  if (场景 === "B-协调冲突") 原.push({ insert: [{ id: "old", name: 包名, disabled: true,
+    config: { queueDir: join(根, "queue"), sessionId: "old", coordDir: join(根, "old-coord") } }] });
+  if (场景 !== "全新" && 场景 !== "B-全新") writeFileSync(patchPath, "# fixture\n" + JSON.stringify(原));
+  const { ce, 请求, key, origin, 设置, otherKey, owner } = await 加载宿主();
   assert.equal((await fetch(origin + "/api/waybill/v1/overview", { redirect: "error", signal: AbortSignal.timeout(3000) })).status, 401);
   const 表 = 取宿主登记表(ctx);
   const 条目 = () => {
@@ -181,14 +226,263 @@ async function 演练() {
     const 动态 = config.mode === "personal-panel";
     assert.equal(x.capabilities.dynamicBinding, 动态);
     if (动态) {
-      assert.equal(x.capabilities.invitationCodes, true);
+      assert.equal(x.capabilities.invitationCodes, 场景 !== "B-通道冲突");
       assert.equal(核对个人面板(config).库号, config.storeId);
       const grants = await 请求("grants/overview", "POST");
       assert.equal(grants.status, 200);
       assert.deepEqual(await grants.json(), { ok: true, bound: [], pending: [] });
     }
   }
-  await 复核(场景 === "已有配置" ? 原[0].config : 声明.config, 原);
+  await 复核(手工配置 ? 原[0].config : 声明.config, 原);
+  if (场景.startsWith("B-")) {
+    const fixed = join(home, "waybill", "profiles", "web");
+    const 未动 = () => {
+      assert.equal(existsSync(fixed), false);
+      assert.equal(readFileSync(清单, "utf8"), manifest);
+      if (场景 === "B-全新") assert.equal(existsSync(patchPath), false);
+      else assert.equal(readFileSync(patchPath, "utf8"), "# fixture\n" + JSON.stringify(原));
+    };
+    const 其他 = ce.entries().find(x => x.options.id === "other")?.fiber?.uid;
+    if (手工配置) {
+      assert.equal((await 设置("status")).state, "ready");
+      assert.equal((await 设置("preview")).reason, "setup_stale");
+      assert.equal(existsSync(join(home, "waybill")), false);
+      未动();
+      return;
+    }
+    if (场景 === "B-同项目路径" || 场景 === "B-临时目录" || 场景 === "B-上层覆盖") {
+      assert.equal((await 设置("preview")).status, 503);
+      未动();
+      return;
+    }
+    if (场景 === "B-协调缺失") {
+      mkdirSync(join(home, "waybill", "queues"), { recursive: true });
+      assert.equal((await 设置("preview")).reason, "setup_coordination");
+      assert.equal(existsSync(coord), false);
+      未动();
+      return;
+    }
+    if (场景 === "B-已有只读" || 场景 === "B-协调冲突") {
+      assert.equal((await 设置("preview")).reason, 场景 === "B-已有只读" ? "setup_unavailable" : "setup_coordination");
+      未动();
+      return;
+    }
+    if (场景 === "B-清单迁移") {
+      const m = JSON.parse(manifest);
+      m.dependencies["@deepseek-ai/dsh-cua-bundle"] = "1";
+      writeFileSync(清单, JSON.stringify(m));
+      assert.equal((await 设置("preview")).reason, "setup_unavailable");
+      assert.equal(readFileSync(清单, "utf8"), JSON.stringify(m));
+      return;
+    }
+    if (场景 === "B-残留") {
+      mkdirSync(fixed, { recursive: true });
+      writeFileSync(join(fixed, "setup.json"), "interrupted");
+      assert.equal((await 设置("status")).reason, "setup_review");
+      assert.equal((await 设置("preview")).reason, "setup_review");
+      assert.deepEqual(readdirSync(fixed), ["setup.json"]);
+      return;
+    }
+    if (场景 === "B-目录替换") mkdirSync(coord, { recursive: true });
+    const 目录快照 = () => readdirSync(home, { recursive: true }).sort();
+    const 预检前 = 目录快照();
+    assert.deepEqual(await 设置("status"), { status: 200, ok: true, state: "available" });
+    const preview = await 设置("preview");
+    assert.equal(preview.state, "confirm");
+    const { reviewId } = preview, x = { reviewId, confirmed: true };
+    assert.deepEqual(目录快照(), 预检前);
+    未动();
+    if (场景 === "B-兼容变化") {
+      const file = join(dir, "node_modules", "other", "package.json");
+      const pkg = JSON.parse(readFileSync(file, "utf8"));
+      pkg.engines = { dsh: ">=99.0.0" };
+      writeFileSync(file, JSON.stringify(pkg));
+      assert.equal((await 设置("confirm", x)).status, 409);
+      assert.equal((await 设置("preview")).status, 503);
+      assert.equal(ce.entries().find(e => e.options.id === "other").fiber.uid, 其他);
+      未动();
+      return;
+    }
+    const 故障 = {
+      "B-记录失败": ["writeFileSync", join(fixed, "setup.json")],
+      "B-建库失败": ["mkdirSync", join(fixed, "state")],
+      "B-独立依据失败": ["writeFileSync", join(fixed, "identity.json")],
+      "B-协调创建失败": ["mkdirSync", coord],
+      "B-库文件失败": ["openSync", join(fixed, "state", "reservations.sqlite")],
+    }[场景];
+    if (故障) {
+      const [method, target] = 故障;
+      const orig = fs[method];
+      let 注入 = 0;
+      try {
+        fs[method] = function (path, ...args) {
+          if (path === target) { 注入++; throw new Error("模拟磁盘故障"); }
+          return orig(path, ...args);
+        };
+        syncBuiltinESMExports();
+        assert.equal((await 设置("confirm", x)).reason, "setup_review");
+      } finally { fs[method] = orig; syncBuiltinESMExports(); }
+      assert.equal(注入, 1);
+      assert.equal(existsSync(target), false);
+      assert.equal(existsSync(join(fixed, "state", "reservations.sqlite")), 场景 === "B-独立依据失败");
+      await 复核(声明.config, 原);
+      await ctx.fiber.dispose();
+      ctx = new Context();
+      const 新 = await 加载宿主();
+      assert.equal((await 新.设置("preview")).reason, "setup_review");
+      assert.equal(existsSync(target), false);
+      return;
+    }
+    if (场景 === "B-通道冲突")
+      ctx.get("webServer").registerUpgrade({ path: "/api/waybill/client", auth: "anonymous", handler() {} });
+    if (场景 === "B-拒绝") {
+      assert.equal((await 设置("confirm", x, { Origin: "http://localhost" })).status, 403);
+      assert.equal((await 设置("confirm", x, { "X-Test": otherKey })).status, 409);
+      for (const bad of [{ ...x, stateDir: 根 }, { ...x, confirmed: false }, { ...x, mode: "personal-panel" },
+        JSON.stringify(x).replace("{", '{"confirmed":false,')]) assert.equal((await 设置("confirm", bad)).status, 400);
+      assert.equal((await 设置("status", { path: 根 })).status, 400);
+      assert.equal((await 设置("preview")).status, 200);
+      assert.equal((await 设置("confirm", x)).reason, "setup_stale");
+      未动();
+      return;
+    }
+    if (场景 === "B-失权") {
+      const 原独占 = ce.exclusive.bind(ce);
+      ce.exclusive = fn => 原独占(() => { ctx.get("deviceHub").peers.get(owner).ended.abort(); return fn(); });
+      assert.equal((await 设置("confirm", x)).status, 403);
+      未动();
+      return;
+    }
+    if (场景 === "B-目录替换" || 场景 === "B-过期" || 场景 === "B-失效") {
+      if (场景 === "B-目录替换") { renameSync(coord, coord + "-old"); mkdirSync(coord); }
+      if (场景 === "B-过期") {
+        const now = performance.now.bind(performance);
+        performance.now = () => now() + 61000;
+      }
+      if (场景 === "B-失效") writeFileSync(patchPath, "# changed\n[]");
+      assert.equal((await 设置("confirm", x)).reason, "setup_stale");
+      assert.equal((await 设置("confirm", x)).reason, "setup_stale");
+      assert.equal(existsSync(fixed), false);
+      return;
+    }
+    if (场景 === "B-未生效覆盖") {
+      writeFileSync(patchPath, JSON.stringify([{ insert: [{ id: "more", name: "fixture", disabled: true }] }]));
+      assert.notEqual((await 设置("confirm", x)).status, 202);
+      assert.equal(existsSync(fixed), false);
+      return;
+    }
+    if (场景 === "B-跨进程") {
+      const lock = 地址("dsh-atomic-write");
+      const child = spawn(process.execPath, ["--input-type=module", "-e",
+        'import { withFileLock } from ' + JSON.stringify(lock) + ';' +
+        'import { mkdirSync, writeFileSync } from "node:fs";' +
+        'await withFileLock(process.argv[1], async () => { console.log("locked");' +
+        'await new Promise(r => setTimeout(r, 300)); mkdirSync(process.argv[2], {recursive:true});' +
+        'writeFileSync(process.argv[3], "other", {flag:"wx"}); });',
+        清单, fixed, join(fixed, "setup.json")], { windowsHide: true });
+      const exit = once(child, "exit");
+      assert.equal((await once(child.stdout, "data"))[0].toString().trim(), "locked");
+      const [r, [code]] = await Promise.all([设置("confirm", x), exit]);
+      assert.equal(code, 0);
+      assert.equal(r.reason, "setup_review");
+      assert.deepEqual(readdirSync(fixed), ["setup.json"]);
+      return;
+    }
+    if (场景 === "B-配置写入失败") {
+      const commit = ce.commit.bind(ce);
+      ce.commit = (before, expected, rewrite) => commit(before, expected, doc => {
+        rewrite(doc);
+        throw new Error("模拟配置提交中断");
+      });
+      assert.equal((await 设置("confirm", x)).reason, "setup_review");
+      await 复核(声明.config, 原);
+      assert.equal((await 设置("preview")).reason, "setup_review");
+      assert.ok(existsSync(join(fixed, "identity.json")));
+      return;
+    }
+    if (场景 === "B-重组失败") {
+      const 原重组 = ce.reconcile.bind(ce);
+      ce.reconcile = (patches, required) => {
+        if (required?.includes(id)) throw new Error("模拟提交失败");
+        return 原重组(patches, required);
+      };
+      assert.equal((await 设置("confirm", x)).reason, "setup_review");
+      await 复核(声明.config, 原);
+      assert.equal((await 设置("preview")).reason, "setup_review");
+      assert.ok(existsSync(join(fixed, "state", "reservations.sqlite")));
+      return;
+    }
+    if (场景 === "B-断线") {
+      const 旧 = 表.管理站.成员们.get(表.管理站.拥有者), fn = 旧.处理;
+      旧.处理 = (req, res, peer, route) => {
+        route.signal.addEventListener("abort", () => res.destroy(), { once: true });
+        return fn(req, res, peer, route);
+      };
+      await assert.rejects(设置("confirm", x), /fetch failed/);
+      await 等到(() => 取管理站摘要(ctx).有路由, "新路由");
+    } else if (场景 === "B-并发") {
+      const results = await Promise.all([设置("confirm", x), 设置("confirm", x)]);
+      assert.equal(results.filter(r => r.status === 202).length, 1);
+    } else if (场景 === "B-双登录") {
+      const 第二 = { "X-Test": otherKey };
+      const y = await 设置("preview", {}, 第二);
+      assert.equal(y.state, "confirm");
+      const results = await Promise.all([设置("confirm", x), 设置("confirm", { ...x, reviewId: y.reviewId }, 第二)]);
+      assert.equal(results.filter(r => r.status === 202).length, 1);
+      const 首个 = results[0].status === 202;
+      const config = ce.load().profile.patches.at(-1).config;
+      await 复核(config, [...原, { id, name: 包名, config }]);
+      const checks = await Promise.all([设置("status", { reviewId }), 设置("status", { reviewId: y.reviewId }, 第二)]);
+      assert.equal(checks[首个 ? 0 : 1].state, "ready");
+      assert.equal(checks[首个 ? 1 : 0].status, 409);
+      return;
+    } else {
+      assert.deepEqual(await 设置("confirm", x), { status: 202, ok: true, state: "verify" });
+    }
+    const config = ce.load().profile.patches.at(-1).config;
+    await 复核(config, [...原, { id, name: 包名, config }]);
+    assert.deepEqual(await 设置("status", { reviewId }), { status: 200, ok: true,
+      state: 场景 === "B-通道冲突" ? "limited" : "ready" });
+    assert.equal((await 设置("status", { reviewId }, { "X-Test": otherKey })).status, 409);
+    assert.equal((await 设置("confirm", x)).status, 409);
+    if (场景 === "B-多插件") {
+      assert.ok(其他);
+      assert.equal(ce.entries().find(x => x.options.id === "other").fiber.uid, 其他);
+      assert.equal(readFileSync(join(coord, "locks", "unrelated"), "utf8"), "keep");
+    }
+    if (场景 === "B-重启") {
+      await ctx.fiber.dispose();
+      ctx = new Context();
+      const 新 = await 加载宿主();
+      assert.equal((await 新.设置("status")).state, "ready");
+      assert.equal((await 新.设置("status", { reviewId })).status, 409);
+      assert.equal((await 新.设置("preview")).status, 409);
+    }
+    if (场景 === "B-缺库重启") {
+      await ctx.fiber.dispose();
+      const db = join(fixed, "state", "reservations.sqlite");
+      renameSync(db, db + ".bak");
+      ctx = new Context();
+      const 新 = await 加载宿主(true);
+      assert.notEqual((await 新.请求("overview")).status, 200);
+      assert.equal(existsSync(db), false);
+      assert.ok(existsSync(join(fixed, "identity.json")));
+    }
+    if (场景 === "B-损坏") {
+      writeFileSync(join(fixed, "identity.json"), "{}");
+      assert.equal((await 设置("status")).status, 503);
+      assert.equal((await 设置("preview")).status, 409);
+      assert.equal((await (await 请求("overview")).json()).capabilities.invitationCodes, false);
+    }
+    if (场景 === "B-实际重放") {
+      await ce.edit(条目(), () => 声明.config);
+      await 复核(声明.config, 原);
+      assert.equal((await 设置("confirm", x)).reason, "setup_stale");
+      assert.equal((await 设置("preview")).reason, "setup_review");
+      assert.equal(核对个人面板(config).库号, config.storeId);
+    }
+    return;
+  }
   assert.equal(existsSync(parent), false);
   // 演练用受控输入。生产端还须检查目录身份、来源、登录及并发，不能直接照搬。
   const 可准备 = () => {
