@@ -398,7 +398,7 @@ class 公开帮助测试(unittest.TestCase):
         self.assertEqual(技巧数据["optionalTip"], self.可选建议)
         self.assertIn("不增加强制限制", 技巧数据["summary"])
         for 词 in ["每次只交给 DSH 一个能独立验收的目标", "相关改动和测试可以同单交付",
-                   "无需按文件数或字数硬拆"]:
+                   "无需按文件数或字数硬拆", "若允许 reply", "也可跳过", "对话直连无需 Git"]:
             self.assertIn(词, 技巧数据["guidance"])
         self.assertIn("解绑后清除旧信息", 技巧数据["example"])
         self.assertIn("列表布局可以另派", 技巧数据["example"])
@@ -938,6 +938,54 @@ class D19绑定管道测试(unittest.TestCase):
             码, 输出 = self.运行(服务, b"".join(json.dumps(x).encode() + b"\n" for x in [派, 查, dict(op="logout")]))
             self.assertEqual((码, 输出[1:]), (0, 答复))
             self.assertEqual(服务.连接数, 1)
+
+    def test_RC6_等待不取答复_显式读取才输出中文(self):
+        查 = dict(op="status", requestId=self.申请)
+        读 = dict(查, op="reply", taskId=self.客户)
+        短 = dict(state="completed", taskId=self.客户)
+        批准 = dict(state="approved", actions=["dispatch", "status", "reply"], expiresAt=2000000000000)
+        def 页(text, offset, more):
+            data = text.encode()
+            return dict(短, offset=offset, nextOffset=offset + len(data), more=more, truncated=True,
+                        body=base64.urlsafe_b64encode(data).decode().rstrip("="))
+        首段 = "中" * 682
+        页们 = [页(首段, 0, True), 页("🚀\n完成", 2046, False)]
+        服务 = self.服务([批准, 短, *页们, dict(state="unavailable")])
+        命令们 = [查, dict(读, op="wait", waitSeconds=90), 读, dict(读, offset=2046, limit=8192), 读]
+        rc, 输出 = self.运行(服务, b"".join(json.dumps(x).encode() + b"\n" for x in 命令们))
+        self.assertEqual(rc, 0)
+        self.assertEqual(输出[1:3], [批准, 短])
+        for i, text in enumerate([首段, "🚀\n完成"]):
+            del 页们[i]["body"]
+            self.assertEqual(输出[3 + i], dict(页们[i], text=text))
+        self.assertEqual(输出[-1], dict(state="unavailable"))
+        命令们[2] = 命令们[4] = dict(读, offset=0, limit=2048)
+        self.assertEqual(服务.请求们[2:], [dict(x, credential=self.密钥) for x in 命令们])
+
+    def test_RC6_显式答复管道使用紧凑的UTF8单行(self):
+        with mock.patch.object(it_master.sys, "stdout", buffer=io.BytesIO()) as 输出:
+            it_master._绑定输出(text="中文🚀\n下一行")
+            self.assertEqual(输出.buffer.getvalue(), '{"text":"中文🚀\\n下一行"}\n'.encode("utf-8"))
+
+    def test_RC6_拒绝答复错配及多余字段(self):
+        读 = dict(op="reply", requestId=self.申请, taskId=self.客户, offset=0, limit=4)
+        for 扰动 in (dict(offset=True), dict(offset=65536), dict(offset=-1), dict(offset=0.1),
+                   dict(limit=3), dict(limit=8193), dict(limit=True), dict(scopeKind="session"), dict(taskId=None)):
+            with self.assertRaises(ValueError):
+                it_master._绑定命令(json.dumps(dict(读, **扰动)).encode() + b"\n")
+        页 = dict(state="completed", taskId=self.客户, body="YQ", offset=0, nextOffset=1, more=False, truncated=False)
+        for 扰动 in (dict(taskId=self.申请), dict(offset=False), dict(offset=1), dict(nextOffset=0),
+                   dict(nextOffset=True), dict(body="YQ="), dict(body="YR"), dict(body="_w"), dict(body=""),
+                   dict(body="YWJjZGU", nextOffset=5), dict(more=1), dict(truncated=None), dict(log="private"),
+                   dict(state="failed")):
+            with self.assertRaises(ValueError):
+                it_master._绑定结果(读, dict(页, **扰动))
+        for op in ["dispatch", "task", "wait", "result", "evidence"]:
+            with self.assertRaises(ValueError):
+                it_master._绑定结果(dict(读, op=op, part="full", ref=self.申请), 页)
+        with self.assertRaises(ValueError):
+            it_master._绑定结果(dict(op="status"), dict(state="approved", expiresAt=2000000000000,
+                                                     actions=["dispatch", "status", "reply", "result"]))
 
     def test_D8_长页完整性与旧帧限制(self):
         data = ("中文🚀" * 1024).encode()

@@ -2080,10 +2080,7 @@ test("UI3 写后仍有运行登记时不宣布目标已释放，也不自动重�
   assert.equal((await e.发("remove", x)).status, 409);
 });
 
-async function 管理站环境(t) {
-  const e = await 规则环境(t);
-  const { ctx, 打开 } = e;
-  await e.宿主.关闭();
+async function 本机测试登录(ctx) {
   const { 创建项目管理入口 } = await import("../lib/panel.js");
   const { WebServer } = await 加载("dsh-host-webserver");
   const web = await 启动测试网服(ctx, WebServer);
@@ -2105,6 +2102,15 @@ async function 管理站环境(t) {
   // 用临时认证提供者代替真实 Cookie 签发。WebServer、Peer、DeviceHub 与管理路由均走宿主实现。
   ctx.get("connection.authentication").register({ authenticate: () => 当前 });
   const 入口 = 创建项目管理入口(ctx);
+  return { web, hub, 设备, 入口, owner, 连接, 登入, 切换: x => 当前 = x };
+}
+
+async function 管理站环境(t) {
+  const e = await 规则环境(t);
+  const { ctx, 打开 } = e;
+  await e.宿主.关闭();
+  const 登录 = await 本机测试登录(ctx);
+  const { 入口 } = 登录;
   const 端 = await 打开(ctx, undefined, { 当前管理入口: 入口.当前管理入口, connection: ctx.get("connection") });
   const 挂载 = (管理 = 端.m) => 入口.挂载({ 管理, 宿主: 端.宿主, 建立临时客户端: 端.建立临时客户端 });
   const 撤 = 挂载();
@@ -2129,7 +2135,7 @@ async function 管理站环境(t) {
     return r.data;
   };
   const 决定 = (reviewId, decision = "approve") => 请求("decide", { reviewId, decision });
-  return { ...e, ...端, 记录: () => e.记录(端.宿主), web, hub, 设备, 入口, 挂载, 撤, owner, 连接, 登入, 切换: x => 当前 = x,
+  return { ...e, ...端, 记录: () => e.记录(端.宿主), ...登录, 挂载, 撤,
     origin, headers, 路径, 请求, 列表, 预览, 决定 };
 }
 
@@ -9238,6 +9244,260 @@ for (const 场景 of ["登记代理消失", "工作树换主", "分支变化", "
     }
   });
 }
+
+// RC.6-A 仅装配受信入口。真实 Cordis 服务配合内存会话，目录内没有 Git 仓库或项目规则。
+async function 直接任务站(t, 启用回环 = false) {
+  const 根 = realpathSync.native(mkdtempSync(join(tmpdir(), "wb-session-")));
+  const 目录 = join(根, "db"), 协调目录 = join(根, "coord");
+  mkdirSync(协调目录);
+  const 库 = { 目录, 库号: await 初始化占位库(目录) };
+  const 同目录 = join(根, "材料");
+  mkdirSync(同目录);
+  const rows = ["aaaaaaaa", "bbbbbbbb", "cccccccc"].map((短, i) => ({
+    header: { id: "session-" + 短 + "-1", createdAt: 100 + i, ...(i && { cwd: 同目录 }) },
+  }));
+  const { ctx, live, 上线 } = await 隔离宿主(t, {
+    服务: { configEditor: { entries: () => [] } }, rows, worktree: 根, 按项目: true,
+  });
+  const agents = new Map();
+  let 次数 = 0;
+  for (const session of [live, ...rows.slice(1).map(r => 上线(r.header).live)]) {
+    const agent = {
+      session, status: "idle", inbox: { nextTurn: [], nextStep: [] },
+      whenIdle: async () => {}, 已投: Promise.withResolvers(),
+      followup(消息) {
+        this.已投.resolve(消息);
+        this.已投 = Promise.withResolvers();
+        this.status = "running";
+        const turn = ++次数;
+        const 发 = (type, data) => session.append(type, data,
+          type.endsWith("/message") ? { surfaceOp: "append" } : undefined);
+        const 回 = (step, content) => 发("assistant/message", {
+          turn, step, message: { role: "assistant", source: { kind: "model" }, content },
+        });
+        发("turn/start", { turn });
+        发("step/start", { turn, step: 1 });
+        发("user/message", { role: "user", source: { kind: "runtime-context", form: "snapshot" }, id: randomUUID() });
+        发("user/message", 消息);
+        发("user/message", { role: "user", source: { kind: "time-context", form: "snapshot" }, id: randomUUID() });
+        回(1, [{ type: "text", text: "中间步骤" }, { type: "tool-call", id: "first" }]);
+        发("step/end", { turn, step: 1 });
+        this.完成 = text => {
+          发("step/start", { turn, step: 2 });
+          回(2, [{ type: "reasoning", text: "隐藏思考" }, { type: "text", text }]);
+          发("step/end", { turn, step: 2 });
+          发("turn/end", { turn, reason: { kind: "completed" } });
+          this.status = "idle";
+        };
+      },
+    };
+    agents.set(session.id, agent);
+  }
+  ctx.provide("agents", agents);
+  ctx.on("session/flush", session => assert.equal(agents.get(session.id)?.session, session));
+  ctx.provide("sessionController", { resolveAgent: async id => ({ agent: agents.get(id) }) });
+  const 路由 = new AbortController();
+  const owner = { principal: { kind: "owner" }, interactions: "answer", signal: 路由.signal };
+  const hook = registerHooks({ resolve: (名, ctx, next) => 名 === "@deepseek-ai/dsh-llm"
+    ? { shortCircuit: true, url: 模块地址("dsh-llm") } : next(名, ctx) });
+  let 内核;
+  try { 内核 = await import("../lib/index.js"); }
+  finally { hook.deregister(); }
+  const 登录 = 启用回环 && await 本机测试登录(ctx);
+  const 端 = await 内核.启动对话执行宿主(ctx, 库, {
+    协调目录, 当前管理入口: 登录 ? 登录.入口.当前管理入口 : o => o === owner ? 路由.signal : null,
+    connection: 登录 ? ctx.get("connection") : { createPeer(opts) {
+      const c = new AbortController();
+      return { ...opts, signal: c.signal, dispose: () => c.abort() };
+    } },
+  });
+  t.after(async () => {
+    await 端.宿主.关闭();
+    rmSync(根, { recursive: true, force: true });
+  });
+  const m = 端.管理;
+  const 受限 = i => ctx.get("tools").checkGuards({
+    name: "ask_user_question", agent: agents.get(rows[i].header.id),
+  });
+  function 客户() {
+    let credential;
+    const c = 端.建立临时客户端(b => { credential = b.toString("base64url"); return true; });
+    async function 先取(x) {
+      const 请求 = { ...x, credential };
+      const 回执 = await c.请求(请求);
+      return () => c.核对答复(请求, 回执);
+    }
+    return { 先取, 发: async x => (await 先取(x))() };
+  }
+  async function 绑定(i) {
+    const { 先取, 发 } = 客户();
+    const id = rows[i].header.id, sessionShort = id.split("-")[1];
+    const 列 = await m.列出对话(owner);
+    assert.ok(列.ok, 列.reason);
+    const 项 = 列.items.find(x => x.sessionShort === sessionShort);
+    assert.ok(项?.choiceId, JSON.stringify(列));
+    const 选 = await m.预览对话(owner, 项.choiceId);
+    const actions = ["dispatch", "status", "reply"];
+    assert.deepEqual(选.actions, actions);
+    const 码 = await m.签发绑定码(owner, 选.selectionId);
+    assert.ok(码.ok, 码.reason);
+    const { requestId, state } = await 发({ op: "apply", code: 码.code });
+    assert.equal(state, "pending");
+    const 待 = m.列出待绑定(owner).items.find(x => x.sessionShort === sessionShort);
+    const 页 = m.核对申请(owner, 待.reviewChoiceId);
+    assert.deepEqual(页.actions, actions);
+    for (const obj of [项, 选, 待, 页]) {
+      for (const k of ["worktree", "worktreeShort", "cwd", "branch", "sessionId"]) assert.ok(!(k in obj), k);
+    }
+    assert.deepEqual(await m.决定申请(owner, 页.reviewId, "approve"), { ok: true, approved: true });
+    assert.deepEqual((await 发({ op: "status", requestId })).actions, actions);
+    const agent = agents.get(id);
+    async function 派(text) {
+      const taskId = randomUUID();
+      const 等 = { taskId, requestId, op: "wait", waitSeconds: 5 };
+      const 取 = { taskId, requestId, op: "reply", offset: 0, limit: 8192 };
+      const 任务 = { taskId, requestId, op: "dispatch", body: Buffer.from(text).toString("base64url") };
+      const 已投 = agent.已投.promise;
+      assert.deepEqual(await 发(任务), { taskId, state: "accepted" });
+      const 消息 = await Promise.race([已投, 发(等)]);
+      assert.ok(消息.content?.[0].text.endsWith(text), JSON.stringify(消息));
+      return { taskId, 等, 取, 任务 };
+    }
+    return { 先取, 发, 派, agent, requestId };
+  }
+  if (登录) {
+    登录.入口.挂载(端);
+    return { ...登录, agents, origin: ctx.get("webServer").getOrigin(), 次数: () => 次数 };
+  }
+  return { m, owner, 绑定, 客户, 受限, 目录, 次数: () => 次数 };
+}
+
+test("RC6 旧项目的交付权限不授予对话直选和读取答复", async t => {
+  const { client, origin, headers, 派, 查 } = await 任务站(t, "delivery");
+  const 旧 = (await (await fetch(origin + "/api/waybill/v1/overview", { headers })).json()).capabilities;
+  assert.equal(旧.projectScope, true);
+  assert.ok(!旧.sessionScope);
+  const r = await fetch(origin + "/api/waybill/v1/sessions/list", { method: "POST", headers, body: "{}" });
+  assert.equal(r.status, 400);
+  await r.text();
+  assert.equal((await client.发(派)).state, "accepted");
+  assert.equal((await client.发({ ...查, op: "wait", waitSeconds: 30 })).state, "completed");
+  assert.deepEqual(await client.发({ ...查, op: "reply", offset: 0, limit: 4 }), { state: "unavailable" });
+  assert.equal((await client.发(查)).state, "completed");
+});
+
+test("RC6 直选管理入口与真实回环客户端仅向原申请人提供本轮答复", { timeout: 30000 }, async t => {
+  const { origin, agents, 次数 } = await 直接任务站(t, true);
+  const api = origin + "/api/waybill/v1/";
+  const headers = { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "same-origin", "X-Waybill-Panel": "1" };
+  async function 管理(path, body = {}, status = 200, h = headers) {
+    const r = await fetch(api + path, { method: "POST", headers: h, body: JSON.stringify(body) });
+    assert.equal(r.status, status, path);
+    assert.equal(r.headers.get("cache-control"), "no-store");
+    return status === 200 ? r.json() : r.text();
+  }
+  const { capabilities: 能力 } = await (await fetch(api + "overview", { headers })).json();
+  assert.equal(能力.sessionScope, true);
+  assert.equal(能力.projectScope, false);
+  assert.ok(能力.targetSelection && 能力.invitationCodes && 能力.applicationReview);
+  await 管理("projects/list", {}, 400);
+  await 管理("targets/list", { choiceId: randomUUID() }, 400);
+  await 管理("sessions/list", {}, 403, { ...headers, Origin: "https://example.invalid" });
+  await 管理("sessions/preview", { sessionId: "session-aaaaaaaa-1" }, 400);
+  const { items } = await 管理("sessions/list");
+  assert.equal(items.length, 3);
+  const { choiceId } = items.find(x => x.sessionShort === "aaaaaaaa");
+  const { selectionId } = await 管理("sessions/preview", { choiceId });
+  const { code } = await 管理("invitations/issue", { selectionId });
+  const client = await 客户连接(t, origin);
+  const { requestId } = await client.申请(code);
+  const { reviewChoiceId } = (await 管理("invitations/list")).items[0];
+  const { reviewId, clientId } = await 管理("invitations/review", { reviewChoiceId });
+  assert.equal(clientId, client.clientId);
+  assert.ok((await 管理("invitations/decide", { reviewId, decision: "approve" })).approved);
+  assert.deepEqual((await client.查(requestId)).actions, ["dispatch", "status", "reply"]);
+  const taskId = randomUUID();
+  const agent = agents.get("session-aaaaaaaa-1");
+  const 已投 = agent.已投.promise;
+  assert.equal((await client.发({ requestId, taskId, op: "dispatch", body: "YQ" })).state, "accepted");
+  await 已投;
+  const 回执 = client.发({ requestId, taskId, op: "wait", waitSeconds: 10 });
+  const text = "材料🚀".repeat(800);
+  agent.完成(text);
+  assert.deepEqual(await 回执, { taskId, state: "completed" });
+  const 取 = { requestId, taskId, op: "reply", offset: 0, limit: 8192 };
+  assert.deepEqual(await (await 客户连接(t, origin)).发(取), { state: "unavailable" });
+  const 结果 = await client.发(取);
+  assert.equal(Buffer.from(结果.body, "base64url").toString(), text);
+  assert.equal(结果.nextOffset, 8000);
+  const { actionId } = (await 管理("grants/overview")).bound[0];
+  assert.ok((await 管理("grants/revoke", { actionId })).ok);
+  assert.deepEqual(await client.发(取), { state: "unavailable" });
+  assert.equal(次数(), 1);
+});
+
+test("RC6 无目录对话两次派单，短回执与按原任务读取独立，撤权阻断在途答复", { timeout: 20000 }, async t => {
+  const e = await 直接任务站(t);
+  const { m, owner, 受限 } = e;
+  const { 发, 派, agent, 先取 } = await e.绑定(0);
+  assert.ok(受限(0));
+  assert.equal(受限(1), undefined);
+  const 首 = await 派("整理第一批材料");
+  const 无 = { state: "unavailable" };
+  assert.deepEqual(await 发(首.取), 无);
+  assert.deepEqual(await 发({ ...首.等, waitSeconds: 0 }),
+    { taskId: 首.taskId, state: "wait_elapsed", progress: "running", canResume: true });
+  const 短 = { taskId: 首.taskId, state: "completed" };
+  const 通知 = 发(首.等);
+  agent.完成("结果甲🚀\n余下内容");
+  assert.deepEqual(await 通知, 短);
+  assert.deepEqual(await 发(首.任务), 短);
+  const 次 = await 派("整理第二批材料");
+  agent.完成("结果乙");
+  assert.deepEqual(await 发(次.等), { taskId: 次.taskId, state: "completed" });
+  assert.deepEqual(await e.客户().发(首.取), 无);
+  const 另一 = await e.绑定(1);
+  assert.deepEqual(await 另一.发({ ...首.取, requestId: 另一.requestId }), 无);
+  assert.deepEqual(await 发({ op: "result", requestId: 首.取.requestId, taskId: 首.taskId }), 无);
+  const 页 = await 发({ ...首.取, limit: 11 });
+  assert.deepEqual(页, { ...短, body: Buffer.from("结果甲").toString("base64url"),
+    offset: 0, nextOffset: 9, more: true, truncated: false });
+  assert.deepEqual(await 发({ ...首.取, offset: 10 }), 无);
+  const 尾 = await 发({ ...首.取, offset: 页.nextOffset });
+  assert.equal(Buffer.from(尾.body, "base64url").toString(), "🚀\n余下内容");
+  assert.equal(尾.more, false);
+  assert.equal(Buffer.from((await 发(次.取)).body, "base64url").toString(), "结果乙");
+  assert.equal(e.次数(), 2);
+  const 行 = m.绑定总表(owner).bound.find(x => x.sessionShort === "aaaaaaaa");
+  assert.equal(行.callCount, 2);
+  const 迟到 = await 先取(首.取);
+  assert.ok((await m.解除绑定(owner, 行.actionId)).ok);
+  assert.deepEqual(迟到(), 无);
+  assert.deepEqual(await 发(首.取), 无);
+  for (const f of readdirSync(e.目录, { recursive: true, withFileTypes: true })) {
+    if (f.isFile()) assert.doesNotMatch(readFileSync(join(f.parentPath, f.name), "utf8"), /结果甲|中间步骤|隐藏思考|整理第一批/);
+  }
+});
+
+test("RC6 同目录的不同会话能并行，同一会话忙时不补投，长答复明确截断", { timeout: 20000 }, async t => {
+  const e = await 直接任务站(t);
+  const a = await e.绑定(1), b = await e.绑定(2);
+  const [甲, 乙] = await Promise.all([a.派("甲"), b.派("乙")]);
+  const 忙 = { ...甲.任务, taskId: randomUUID() };
+  const 未派 = { taskId: 忙.taskId, state: "not_sent" };
+  assert.deepEqual(await a.发(忙), 未派);
+  const 对话 = await e.m.列出对话(e.owner);
+  assert.ok(对话.items.filter(x => x.sessionShort !== "aaaaaaaa").every(x => !x.choiceId));
+  b.agent.完成("乙".repeat(22000));
+  assert.deepEqual(await b.发(乙.等), { taskId: 乙.taskId, state: "completed" });
+  const 尾 = await b.发({ ...乙.取, offset: 65532 });
+  assert.deepEqual([尾.more, 尾.truncated, 尾.nextOffset], [false, true, 65535]);
+  a.agent.完成("");
+  assert.deepEqual(await a.发(甲.等), { taskId: 甲.taskId, state: "completed" });
+  assert.deepEqual(await a.发(甲.取), { state: "unavailable" });
+  assert.deepEqual(await a.发(忙), 未派);
+  assert.equal(e.次数(), 2);
+});
 
 test("D7.2 临时管道等待截止、续取与完成唤醒不重派", async t => {
   const { client, 派, 查, taskId, agent, 已绑定, origin } = await 任务站(t);

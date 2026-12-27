@@ -1,0 +1,290 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, readdirSync, realpathSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { 创建对话执行器 } from "../lib/panel-dialog.js";
+
+const 文字 = text => ({ type: "text", text });
+function 模拟(t, 任务时限 = 5000) {
+  const 目录 = realpathSync.native(mkdtempSync(join(tmpdir(), "wb-session-exec-")));
+  const 存活 = setTimeout(() => {}, 任务时限 + 7000);
+  t.after(() => { clearTimeout(存活); rmSync(目录, { recursive: true, force: true }); });
+  const 库 = { 目录, 库号: randomUUID() };
+  const id = "session-" + randomUUID(), live = { id, header: { id, createdAt: 100 } };
+  const 范围 = { kind: "session", sessionId: id, bindingId: randomUUID(), revision: 1,
+    executionId: randomUUID(), life: randomUUID() };
+  const 路径 = join(目录, 范围.executionId);
+  const 约束 = { kind: "session", createdAt: 100 };
+  const 进度 = {}, 关闭 = new AbortController(), 领取 = [], 操作 = [];
+  let 监听;
+  const 发 = (type, data, surfaceOp = type.endsWith("/message") || type === "tool/result" ? "append" : null) =>
+    监听?.(live, { type, data, ...(surfaceOp && { surfaceOp }) });
+  const 开始 = m => {
+    代理.status = "running";
+    发("turn/start", { turn: 1 });
+    发("step/start", { turn: 1, step: 1 });
+    发("user/message", m);
+  };
+  const 答 = (content, step = 1, opts = {}) => 发("assistant/message",
+    { turn: 1, step, message: { role: "assistant", source: { kind: "model" }, content }, ...opts });
+  const 结束 = (kind = "completed", reason) => {
+    发("turn/end", { turn: 1, reason: { kind, reason } });
+    代理.status = "idle";
+  };
+  const inbox = { nextTurn: [], nextStep: [], remove(mid) {
+    const i = inbox.nextTurn.findIndex(m => m.id === mid);
+    if (i === -1) return false;
+    inbox.nextTurn.splice(i, 1);
+    return true;
+  } };
+  const 代理 = {
+    status: "idle", session: live, inbox,
+    followup(m) { 开始(m); 答([文字("完成")]); 结束(); },
+    async whenIdle() { 操作.push("空闲"); },
+  };
+  const 服务 = {
+    sessionController: { async resolveAgent(s) { assert.equal(s, id); return { agent: 代理 }; } },
+    sessions: { get: s => s === id ? live : undefined, async flush(s) { assert.equal(s, live); 操作.push("刷新"); return true; } },
+    agents: { get: s => s === id ? 代理 : undefined },
+  };
+  const ctx = {
+    get(k) { assert.ok(Object.hasOwn(服务, k)); return 服务[k]; },
+    on(k, fn) { assert.equal(k, "session/event"); 监听 = fn; return () => { 监听 = null; }; },
+  };
+  const 创建 = () => 创建对话执行器(ctx, 库, 任务时限, (_, 正文) =>
+    ({ id: randomUUID(), role: "user", source: { kind: "it-master" }, content: [文字(正文)] }));
+  const 内核 = 创建();
+  const 条件 = { 有效: true, 持锁: true, 标记: true };
+  async function 运行() {
+    try {
+      return await 内核.运行(范围, 约束, "私有任务指令", () => 条件.有效, () => 条件.持锁, 关闭.signal,
+        () => { 操作.push("标记"); return 条件.标记; }, 进度, ok => 领取.push(ok));
+    } finally { assert.ok(!监听); }
+  }
+  return { 范围, 约束, 路径, 进度, 关闭, 领取, 操作, 发, 开始, 答, 结束, inbox, 代理, 服务, 创建, 条件, 内核, 运行 };
+}
+
+test("RC6-A 无工作目录，同步领取后只固定最后一步答复，重开只能复核停止和领取", async t => {
+  const e = 模拟(t);
+  e.代理.followup = m => {
+    assert.deepEqual(e.操作, ["标记"]);
+    e.开始(m);
+    e.发("user/message", { role: "user", id: "context", source: { kind: "runtime-context", form: "snapshot" } });
+    e.答([文字("步骤说明"), { type: "tool-call" }]);
+    e.发("tool/result", { turn: 1, step: 1 });
+    e.发("step/start", { turn: 1, step: 2 });
+    e.发("user/message", { role: "user", id: "note", source: { kind: "agent-instructions", form: "instructions" } });
+    e.发("assistant/attempt", { turn: 1, step: 2 });
+    e.答([{ type: "reasoning", text: "隐藏" }, 文字("公开"), 文字("答复\n")], 2);
+    e.结束();
+  };
+  const proof = await e.运行();
+  assert.match(proof, /^[a-f0-9]{64}$/);
+  assert.deepEqual(e.领取, [true]);
+  assert.deepEqual(e.操作, ["标记", "刷新", "空闲", "刷新"]);
+  assert.deepEqual(e.进度, { 已领取: true, 终态: "已完成", 答复: { text: "公开答复\n", truncated: false } });
+  for (const p of readdirSync(e.路径)) {
+    assert.doesNotMatch(readFileSync(join(e.路径, p), "utf8"), /私有任务指令|步骤说明|公开|隐藏|worktree|branch/);
+  }
+  assert.equal(e.创建().复核(e.范围), proof);
+  assert.equal(e.创建().复核领取(e.范围), true);
+  assert.equal(e.内核.复核({ ...e.范围, revision: 2 }), null);
+  assert.equal(e.内核.复核({ ...e.范围, life: randomUUID() }), null);
+  writeFileSync(join(e.路径, "claim.json"), "{}");
+  assert.equal(e.内核.复核(e.范围), null);
+  assert.equal(e.内核.复核领取(e.范围), false);
+});
+
+test("RC6-A 保留 64KiB UTF8 完整字符，标明截断且不丢换行", async t => {
+  const e = 模拟(t);
+  const 前段 = "\n" + "答".repeat(21844);
+  e.代理.followup = m => { e.开始(m); e.答([文字(前段), 文字("😃后缀")]); e.结束(); };
+  await e.运行();
+  assert.deepEqual(e.进度.答复, { text: 前段, truncated: true });
+  const b = 模拟(t);
+  b.代理.followup = m => { b.开始(m); b.答([文字(前段 + "答")]); b.结束(); };
+  await b.运行();
+  assert.deepEqual(b.进度.答复, { text: 前段 + "答", truncated: false });
+});
+
+test("RC6-A 宿主提醒与压缩替换既不抢占领取也不替换公开答复", async t => {
+  const e = 模拟(t);
+  const 上下文 = (kind, form) => ({ id: randomUUID(), role: "user", source: { kind, form } });
+  const 替换 = { op: "replace", startSeq: 1, endSeq: 4 };
+  e.inbox.nextStep.push(上下文("working-directory"));
+  e.代理.followup = m => {
+    e.代理.status = "running";
+    e.发("turn/start", { turn: 1 });
+    e.发("user/message", 上下文("compact-checkpoint"), 替换);
+    e.发("step/start", { turn: 1, step: 1 });
+    e.发("user/message", e.inbox.nextStep.shift());
+    e.发("user/message", 上下文("time-context", "snapshot"));
+    e.发("user/message", m);
+    for (const kind of ["runtime-context", "tmux-context", "latest-reminder", "todo-reminder"]) {
+      e.发("user/message", 上下文(kind, "snapshot"));
+    }
+    e.发("user/message", 上下文("skill-catalog", "catalog"));
+    e.发("user/message", 上下文("repeat-tool-reminder", "notice"));
+    e.答([文字("应返回此文本")]);
+    e.发("assistant/message", { turn: 1, step: 1, message: {
+      role: "assistant", source: { kind: "model" }, content: [文字("模型摘要")],
+    } }, 替换);
+    e.发("user/message", m, 替换);
+    e.结束();
+  };
+  await e.运行();
+  assert.deepEqual(e.领取, [true]);
+  assert.deepEqual(e.进度.答复, { text: "应返回此文本", truncated: false });
+});
+
+test("RC6-A 仅接受已定位步骤且来源为模型的 append 助手输出", async t => {
+  const 模型 = { kind: "model" };
+  for (const [step, 标记, source] of [[1, null, 模型], [1, { op: "replace", startSeq: 1, endSeq: 3 }, 模型],
+    [undefined, "append", 模型], [1, "append", undefined], [1, "append", { kind: "tool" }]]) {
+    const e = 模拟(t);
+    e.代理.followup = m => {
+      e.开始(m);
+      e.发("assistant/message", { turn: 1, step, message: { role: "assistant", source, content: [文字("不公开")] } }, 标记);
+      e.结束();
+    };
+    await e.运行();
+    assert.deepEqual(e.进度, { 已领取: true, 终态: "已完成" });
+  }
+});
+
+test("RC6-A 不把用户主动调用技能、未知注入或缺少 append 标记的输入当成宿主提醒", async t => {
+  for (const [kind, form] of [["skill-invocation", "instructions"], ["unknown", "snapshot"], ["time-context", "unknown"], ["无标记"]]) {
+    const e = 模拟(t);
+    e.代理.followup = m => {
+      e.开始(m);
+      e.发("user/message", { id: randomUUID(), role: "user", source: { kind, form } },
+        kind === "无标记" ? null : "append");
+      e.答([文字("不转交")]);
+      e.结束();
+    };
+    await assert.rejects(e.运行());
+    assert.equal(e.内核.复核(e.范围), null);
+    assert.equal(e.进度.答复, undefined);
+  }
+});
+
+for (const [原因, 终态] of [["completed", "已完成"], ["aborted", "已中断"], ["max-tokens", "失败"], ["error", "失败"]]) {
+  test("RC6-A 可靠终态不依赖答复，不回退到前一步或返回半截正文 " + 原因, async t => {
+    const e = 模拟(t);
+    e.代理.followup = m => {
+      e.开始(m);
+      e.答([文字("中间说明")]);
+      e.发("step/start", { turn: 1, step: 2 });
+      e.答([文字("末步说明"), { type: "tool-call" }], 2);
+      if (原因 !== "completed") e.答([文字("半截正文")], 2, { interrupted: 原因 === "aborted" });
+      e.结束(原因);
+    };
+    assert.equal(await e.运行(), e.内核.复核(e.范围));
+    assert.deepEqual(e.进度, { 已领取: true, 终态 });
+  });
+}
+
+for (const 故障 of ["标记失败", "混入", "同号改写", "轮次冲突", "投递异常", "刷新失败", "换代理", "收尾失锁", "宿主关闭", "领取失败"]) {
+  test("RC6-A 未能独立核实不能放行或返回答复 " + 故障, async t => {
+    const e = 模拟(t);
+    let 次数 = 0;
+    if (故障 === "标记失败") e.条件.标记 = false;
+    if (故障 === "刷新失败") e.服务.sessions.flush = async () => false;
+    e.代理.followup = m => {
+      次数++;
+      if (故障 === "领取失败") writeFileSync(join(e.路径, "claim.json"), "{}");
+      e.开始(故障 === "同号改写" ? { ...m, content: [文字("人工改写")] } : m);
+      if (故障 === "混入") e.发("user/message", { id: "人工插话", role: "user", source: { kind: "user" } });
+      if (故障 === "轮次冲突") e.发("turn/start", { turn: 2 });
+      e.答([文字("不返回")]);
+      e.结束();
+      if (故障 === "投递异常") throw new Error("投递结果不明");
+      if (故障 === "换代理") e.服务.agents.get = () => ({ ...e.代理 });
+      if (故障 === "收尾失锁") e.条件.持锁 = false;
+      if (故障 === "宿主关闭") e.关闭.abort();
+    };
+    await assert.rejects(e.运行());
+    assert.equal(次数, 故障 === "标记失败" ? 0 : 1);
+    assert.equal(e.进度.答复, undefined);
+    assert.equal(e.内核.复核(e.范围), null);
+    if (故障 === "领取失败") assert.deepEqual(e.领取, [false]);
+  });
+}
+
+test("RC6-A 撤权后只核实原任务收尾，不向已撤权方交出迟到正文", async t => {
+  const e = 模拟(t);
+  e.代理.followup = m => {
+    e.开始(m);
+    e.条件.有效 = false;
+    e.答([文字("迟到正文")]);
+    e.结束();
+  };
+  assert.equal(await e.运行(), e.内核.复核(e.范围));
+  assert.deepEqual(e.进度, { 已领取: true, 终态: "已完成" });
+});
+
+test("RC6-A 已领取到期只取消本轮，等待中断、空闲和持久化", async t => {
+  const e = 模拟(t, 400);
+  e.代理.followup = m => { e.开始(m); e.答([文字("中间说明")]); };
+  e.代理.cancel = (原因, 选项) => {
+    assert.equal(原因.kind, "hook");
+    assert.deepEqual(选项, { keepInbox: true });
+    e.操作.push("停止");
+    e.结束("aborted", 原因);
+  };
+  assert.equal(await e.运行(), e.内核.复核(e.范围));
+  assert.deepEqual(e.操作, ["标记", "刷新", "停止", "空闲", "刷新"]);
+  assert.deepEqual(e.进度, { 已领取: true, 终态: "超时" });
+});
+
+test("RC6-A 到期未领取只摘原件，保留后来的人工消息", async t => {
+  const e = 模拟(t, 400);
+  e.代理.followup = m => { e.inbox.nextTurn.push(m, { id: "人工后续" }); };
+  assert.equal(await e.运行(), e.内核.复核(e.范围));
+  assert.equal(e.内核.复核领取(e.范围), false);
+  assert.deepEqual(e.inbox.nextTurn, [{ id: "人工后续" }]);
+  assert.deepEqual(e.进度, { 终态: "未开始" });
+});
+
+test("RC6-A 到期不能摘除已改写的同 ID 消息", async t => {
+  const e = 模拟(t, 400);
+  e.代理.followup = m => { e.inbox.nextTurn.push({ ...m, content: [文字("已改写")] }); };
+  await assert.rejects(e.运行());
+  assert.equal(e.inbox.nextTurn.length, 1);
+  assert.equal(e.内核.复核(e.范围), null);
+});
+
+test("RC6-A 其他来源的中断不冒充超时操作的确认", async t => {
+  const e = 模拟(t, 400);
+  e.代理.followup = m => e.开始(m);
+  e.代理.cancel = () => {
+    e.操作.push("取消");
+    e.结束("aborted", { kind: "user" });
+  };
+  await assert.rejects(e.运行());
+  assert.equal(e.内核.复核(e.范围), null);
+  assert.deepEqual(e.操作, ["标记", "刷新", "取消"]);
+});
+
+test("RC6-A 到期遇到已撤权的任务不取消对话，保留待核查", async t => {
+  const e = 模拟(t, 400);
+  e.代理.followup = m => { e.开始(m); e.条件.有效 = false; };
+  e.代理.cancel = () => { e.操作.push("取消"); };
+  await assert.rejects(e.运行());
+  assert.equal(e.内核.复核(e.范围), null);
+  assert.deepEqual(e.操作, ["标记", "刷新"]);
+});
+
+test("RC6-A 空闲对话已有人工待办或代理仍在忙时，投递标记前停止", async t => {
+  for (const 忙 of [true, false]) {
+    const e = 模拟(t);
+    if (忙) e.代理.status = "running";
+    else e.inbox.nextStep.push({ id: "人工待办" });
+    await assert.rejects(e.运行());
+    assert.deepEqual(e.操作, []);
+    assert.deepEqual(e.领取, []);
+    assert.equal(e.内核.复核(e.范围), null);
+  }
+});

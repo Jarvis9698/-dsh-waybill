@@ -448,8 +448,8 @@ def _公开帮助对象(topic):
             "title": "派单技巧（可选）",
             "optional": True,
             "hardLimit": False,
-            "summary": "以下是可选建议，不是强制限制，不增加强制限制，也不增加字数或任务数量限制。",
-            "guidance": "获得派单授权后，建议由你保留完整计划，每次只交给 DSH 一个能独立验收的目标。带上本步必要的上下文、操作边界、验证方法和停止条件。验收后按结果和授权范围决定下一步。相关改动和测试可以同单交付；需要一起验证的改动可以合并，无需按文件数或字数硬拆。配套动态开发版可用 wait 等待已派任务。wait_elapsed 仅代表本次等待截止，沿用原申请号和任务号续等。遇到断线或失权先核查，禁止自动重派。",
+            "summary": "这些建议不增加强制限制。由双方按任务约定交付方式。",
+            "guidance": "你保留完整计划和验收责任。授权后，每次只交给 DSH 一个能独立验收的目标，写清边界、验证方法和停止条件。相关改动和测试可以同单交付，无需按文件数或字数硬拆。用 wait 等待，遇到 wait_elapsed 沿用原申请号和任务号续等。断线或失权先核查，禁止自动重派。若允许 reply，完成后按需读取本单答复，也可跳过。对话直连无需 Git，需要审查时可约定用项目已有工具核对改动。",
             "example": "本单只要求「解绑后清除旧信息，迟到的响应也不能让旧信息重新出现。补充并运行回归测试，报告结果后停止。」列表布局可以另派。",
             "optionalTip": _可选拆单建议,
             "next": "下一步：查看 help handshake 了解握手与授权边界，或运行 help 返回首页。",
@@ -878,6 +878,12 @@ _绑定编号 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]
 
 
 def _绑定输出(**字段):
+    if "text" in 字段:
+        # 答复以 UTF-8 原文交给调用方。绕开 Windows 管道默认代码页，保留 JSON 换行转义。
+        data = json.dumps(字段, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        sys.stdout.buffer.write(data + b"\n")
+        sys.stdout.buffer.flush()
+        return
     print(json.dumps(字段, separators=(",", ":")), flush=True)
 
 
@@ -887,9 +893,17 @@ def _绑定命令(raw):
     x = json.loads(raw.decode("utf-8"), object_pairs_hook=_握手读无重复对象)
     if not isinstance(x, dict) or (x.get("op") != "dispatch" and len(raw) > 512):
         raise ValueError()
-    if x.get("op") in ("dispatch", "task", "wait", "result", "evidence"):
+    if x.get("op") in ("dispatch", "task", "wait", "result", "evidence", "reply"):
         if not all(isinstance(x.get(k), str) and _绑定编号.fullmatch(x[k]) for k in ("requestId", "taskId")):
             raise ValueError()
+        if x["op"] == "reply":
+            x.setdefault("offset", 0)
+            x.setdefault("limit", 2048)
+            if (set(x) != {"op", "requestId", "taskId", "offset", "limit"}
+                    or not _交付整数(x["offset"]) or x["offset"] >= 65536
+                    or type(x["limit"]) is not int or not 4 <= x["limit"] <= 8192):
+                raise ValueError()
+            return x
         if x["op"] == "evidence":
             x.setdefault("offset", 0)
             x.setdefault("limit", 11264)
@@ -928,7 +942,7 @@ def _绑定命令(raw):
     raise ValueError()
 
 
-_交付帧 = {"result": 2048, "evidence": 16384}  # 包括 LF
+_交付帧 = {"result": 2048, "evidence": 16384, "reply": 16384}  # 包括 LF
 
 
 def _交付整数(n):
@@ -993,17 +1007,37 @@ def _交付页有效(cmd, x):
             and (offset > 0 or end < total or hashlib.sha256(data).hexdigest() == x["sha256"]))
 
 
+def _答复页(cmd, x):
+    # 线上只传无填充的 base64url。逐页核对任务、字节位置和 UTF-8 边界，不代读下一页。
+    if (set(x) != {"state", "taskId", "body", "offset", "nextOffset", "more", "truncated"}
+            or x["state"] != "completed" or x["taskId"] != cmd["taskId"]
+            or not _交付整数(x["offset"]) or x["offset"] != cmd["offset"]
+            or not _交付整数(x["nextOffset"]) or x["nextOffset"] > 65536
+            or type(x["more"]) is not bool or type(x["truncated"]) is not bool
+            or not isinstance(x["body"], str) or not re.fullmatch(r"[\w-]+", x["body"], re.ASCII)):
+        raise ValueError()
+    data = base64.urlsafe_b64decode(x["body"] + "=" * (-len(x["body"]) % 4))
+    if (base64.urlsafe_b64encode(data).decode("ascii").rstrip("=") != x["body"]
+            or len(data) > cmd["limit"] or x["nextOffset"] != x["offset"] + len(data)
+            or (x["more"] and x["nextOffset"] >= 65536)):
+        raise ValueError()
+    return dict(state="completed", taskId=x["taskId"], text=data.decode("utf-8"), offset=x["offset"],
+                nextOffset=x["nextOffset"], more=x["more"], truncated=x["truncated"])
+
+
 def _绑定结果(命令, x):
-    # 只交付固定字段，不透传远端文本、原码、凭据或内部定位。
+    # 仅显式 reply 输出该次答复。短回执不接受正文、原码、凭据或内部定位。
     if not isinstance(x, dict):
         raise ValueError()
     状态 = x.get("state")
     op = 命令["op"]
-    if x == {"state": "unavailable"} and op in ("apply", "status", "dispatch", "task", "wait", "result", "evidence"):
+    if x == {"state": "unavailable"} and op in ("apply", "status", "dispatch", "task", "wait", "result", "evidence", "reply"):
         return x
     if op in _交付帧:
         if len(json.dumps(x, separators=(",", ":")).encode()) + 1 > _交付帧[op]:
             raise ValueError()
+        if op == "reply":
+            return _答复页(命令, x)
         if op == "result" and x.get("taskId") == 命令["taskId"] and _交付摘要有效(x):
             return x
         if op == "evidence" and _交付页有效(命令, x):
@@ -1032,7 +1066,8 @@ def _绑定结果(命令, x):
             return x
         if 状态 == "pending" and set(x) == {"state", "confirmBy"} and type(x["confirmBy"]) is int and 0 < x["confirmBy"] < 2**53:
             return x
-        if 状态 == "approved" and set(x) == {"state", "actions", "expiresAt"} and x["actions"] in (["status"], ["dispatch", "status"], ["dispatch", "status", "result", "evidence"]):
+        if 状态 == "approved" and set(x) == {"state", "actions", "expiresAt"} and x["actions"] in (
+                ["status"], ["dispatch", "status"], ["dispatch", "status", "result", "evidence"], ["dispatch", "status", "reply"]):
             if type(x["expiresAt"]) is int and 0 < x["expiresAt"] < 2**53:
                 return x
     raise ValueError()
