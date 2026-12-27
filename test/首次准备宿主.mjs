@@ -1,4 +1,4 @@
-// RC.4-A 机制演练与 B 批产品接口复验。只有临时 profile 和模拟身份。
+// RC.4 机制、接口、浏览器及双包演练。只有临时 profile 和模拟身份。
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
@@ -15,6 +15,7 @@ import { 取宿主登记表, 取管理站摘要, 服务身份 } from "../lib/pan
 import { 初始化个人面板, 核对个人面板 } from "../lib/panel-reservations.js";
 
 const 场景 = process.argv[2];
+const 双包 = 场景.startsWith("D-") ? await import("./RC4解包复验.mjs") : null;
 const 浏览器演练 = 场景 === "B-浏览器" && !!process.send;
 const 页面请求 = 浏览器演练 && once(process, "message");
 const 依赖 = [process.env.DSH_RUNTIME_NODE_MODULES, process.env.DSH_NODE_MODULES,
@@ -28,7 +29,7 @@ const boot = await 加载("dsh-app-boot");
 let ctx = new Context();
 const 根 = realpathSync.native(mkdtempSync(join(tmpdir(), "wb-setup-")));
 // 单独进程模拟持久目录和临时目录分离，所有写入仍留在测试根下。
-if (场景.startsWith("B-") && 场景 !== "B-临时目录") {
+if (双包 || (场景.startsWith("B-") && 场景 !== "B-临时目录")) {
   const 临时 = join(根, "tmp");
   mkdirSync(临时);
   process.env.TEMP = process.env.TMP = process.env.TMPDIR = 临时;
@@ -54,6 +55,12 @@ async function 等到(fn, 说明) {
 const 服务 = 名 => 等到(() => ctx.get(名), 名);
 
 async function 启动服务() {
+  const 样本 = 双包 && await 双包.准备会话(ctx, 根, 加载, 服务);
+  if (!双包) await 启动替身();
+  return 启动网服(样本);
+}
+
+async function 启动替身() {
   const header = { id: "session-" + randomUUID(), cwd: join(根, "sample"), createdAt: Date.now() };
   const live = { id: header.id, header };
   const 示例 = { id: "fixture", title: "本机示例", path: header.cwd, sessionIds: [header.id], getSessionHeaders: () => [header] };
@@ -76,6 +83,9 @@ async function 启动服务() {
     list: () => 浏览器演练 ? [示例] : 场景 === "B-同项目路径" ? [{ path: home }] : [] });
   ctx.provide("workingDirectory", { get: () => 示例.path, host: () => undefined });
   await 服务("tools");
+}
+
+async function 启动网服(样本) {
   const { WebServer } = await 加载("dsh-host-webserver");
   let origin;
   for (let i = 0; ; i++) {
@@ -104,8 +114,8 @@ async function 启动服务() {
       req.headers.referer === origin + "/fixture/index.html" ? owner : undefined });
   const headers = { Origin: origin, "Sec-Fetch-Site": "same-origin", "X-Waybill-Panel": "1",
     "X-Test": key, "Content-Type": "application/json" };
-  const 请求 = (path, method = "GET") => fetch(origin + "/api/waybill/v1/" + path,
-    { headers, method, body: method === "POST" ? "{}" : undefined, redirect: "error", signal: AbortSignal.timeout(8000) });
+  const 请求 = (path, method = "GET", data = {}) => fetch(origin + "/api/waybill/v1/" + path,
+    { headers, method, body: method === "POST" ? JSON.stringify(data) : undefined, redirect: "error", signal: AbortSignal.timeout(8000) });
   const 设置 = async (op, x = {}, extra = {}) => {
     const r = await fetch(origin + "/api/waybill/v1/setup/" + op, { method: "POST", headers: { ...headers, ...extra },
       body: typeof x === "string" ? x : JSON.stringify(x), redirect: "error", signal: AbortSignal.timeout(10000) });
@@ -114,7 +124,7 @@ async function 启动服务() {
     assert.ok(!text.includes("storeId") && !text.includes("locationId") && !text.includes("stateDir") && !text.includes("coordDir"));
     return { status: r.status, ...JSON.parse(text) };
   };
-  return { 请求, key, origin, 设置, otherKey, owner };
+  return { 请求, key, origin, 设置, otherKey, owner, 样本 };
 }
 
 async function 加载宿主(缺库 = false) {
@@ -181,7 +191,8 @@ async function 演练() {
     writeFileSync(join(path, "package.json"), JSON.stringify({ name: "@deepseek-ai/" + host, type: "module", main: "index.js" }));
     writeFileSync(join(path, "index.js"), "export * from " + JSON.stringify(地址(host)));
   }
-  for (const f of ["lib", "cordis.patch.yml", "package.json"]) {
+  if (双包) 双包.装入旧包(包);
+  else for (const f of ["lib", "cordis.patch.yml", "package.json"]) {
     cpSync(fileURLToPath(new URL("../" + f, import.meta.url)), join(包, f), { recursive: true });
   }
   if (场景 === "B-多插件" || 场景 === "B-兼容变化") {
@@ -198,7 +209,7 @@ async function 演练() {
   writeFileSync(清单, manifest);
   writeFileSync(join(dir, "cordis.yml"), "[]\n");
   const 原 = [];
-  if (场景 === "清理后升级" || 场景 === "B-多插件") {
+  if (双包 || 场景 === "清理后升级" || 场景 === "B-多插件") {
     原.push({ insert: [{ id: "fixture", name: "fixture", disabled: true, config: { keep: 1 } }] });
     mkdirSync(join(home, "waybill", "coord", "locks"), { recursive: true });
     writeFileSync(join(home, "waybill", "coord", "locks", "unrelated"), "keep");
@@ -214,7 +225,7 @@ async function 演练() {
   if (场景 === "B-协调冲突") 原.push({ insert: [{ id: "old", name: 包名, disabled: true,
     config: { queueDir: join(根, "queue"), sessionId: "old", coordDir: join(根, "old-coord") } }] });
   if (场景 !== "全新" && 场景 !== "B-全新") writeFileSync(patchPath, "# fixture\n" + JSON.stringify(原));
-  const { ce, 请求, key, origin, 设置, otherKey, owner } = await 加载宿主();
+  const { ce, 请求, key, origin, 设置, otherKey, owner, 样本 } = await 加载宿主();
   assert.equal((await fetch(origin + "/api/waybill/v1/overview", { redirect: "error", signal: AbortSignal.timeout(3000) })).status, 401);
   const 表 = 取宿主登记表(ctx);
   const 条目 = () => {
@@ -251,6 +262,7 @@ async function 演练() {
     }
   }
   await 复核(手工配置 ? 原[0].config : 声明.config, 原);
+  if (双包) return 双包.演练({ 场景, 样本, 根, home, 包, patchPath, ce, 管理器, 条目, 声明, 原, 复核, 请求, origin, 设置 });
   if (场景.startsWith("B-")) {
     const fixed = join(home, "waybill", "profiles", "web");
     if (浏览器演练) {

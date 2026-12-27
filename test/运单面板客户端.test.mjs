@@ -607,6 +607,16 @@ async function 读准备说明() {
   assert.doesNotMatch(text, /reviewId|storeId|个人可信/);
 }
 
+async function 刷新并等待新总览() {
+  // 页首没有「刷新中」文案。等到下一秒再刷新，以实际渲染的新时间确认新总览已生效。
+  const 元信息 = "document.querySelector('.wb-header .wb-meta')?.textContent";
+  const 旧 = await 求值(元信息);
+  assert.match(旧, /刷新于/);
+  await 等待条件("!" + JSON.stringify(旧) + ".endsWith(new Date().toLocaleTimeString('zh-CN', { hour12: false }))");
+  await 点按钮("刷新");
+  await 等待条件(元信息 + " && " + 元信息 + " !== " + JSON.stringify(旧));
+}
+
 test("RC4-C 空态、刷新、键盘与遮罩取消均不提交，窄屏及深浅主题", async () => {
   const s = 首次样本();
   try {
@@ -618,8 +628,8 @@ test("RC4-C 空态、刷新、键盘与遮罩取消均不提交，窄屏及深�
     await 等待条件("document.querySelector('.wb-guide')");
     assert.match(await 页面文本(), /准备并继续/);
     await 点按钮("返回列表");
-    await 点按钮("刷新");
-    await 等待条件("!document.querySelector('dialog') && !document.body.innerText.includes('刷新中')");
+    await 刷新并等待新总览();
+    assert.equal(s.准备.calls.filter(([k]) => k === "status").length, 2);
     await 读准备说明();
     await 点按钮("取消");
     await 等待条件("document.activeElement === document.querySelector('.wb-empty .wb-primary')");
@@ -714,8 +724,7 @@ test("RC4-C 准备时离开页面，重新进入只核对现状，不续接旧�
   await 等待条件("document.querySelector('.wb-empty .wb-primary') && !document.querySelector('dialog')");
   assert.deepEqual(s.d.请求(), []);
   assert.equal(s.d.calls.some(([k]) => k === "overview"), true);
-  await 点按钮("刷新");
-  await 等待条件("!document.body.innerText.includes('刷新中')");
+  await 刷新并等待新总览();
   await 选项目();
   assert.deepEqual(s.d.请求(), [["list", {}]]);
   assert.deepEqual(s.准备.calls.map(([k]) => k), ["status", "preview", "confirm"]);
@@ -1531,7 +1540,7 @@ test("UI3 拒绝时不提交，失去能力关闭确认，结果不明不伪报�
   assert.equal(提交, 0);
   d.legacy = 处理;
   await 点按钮("刷新");
-  await 等待条件("document.querySelector('.wb-header button').disabled === false && !document.body.innerText.includes('刷新中')");
+  await 等待条件("!!window.__h.行('old-id')");
   await 点行标题("old-id");
   await 等待详情按钮("移除旧配置");
   await 点按钮("移除旧配置");
