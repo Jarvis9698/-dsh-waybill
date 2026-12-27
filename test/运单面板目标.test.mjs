@@ -26,7 +26,8 @@ const 加载 = 名 => import(模块地址(名));
 
 async function 环境(t, 准备, 创建 = 创建目标接入端) {
   const 根 = realpathSync.native(mkdtempSync(join(tmpdir(), "wb-target-")));
-  const worktree = join(根, "工作 树"), cwd = join(worktree, "src");
+  // 工作树的直接上级用于测试 Git 根误选，须与状态库、协调目录所在的测试根分开。
+  const worktree = join(根, "projects", "工作 树"), cwd = join(worktree, "src");
   mkdirSync(cwd, { recursive: true });
   const git = (...args) => execFileSync("git", ["-C", worktree, ...args], { windowsHide: true, stdio: "pipe" });
   git("init", "-b", "develop");
@@ -647,6 +648,9 @@ test("D09 新旧项目互不影响，工作树和分支由宿主限定，冷会�
   let { items } = await m.列出(owner);
   assert.equal(items.length, 1);
   assert.equal((await m.预览(owner, items[0].choiceId)).reason, "branch");
+  // 再往上一级会覆盖库和锁，写规则时就应拒绝，并撤销旧范围。
+  assert.equal(配置({ ...规则, worktree: dirname(dirname(worktree)) }), false);
+  assert.deepEqual((await m.列出(owner)).items, []);
   for (const [根, 原因] of [[规则.cwd, "git-unavailable"], [dirname(worktree), "worktree"]]) {
     assert.ok(配置({ ...规则, worktree: 根 }));
     const 编号 = (await m.列出(owner)).items[0].choiceId;
