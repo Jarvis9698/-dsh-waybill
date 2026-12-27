@@ -1,6 +1,6 @@
 // RC.4-A 机制演练与 B 批产品接口复验。只有临时 profile 和模拟身份。
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -15,6 +15,8 @@ import { 取宿主登记表, 取管理站摘要, 服务身份 } from "../lib/pan
 import { 初始化个人面板, 核对个人面板 } from "../lib/panel-reservations.js";
 
 const 场景 = process.argv[2];
+const 浏览器演练 = 场景 === "B-浏览器" && !!process.send;
+const 页面请求 = 浏览器演练 && once(process, "message");
 const 依赖 = [process.env.DSH_RUNTIME_NODE_MODULES, process.env.DSH_NODE_MODULES,
   join(dirname(process.execPath), "..", "dsh", "node_modules")].find(p => p && existsSync(join(p, "@deepseek-ai", "cordis")));
 const 地址 = 名 => pathToFileURL(join(依赖, "@deepseek-ai", 名, "lib/index.js")).href;
@@ -52,15 +54,27 @@ async function 等到(fn, 说明) {
 const 服务 = 名 => 等到(() => ctx.get(名), 名);
 
 async function 启动服务() {
+  const header = { id: "session-" + randomUUID(), cwd: join(根, "sample"), createdAt: Date.now() };
+  const live = { id: header.id, header };
+  const 示例 = { id: "fixture", title: "本机示例", path: header.cwd, sessionIds: [header.id], getSessionHeaders: () => [header] };
+  if (浏览器演练) {
+    mkdirSync(示例.path);
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+    const git = (...args) => execFileSync("git", ["-C", 示例.path, ...args], { env, windowsHide: true });
+    git("init", "-q", "-b", "develop");
+    git("-c", "user.name=fixture", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+      "commit", "-q", "--allow-empty", "-m", "fixture");
+  }
   ctx.provide("systemPrompt", { tools() {}, section() {}, getSectionOrder: () => 0 });
   ctx.plugin((await 加载("dsh-tools")).ToolsService);
   ctx.provide("sessionController", { resolveAgent: () => assert.fail("不允许启动模型") });
-  ctx.provide("sessions", { flush() {}, get() {} });
-  ctx.provide("sessionQuery", { listSessions: () => assert.fail("不应读取对话") });
-  ctx.provide("sessionProjections", {});
-  ctx.provide("workspaceRegistry", { archivedSessionIds: new Set(),
-    list: () => 场景 === "B-同项目路径" ? [{ path: home }] : [] });
-  ctx.provide("workingDirectory", {});
+  ctx.provide("sessions", { flush() {}, get: id => 浏览器演练 && id === live.id ? live : undefined });
+  ctx.provide("sessionQuery", { listSessions: () => 浏览器演练 ? [{ header, live: true }] : assert.fail("不应读取对话") });
+  ctx.provide("sessionProjections", { getProjections: () => ({ values: { title: "临时示例对话" } }) });
+  ctx.provide("workspaceRegistry", { archivedSessionIds: [],
+    get: id => 浏览器演练 && id === 示例.id ? 示例 : undefined,
+    list: () => 浏览器演练 ? [示例] : 场景 === "B-同项目路径" ? [{ path: home }] : [] });
+  ctx.provide("workingDirectory", { get: () => 示例.path, host: () => undefined });
   await 服务("tools");
   const { WebServer } = await 加载("dsh-host-webserver");
   let origin;
@@ -85,7 +99,9 @@ async function 启动服务() {
   const other = ctx.get("connection").createPeer({ principal: { kind: "owner" }, interactions: "answer" });
   hub.bindLogin(other, { id: randomUUID(), kind: "browser", secure: false, loginAt: Date.now() });
   auth.register({ authenticate: req => req.headers["x-test"] === key ? owner :
-    req.headers["x-test"] === otherKey ? other : undefined });
+    req.headers["x-test"] === otherKey ? other :
+    浏览器演练 && req.headers["sec-fetch-site"] === "same-origin" &&
+      req.headers.referer === origin + "/fixture/index.html" ? owner : undefined });
   const headers = { Origin: origin, "Sec-Fetch-Site": "same-origin", "X-Waybill-Panel": "1",
     "X-Test": key, "Content-Type": "application/json" };
   const 请求 = (path, method = "GET") => fetch(origin + "/api/waybill/v1/" + path,
@@ -225,6 +241,7 @@ async function 演练() {
     assert.equal(x.pluginVersion, JSON.parse(readFileSync(join(包, "package.json"), "utf8")).version);
     const 动态 = config.mode === "personal-panel";
     assert.equal(x.capabilities.dynamicBinding, 动态);
+    if (场景.startsWith("B-")) assert.equal(x.capabilities.firstSetup, 动态 ? undefined : true);
     if (动态) {
       assert.equal(x.capabilities.invitationCodes, 场景 !== "B-通道冲突");
       assert.equal(核对个人面板(config).库号, config.storeId);
@@ -236,6 +253,23 @@ async function 演练() {
   await 复核(手工配置 ? 原[0].config : 声明.config, 原);
   if (场景.startsWith("B-")) {
     const fixed = join(home, "waybill", "profiles", "web");
+    if (浏览器演练) {
+      // 静态页面由同一临时 WebServer 提供。Waybill 的 HTTP 请求均走产品路由。
+      const [html] = await 页面请求;
+      ctx.get("webServer").register({ kind: "prefix", path: "/fixture", auth: "anonymous",
+        handler(req, res) {
+          if (req.url !== "/fixture/index.html") return res.writeHead(404).end();
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(html);
+        } });
+      const 结束 = once(process, "disconnect");
+      process.send(origin);
+      await 结束;
+      const config = ce.load().profile.patches.at(-1).config;
+      assert.equal(config.mode, "personal-panel");
+      await 复核(config, [{ id, name: 包名, config }]);
+      assert.equal((await 设置("status")).state, "ready");
+      return;
+    }
     const 未动 = () => {
       assert.equal(existsSync(fixed), false);
       assert.equal(readFileSync(清单, "utf8"), manifest);
@@ -443,6 +477,15 @@ async function 演练() {
     await 复核(config, [...原, { id, name: 包名, config }]);
     assert.deepEqual(await 设置("status", { reviewId }), { status: 200, ok: true,
       state: 场景 === "B-通道冲突" ? "limited" : "ready" });
+    if (场景 === "B-全新" || 场景 === "B-断线") {
+      const { capabilities } = await (await 请求("overview")).json();
+      for (const key of ["projectScope", "targetSelection", "invitationCodes", "applicationReview", "applicationApproval"])
+        assert.equal(capabilities[key], true, key);
+      const 列表 = await (await 请求("projects/list", "POST")).json();
+      assert.equal(列表.ok, true);
+      assert.deepEqual(列表.items, []);
+      assert.ok(列表.selectBy > Date.now());
+    }
     assert.equal((await 设置("status", { reviewId }, { "X-Test": otherKey })).status, 409);
     assert.equal((await 设置("confirm", x)).status, 409);
     if (场景 === "B-多插件") {

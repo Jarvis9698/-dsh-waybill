@@ -4,7 +4,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createHash, randomBytes } from "node:crypto";
-import { spawn } from "node:child_process";
+import { fork, spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -68,7 +69,7 @@ const 假ctx = {
   },
 };
 const 处理器 = 面板.建面板处理器({ ctx: 假ctx, 包名: "dsh-waybill", 版本: 包版本,
-  管理能力: () => ({ dynamicBinding: !!状态.动态, projectScope: !!状态.动态?.projects, targetSelection: !!状态.动态?.targets,
+  管理能力: () => ({ firstSetup: !!状态.准备, dynamicBinding: !!状态.动态, projectScope: !!状态.动态?.projects, targetSelection: !!状态.动态?.targets,
     legacyRemoval: !!状态.动态?.legacy,
     invitationCodes: !!状态.动态?.invitations && !状态.动态?.仅取消, invitationCancelOnly: !!状态.动态?.仅取消,
     applicationReview: !!状态.动态?.reviews, pendingCleanup: !!状态.动态?.待核查, coordinationConflict: !!状态.动态?.协调冲突,
@@ -239,8 +240,9 @@ const 服务器 = createServer(async (req, res) => {
     if (u.pathname === "/plugin/client.js") { res.setHeader("content-type", "text/javascript; charset=utf-8"); res.end(readFileSync(join(仓库根, "lib", "client.js"), "utf8")); return; }
     if (u.pathname.indexOf("/dsh-ui-react/") === 0) { res.setHeader("content-type", "text/javascript; charset=utf-8"); res.end(readFileSync(join(uiReact目录, u.pathname.slice("/dsh-ui-react/".length)), "utf8")); return; }
     if (u.pathname.indexOf("/theme/") === 0) { res.setHeader("content-type", "text/css; charset=utf-8"); res.end(readFileSync(join(主题目录, u.pathname.slice("/theme/".length)), "utf8")); return; }
-    if (状态.动态 && /^\/api\/waybill\/v1\/(grants|projects|targets|invitations|legacy)\//.test(u.pathname)) {
-      const d = 状态.动态;
+    const setup = 状态.准备 && u.pathname.startsWith("/api/waybill/v1/setup/");
+    if (setup || (状态.动态 && /^\/api\/waybill\/v1\/(grants|projects|targets|invitations|legacy)\//.test(u.pathname))) {
+      const d = setup ? 状态.准备 : 状态.动态;
       let body = "";
       for await (const b of req) body += b;
       const op = u.pathname.split("/").at(-1);
@@ -252,7 +254,7 @@ const 服务器 = createServer(async (req, res) => {
         return;
       }
       let 响应;
-      if (["projects", "targets", "invitations", "legacy"].includes(区)) 响应 = d[区](op, JSON.parse(body));
+      if (["projects", "targets", "invitations", "legacy", "setup"].includes(区)) 响应 = d[区](op, JSON.parse(body));
       else if (op === "indicators" && typeof d.indicators === "function") 响应 = d.indicators(JSON.parse(body), d);
       else 响应 = d.respond(op);
       const [status, data, delay] = 响应;
@@ -494,6 +496,7 @@ test.after(async () => {
 
 function 重置状态(选项 = {}) {
   状态.动态 = 选项.动态;
+  状态.准备 = 选项.准备;
   状态.总览模式 = 选项.总览模式 || "normal";
   状态.详情模式 = 选项.详情模式 || "normal";
   状态.条目们 = 选项.条目们 === undefined ? [条目("waybill-a", 甲配置), 条目("waybill-b", 乙配置)] : 选项.条目们;
@@ -539,6 +542,229 @@ function 项目样本() {
   d.请求 = () => d.calls.filter(([op]) => op !== "overview").map(([op, text]) => [op, JSON.parse(text)]);
   return d;
 }
+
+function 首次样本(情况 = "正常") {
+  const d = 项目样本(), resumeId = crypto.randomUUID(), targetsId = crypto.randomUUID();
+  d.表.bound = []; d.表.pending = [];
+  d.invitations = d.reviews = true;
+  const projects = d.projects;
+  d.projects = (op, x) => {
+    if (op === "decide") return [200, { ok: true, applied: true, resumeId }];
+    if (op === "resume") return [200, { ok: true, title: d.preview.title, cwd: d.preview.cwd, targetsId,
+      rule: { ...d.preview.rule, ...(情况 === "换分支" && { branch: "other" }) }, selectBy: d.list.selectBy }];
+    const r = projects(op, x);
+    if (op === "preview") d.preview.canResume = true;
+    return r;
+  };
+  d.targets = (op, x) => {
+    if (op !== "list" || x.choiceId !== targetsId) return [409, {}];
+    d.表.targetView = crypto.randomUUID();
+    return [200, { ok: true, targetView: d.表.targetView, confirmBy: d.list.selectBy, items: [
+      { title: "试用对话", branch: "develop", sessionShort: "abcd1234", worktreeShort: "waybill",
+        choiceId: crypto.randomUUID(), blocked: null }] }];
+  };
+  const 准备 = { calls: [], setup(op, x) {
+    if (op === "preview") {
+      准备.id = crypto.randomUUID();
+      return [200, { ok: true, state: "confirm", reviewId: 准备.id, confirmBy: Date.now() + 60000 }];
+    }
+    if (op === "confirm" && x.reviewId === 准备.id && x.confirmed === true) {
+      if (情况 === "失权") return [403, {}];
+      // 浏览器可能重送未收到响应头的 POST。按产品端一次性消费语义模拟。
+      if (准备.已消费) return [409, { ok: false, reason: "setup_stale" }];
+      准备.已消费 = true;
+      if (情况 !== "待核实") 状态.动态 = d;
+      d.仅取消 = 情况 === "受限";
+      if (情况 === "重复送达") return [409, { ok: false, reason: "setup_stale" }];
+      return ["断线", "待核实"].includes(情况) ? [0] : [202, { ok: true, state: "verify" }, 情况 === "离开" ? 500 : 100];
+    }
+    if (op === "status") {
+      if (情况 === "残留") return [409, { ok: false, reason: "setup_review" }];
+      if (!x.reviewId) return [200, { ok: true, state: "available" }];
+      if (情况 === "待核实") return [503, {}];
+      if (x.reviewId === 准备.id) return [200, { ok: true, state: d.仅取消 ? "limited" : "ready" }];
+    }
+    return [400, {}];
+  } };
+  return { 准备, d, resumeId, targetsId };
+}
+
+async function 首次入口(样本) {
+  await 打开页({ 准备: 样本.准备, 条目们: [] });
+  await 等待条件("document.querySelector('.wb-empty .wb-primary')");
+  assert.match(await 页面文本(), /还没有绑定对话/);
+  assert.doesNotMatch(await 页面文本(), /只读模式|旧版文件队列/);
+  assert.equal(await 求值("document.querySelectorAll('.wb-tabs,table,.wb-header .wb-primary').length"), 0);
+  assert.deepEqual(样本.准备.calls, [["status", "{}"]]);
+}
+
+async function 读准备说明() {
+  await 点按钮("＋ 新增绑定");
+  await 等待条件("document.querySelector('dialog[open].wb-setup button.wb-primary')");
+  const text = await 页面文本();
+  assert.match(text, /首次使用 Waybill/);
+  assert.match(text, /普通模式.*同一系统账号/);
+  assert.doesNotMatch(text, /reviewId|storeId|个人可信/);
+}
+
+test("RC4-C 空态、刷新、键盘与遮罩取消均不提交，窄屏及深浅主题", async () => {
+  const s = 首次样本();
+  try {
+    const 宽 = width => 发("Emulation.setDeviceMetricsOverride", { width, height: 620, deviceScaleFactor: 1, mobile: false }, sid);
+    await 宽(714);
+    await 首次入口(s);
+    await 截图("RC4-C-empty.png");
+    await 点按钮("使用说明");
+    await 等待条件("document.querySelector('.wb-guide')");
+    assert.match(await 页面文本(), /准备并继续/);
+    await 点按钮("返回列表");
+    await 点按钮("刷新");
+    await 等待条件("!document.querySelector('dialog') && !document.body.innerText.includes('刷新中')");
+    await 读准备说明();
+    await 点按钮("取消");
+    await 等待条件("document.activeElement === document.querySelector('.wb-empty .wb-primary')");
+    await 求值("document.body.setAttribute('data-ds-dark-theme','1')");
+    await 睡(120);
+    await 截图("RC4-C-empty-dark.png");
+    await 读准备说明();
+    await 截图("RC4-C-setup-dark.png");
+    await 鼠标点击(5, 10);
+    await 等待条件("!document.querySelector('dialog')");
+    await 宽(360);
+    await 读准备说明();
+    assert.ok(await 求值("document.documentElement.scrollWidth <= innerWidth && document.querySelector('dialog').scrollWidth <= document.querySelector('dialog').clientWidth + 1"));
+    await 截图("RC4-C-setup-narrow.png");
+    for (const type of ["keyDown", "keyUp"]) await 发("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }, sid);
+    await 等待条件("!document.querySelector('dialog')");
+    assert.ok(s.准备.calls.every(([k]) => k === "status" || k === "preview"));
+    assert.equal(s.准备.calls.filter(([k]) => k === "preview").length, 3);
+    assert.deepEqual(s.d.calls, []);
+  } finally { await 发("Emulation.clearDeviceMetricsOverride", {}, sid); }
+});
+
+for (const 情况 of ["正常", "断线", "重复送达", "受限", "失权", "待核实", "换分支"]) {
+  test("RC4-C 首次准备与项目续选 · " + 情况, async () => {
+    const s = 首次样本(情况), { 准备, d } = s;
+    await 首次入口(s);
+    await 读准备说明();
+    await 求值("window.提交次数=0;const 发出=window.fetch;window.fetch=(url,...args)=>{if(url.endsWith('/setup/confirm'))window.提交次数++;return 发出(url,...args)};true");
+    await 求值("(()=>{const b=document.querySelector('.wb-setup .wb-primary');b.click();b.click()})()");
+    if (["受限", "失权", "待核实"].includes(情况)) {
+      const 提示 = { 受限: "客户端通道暂不可用", 失权: "权限不足", 待核实: "首次设置待核实" }[情况];
+      await 等待条件("document.body.innerText.includes(" + JSON.stringify(提示) + ")", 7000);
+      assert.deepEqual(d.请求(), []);
+      if (情况 === "待核实") assert.equal(准备.calls.filter(([k]) => k === "status").length, 5);
+      if (情况 === "失权") assert.doesNotMatch(await 页面文本(), /还没有绑定对话|首次使用|准备并继续/);
+    } else {
+      await 等待条件("document.querySelector('.wb-projects button')");
+      assert.deepEqual(准备.calls.at(-1), ["status", JSON.stringify({ reviewId: 准备.id })]);
+      assert.deepEqual(d.请求(), [["list", {}]]);
+      await 点按钮("取消");
+      await 等待条件("!document.querySelector('dialog')");
+      await 选项目();
+      assert.match(await 页面文本(), /此权限不能派单/);
+      await 点按钮("预览范围");
+      await 等待条件("!!window.__h.找弹窗('核对项目范围')");
+      await 点按钮("确认项目范围");
+      await 等待条件(情况 === "换分支" ? "document.body.innerText.includes('项目或权限已变化')" :
+        "document.querySelector('.wb-targets button')");
+      assert.deepEqual(d.请求(), [["list", {}], ["list", {}],
+        ["preview", { choiceId: d.list.items[0].choiceId, mode: "status", hours: 1 }],
+        ["decide", { reviewId: d.preview.reviewId, decision: "approve", continueToTargets: true }],
+        ["resume", { resumeId: s.resumeId }],
+        ...情况 === "换分支" ? [] : [["targets/list", { choiceId: s.targetsId }]]]);
+      if (情况 === "正常") {
+        assert.match(await 页面文本(), /试用对话/);
+        await 点按钮("重选项目");
+        await 等待条件("!!window.__h.找弹窗('新增绑定 · 选择项目')");
+      }
+    }
+    assert.equal(准备.calls.filter(([k]) => k === "preview").length, 1);
+    assert.equal(await 求值("window.提交次数"), 1);
+    const 送达 = 准备.calls.filter(([k]) => k === "confirm");
+    assert.ok(送达.length >= 1);
+    if (!["断线", "待核实"].includes(情况)) assert.equal(送达.length, 1);
+    assert.deepEqual([...new Set(送达.map(([, body]) => body))], [JSON.stringify({ reviewId: 准备.id, confirmed: true })]);
+    assert.deepEqual(异常们, []);
+  });
+}
+
+test("RC4-C 既有准备记录冲突不显示空列表，重新检查仅查状态", async () => {
+  const { 准备 } = 首次样本("残留");
+  await 打开页({ 准备, 条目们: [] });
+  await 等待条件("document.body.innerText.includes('首次设置待核实')");
+  assert.doesNotMatch(await 页面文本(), /还没有绑定对话|＋ 新增绑定/);
+  await 点按钮("重新检查");
+  await 睡(150);
+  assert.deepEqual(准备.calls, [["status", "{}"], ["status", "{}"]]);
+});
+
+test("RC4-C 准备时离开页面，重新进入只核对现状，不续接旧向导或重建", async () => {
+  const s = 首次样本("离开");
+  await 首次入口(s);
+  await 读准备说明();
+  await 点按钮("准备并继续");
+  await 等待条件("document.body.innerText.includes('正在准备本机数据')");
+  for (let i = 0; i < 30 && !s.准备.已消费; i++) await 睡(10);
+  assert.ok(s.准备.已消费);
+  await 求值("Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});document.dispatchEvent(new Event('visibilitychange'))");
+  await 睡(550);
+  assert.equal(状态.动态, s.d);
+  await 求值("delete document.visibilityState;document.dispatchEvent(new Event('visibilitychange'))");
+  await 等待条件("document.querySelector('.wb-empty .wb-primary') && !document.querySelector('dialog')");
+  assert.deepEqual(s.d.请求(), []);
+  assert.equal(s.d.calls.some(([k]) => k === "overview"), true);
+  await 点按钮("刷新");
+  await 等待条件("!document.body.innerText.includes('刷新中')");
+  await 选项目();
+  assert.deepEqual(s.d.请求(), [["list", {}]]);
+  assert.deepEqual(s.准备.calls.map(([k]) => k), ["status", "preview", "confirm"]);
+});
+
+test("RC4-C 真实浏览器直连临时宿主，原端口热重组后连续选择并重新进入", { timeout: 60000 }, async () => {
+  const { NODE_TEST_CONTEXT, ...env } = process.env;
+  const 子 = fork(join(此处, "首次准备宿主.mjs"), ["B-浏览器"], {
+    execArgv: ["--expose-internals"], env, windowsHide: true, timeout: 50000 });
+  const 已退出 = once(子, "exit");
+  try {
+    const 就绪 = once(子, "message");
+    子.send(页面.replaceAll("href='/", "href='" + 起源 + "/").replaceAll("src='/", "src='" + 起源 + "/"));
+    const [origin] = await Promise.race([就绪, 已退出]);
+    assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
+    const url = origin + "/fixture/index.html";
+    await 发("Page.navigate", { url }, sid);
+    await 等待条件("location.href===" + JSON.stringify(url) + " && document.querySelector('.wb-empty .wb-primary')");
+    await 读准备说明();
+    await 点按钮("准备并继续");
+    await 等待条件("document.querySelector('.wb-projects button')", 12000, "新入口的项目列表");
+    await 求值("document.querySelector('.wb-projects button').click()");
+    await 等待条件("!!window.__h.找弹窗('设置项目权限')");
+    await 点按钮("预览范围");
+    await 等待条件("!!window.__h.找弹窗('核对项目范围')");
+    await 点按钮("确认项目范围");
+    await 等待条件("!!window.__h.找弹窗('选择 DSH 对话')");
+    assert.match(await 页面文本(), /临时示例对话/);
+    assert.equal(await 求值("document.querySelectorAll('.wb-targets button:enabled').length"), 1);
+    await 求值("document.querySelector('.wb-targets button').click()");
+    await 等待条件("!!window.__h.找弹窗('绑定预览')");
+    assert.match(await 页面文本(), /生成绑定码/);
+    await 点按钮("关闭");
+    await 等待条件("!document.querySelector('dialog')");
+    await 求值("window.__rc4旧页=true");
+    await 发("Page.reload", {}, sid);
+    await 等待条件("!window.__rc4旧页 && document.querySelector('.wb-empty .wb-primary') && !document.querySelector('dialog')");
+    await 点按钮("＋ 新增绑定");
+    await 等待条件("document.querySelector('.wb-projects button')");
+    assert.match(await 页面文本(), /已有范围/);
+    assert.equal(await 求值("location.href"), url);
+    assert.deepEqual(await 求值("window.__unhandled"), []);
+  } finally {
+    await 发("Page.navigate", { url: "about:blank" }, sid);
+    if (子.connected) 子.disconnect();
+    await 已退出;
+  }
+  assert.equal(子.exitCode, 0);
+});
 
 async function 选项目(i = 0) {
   await 点按钮("＋ 新增绑定");
@@ -1453,7 +1679,7 @@ test("D1 隐藏收起确认，回来重新核实，失去动态入口时只显�
   await 等待条件("!!window.__h.找弹窗('确认解绑')");
   状态.动态 = null;
   await 点按钮("刷新");
-  await 等待条件("!document.querySelector('dialog') && document.querySelector('.wb-root').innerText.includes('只读模式：动态绑定尚未启用')");
+  await 等待条件("!document.querySelector('dialog') && document.querySelector('.wb-root').innerText.includes('尚未启用动态绑定')");
   assert.ok(!(await 页面文本()).includes("更新标题"));
   assert.doesNotMatch(await 页面文本(), /更新标题|发布前检查/);
   assert.match(await 求值("document.querySelector('details.wb-legacy summary').innerText"), /旧版文件队列配置（2）/);
@@ -1506,10 +1732,11 @@ test("C1 UI-1 精简主页面：页头、只读空态、底部旧版折叠区与
   await 等待列表();
   const 文本 = await 页面文本();
   assert.ok(文本.includes("v" + 包版本), "应弱化显示版本号");
-  assert.ok(文本.includes("只读模式：动态绑定尚未启用"), "只读模式应明确提示");
+  assert.match(文本, /当前入口不支持首次设置/);
+  assert.doesNotMatch(文本, /只读模式|还没有绑定对话/);
   assert.ok(!文本.includes("设置 / Waybill 运单") && !文本.includes("选择 DSH 对话，授权外部智能体调用"), "不得保留重复面包屑和功能介绍");
   assert.equal(await 求值("[...document.querySelectorAll('.wb-root button')].some(function(b){return b.textContent.includes('新增绑定');})"), false, "只读模式隐藏新增绑定按钮");
-  assert.deepEqual(await 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('.wb-tabs .wb-count')).map(function(x){return x.textContent.trim();}))"), ["0", "0", "0"], "旧版配置不计入全部/已绑定/待绑定");
+  assert.equal(await 求值("document.querySelectorAll('.wb-tabs,.wb-count').length"), 0, "无绑定时隐藏计数和筛选");
   assert.equal(await 求值("!!document.querySelector('details.wb-legacy')"), true, "旧版配置应单独放在折叠区");
   assert.equal(await 求值("document.querySelector('details.wb-legacy').open"), false, "旧版配置默认收起");
   assert.match(await 求值("document.querySelector('details.wb-legacy summary').textContent"), /旧版文件队列配置（2）/);
@@ -1567,8 +1794,7 @@ const 公开握手文案 = "请只检查 Waybill，使用已核准的本机 Pyth
 test("C3 使用说明：教程文案、握手指令与文档一致、复制不发起握手、返回列表保留状态", async () => {
   await 打开页();
   await 等待列表();
-  // 先切到「已绑定」筛选验证返回列表不改状态
-  await 求值("Array.from(document.querySelectorAll('.wb-tabs button')).find(function(b){return b.textContent.indexOf('已绑定')>=0}).click(); true");
+  assert.equal(await 求值("document.querySelector('.wb-tabs')"), null);
   await 等待条件("document.querySelector('.wb-empty') && document.querySelector('.wb-empty').innerText.includes('尚未启用动态绑定')", 3000);
   await 点按钮("使用说明", "document.querySelector('.wb-root')");
   await 等待条件("!!window.__h.找弹窗('使用说明')", 3000, "使用说明弹窗");
@@ -1599,8 +1825,7 @@ test("C3 使用说明：教程文案、握手指令与文档一致、复制不�
   await 等待条件("window.__h.找弹窗('使用说明') === null", 3000, "Esc 关闭说明");
   await 睡(80);
   assert.equal(await 求值("window.__h.活动文本()"), "使用说明");
-  // 返回列表不破坏筛选状态
-  assert.ok((await 页面文本()).includes("尚未启用动态绑定"), "返回列表后保留原筛选状态");
+  assert.ok((await 页面文本()).includes("尚未启用动态绑定"), "返回列表后保留入口诊断");
   assert.equal(异常们.length, 0);
 });
 
@@ -1683,7 +1908,7 @@ test("C5 旧版详情、配置查看、复制接入信息、旧版说明与只�
   await 等待条件("window.__h.找弹窗('旧版文件队列') === null", 3000);
   // 只读模式隐藏新增绑定入口并明确提示
   assert.equal(await 求值("[...document.querySelectorAll('.wb-root button')].some(function(b){return b.textContent.includes('新增绑定');})"), false);
-  assert.ok((await 页面文本()).includes("只读模式：动态绑定尚未启用"));
+  assert.match(await 页面文本(), /当前入口不支持首次设置/);
   assert.equal(异常们.length, 0);
 });
 
@@ -2856,7 +3081,7 @@ test("D5.2 主动打开申请：轮询不自动打开，展示核对信息，关
     const reviewId = d.状态.reviewId;
     const 文本 = await 求值("document.querySelector('dialog').innerText");
     for (const 词 of [d.复核.clientName, d.复核.clientId, "客户端级", d.申请.title, d.申请.sessionShort,
-      d.复核.worktree, d.申请.branch, "派单、查询任务状态", "动态提问", "始终禁止", "个人可信",
+      d.复核.worktree, d.申请.branch, "派单、查询任务状态", "动态提问", "始终禁止", "普通模式", "同一系统账号",
       "确认期限", "授权期限", "关闭", "拒绝", "确认绑定"]) assert.ok(文本.includes(词), 词);
     const 网页 = await 求值("document.querySelector('dialog').innerHTML");
     assert.ok(!网页.includes(reviewId) && !网页.includes(reviewChoice) && !网页.includes(d.申请.applicationView));
@@ -3644,9 +3869,9 @@ test("UI2 精简主页面：停用旧配置、空态、正常动态与混合态�
     await 打开页({ 条目们: [停用] });
     await 等待列表();
     const 旧文本 = await 页面文本();
-    assert.ok(旧文本.includes("只读模式：动态绑定尚未启用"));
+    assert.match(旧文本, /当前入口不支持首次设置/);
     assert.ok(!旧文本.includes("需要处理"));
-    assert.deepEqual(await 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('.wb-tabs .wb-count')).map(function(x){return x.textContent.trim();}))"), ["0", "0", "0"]);
+    assert.equal(await 求值("document.querySelectorAll('.wb-tabs,.wb-count').length"), 0);
     assert.equal(await 求值("document.querySelector('details.wb-legacy').open"), false);
     assert.equal(await 求值("document.querySelectorAll('.wb-header button').length"), 2, "只读页头仅保留刷新与使用说明");
     assert.equal(await 求值("[...document.querySelectorAll('.wb-header button')].some(function(b){return b.textContent.includes('新增绑定');})"), false);
@@ -3682,7 +3907,7 @@ test("UI2 精简主页面：停用旧配置、空态、正常动态与混合态�
     await 打开页({ 条目们: [] });
     await 等待条件("document.querySelector('.wb-empty') && document.querySelector('.wb-empty').innerText.includes('尚未启用动态绑定')", 4000);
     assert.equal(await 求值("!!document.querySelector('details.wb-legacy')"), false);
-    assert.ok((await 页面文本()).includes("当前为只读模式，暂无绑定。"));
+    assert.match(await 页面文本(), /当前入口不支持首次设置/);
     图.空列表 = await 截图("UI2-empty-690-light.png");
     // 3) 只有四列，点击行进入详情，再单独确认授权变更。
     const 动态 = 换绑样本();

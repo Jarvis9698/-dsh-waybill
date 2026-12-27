@@ -2441,6 +2441,67 @@ async function 对话站环境(t) {
   return { ...e, 目标, 授权项目, 列对话, 选对话 };
 }
 
+async function 续选环境(t) {
+  const e = await 对话站环境(t);
+  const 页 = await e.预览("status");
+  assert.equal(页.canResume, true);
+  const 确认 = { reviewId: 页.reviewId, decision: "approve", continueToTargets: true };
+  assert.equal((await e.请求("decide", { ...确认, decision: "reject" })).status, 400);
+  const { data } = await e.请求("decide", 确认);
+  assert.ok(data.applied && data.resumeId && data.resumeId !== 页.reviewId);
+  assert.equal((await e.请求("decide", 确认)).status, 409);
+  const 续选 = () => e.请求("resume", { resumeId: data.resumeId });
+  return { ...e, 页, 续选, resumeId: data.resumeId };
+}
+
+test("RC4-C 连续选择限原登录一次，沿用原期限，重新生成对话选择页", async t => {
+  const e = await 续选环境(t);
+  e.切换(e.登入());
+  assert.equal((await e.续选()).status, 409);
+  e.切换(e.owner);
+  assert.equal((await e.请求("resume", { resumeId: e.resumeId, cwd: e.cwd })).status, 400);
+  const r = await Promise.all([e.续选(), e.续选()]);
+  assert.deepEqual(r.map(x => x.status).sort(), [200, 409]);
+  const x = r.find(x => x.status === 200).data;
+  assert.equal(x.selectBy, e.页.confirmBy);
+  assert.deepEqual(x.rule, e.页.rule);
+  assert.equal(x.cwd, e.cwd);
+  assert.notEqual(x.targetsId, e.resumeId);
+  assert.equal((await e.目标("list", { choiceId: e.resumeId })).status, 409);
+  const 页 = await e.目标("list", { choiceId: x.targetsId });
+  assert.equal(页.data.confirmBy, x.selectBy);
+  assert.ok(页.data.items.length);
+  assert.equal(e.宿主.占用目标().size, 0);
+});
+
+for (const 情况 of ["重选", "超时", "切换分支", "重复项目", "入口替换"]) {
+  test("RC4-C 续选拒绝" + 情况 + "，不能复用或续期", async t => {
+    const e = await 续选环境(t);
+    let 还原 = () => {};
+    if (情况 === "重选") await e.列表();
+    if (情况 === "超时") {
+      const now = performance.now.bind(performance);
+      const m = t.mock.method(performance, "now", () => now() + 31000);
+      还原 = () => m.mock.restore();
+    }
+    if (情况 === "切换分支") {
+      e.git("switch", "-c", "other");
+      还原 = () => e.git("switch", "develop");
+    }
+    if (情况 === "重复项目") {
+      const reg = e.ctx.get("workspaceRegistry");
+      const items = [...reg.list()];
+      const m = t.mock.method(reg, "list", () => [...items, items.find(p => p.path === e.cwd)]);
+      还原 = () => m.mock.restore();
+    }
+    if (情况 === "入口替换") { e.撤(); e.挂载(); }
+    try { assert.equal((await e.续选()).status, 409); } finally { 还原(); }
+    assert.equal((await e.续选()).status, 409);
+    assert.deepEqual((await e.列表()).rule, e.页.rule);
+    assert.equal(e.宿主.占用目标().size, 0);
+  });
+}
+
 test("D16 获准项目列出和预览，完整标识与许可留在宿主，不发码或绑定", async t => {
   const { a, 项目, 目标, 列表, 预览, 授权项目, 列对话, 选对话, m, owner, 宿主, worktree, cwd } = await 对话站环境(t);
   const 无权 = await 列表();
