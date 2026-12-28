@@ -5,7 +5,6 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
 export function 默认轮次根目录() {
-  if (process.env.DSH_WAYBILL_TEST_ROOT) return resolve(process.env.DSH_WAYBILL_TEST_ROOT);
   const 本地 = process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
   return resolve(join(本地, "dsh-waybill-test"));
 }
@@ -43,7 +42,7 @@ export function 创建测试轮次(选项 = {}) {
     夹具目录, 夹具子目录, 显式截图目录, 确认已回收,
     监督配置() {
       return {
-        rootDir: 根目录, roundId, fixtureDirs: 夹具子目录,
+        host: 选项.根目录 === undefined, rootDir: 根目录, roundId, fixtureDirs: 夹具子目录,
         explicitScreenshotDir: 显式截图目录,
       };
     },

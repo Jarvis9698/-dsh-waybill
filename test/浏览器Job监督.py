@@ -10,6 +10,7 @@ import msvcrt
 import os
 import re
 import stat
+import shutil
 import subprocess
 import sys
 import time
@@ -158,7 +159,7 @@ def 读取父消息(缓冲):
     return False, 动作
 
 
-def 活动进程数(job):
+def 作业统计(job):
     if not job:
         return None
     info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
@@ -166,7 +167,12 @@ def 活动进程数(job):
         job, JobObjectBasicAccountingInformation, ctypes.byref(info), ctypes.sizeof(info), None)
     if not ok:
         return None
-    return int(info.ActiveProcesses)
+    return info
+
+
+def 活动进程数(job):
+    info = 作业统计(job)
+    return None if info is None else int(info.ActiveProcesses)
 
 
 def 等待归零(job, 超时秒):
@@ -254,6 +260,32 @@ def 普通文件身份(路径, 期望=None):
 def 安全子目录名(名):
     return (isinstance(名, str) and 名 not in ("", ".", "..") and
             "/" not in 名 and "\\" not in 名 and ":" not in 名 and "\x00" not in 名)
+
+
+def 核对资源(根, 显式):
+    # MEMORYSTATUSEX 的第一个 DWORD 是结构体大小，第二个是负载，随后为七个 DWORDLONG。
+    数据 = (ctypes.c_uint64 * 8)()
+    数据[0] = ctypes.sizeof(数据)
+    if not KERNEL32.GlobalMemoryStatusEx(ctypes.byref(数据)):
+        raise 轮次永久错误("无法核实可用内存")
+    if 数据[2] < 2 * 1024**3:
+        raise 轮次永久错误("可用物理内存不足 2 GiB，暂停浏览器测试")
+    for p in (根, 显式, os.getenv("TEMP"), os.getenv("TMP")):
+        if p and shutil.disk_usage(os.path.dirname(p)).free < 3 * 1024**3:
+            raise 轮次永久错误("测试卷可用空间不足 3 GiB，暂停浏览器测试")
+
+
+def 核对本机轮次(配置, 参数):
+    本地 = ctypes.create_unicode_buffer(260)
+    if ctypes.WinDLL("shell32").SHGetFolderPathW(None, 0x1c, None, 0, 本地) != 0 or not 本地.value:
+        raise 轮次永久错误("无法确认当前用户的本地目录")
+    根 = 配置["root"]
+    if os.path.normcase(根) != os.path.normcase(os.path.join(本地.value, "dsh-waybill-test")):
+        raise 轮次永久错误("真实浏览器必须使用当前用户统一的测试根目录")
+    profile = os.path.join(根, "active", "round-" + 配置["roundId"], "profile")
+    if [x for x in 参数 if x.lower().startswith("--user-data-dir")] != ["--user-data-dir=" + profile]:
+        raise 轮次永久错误("浏览器数据目录必须与本轮一致")
+    核对资源(根, 配置["explicit"])
 
 
 def 解析轮次配置(原始):
@@ -522,10 +554,17 @@ def 主流程():
     if 原始轮次配置 is not None:
         try:
             轮次配置 = 解析轮次配置(原始轮次配置)
+            if 原始轮次配置.get("host") is True:
+                核对本机轮次(轮次配置, 参数)
+            elif any(x.lower().startswith("--user-data-dir") for x in 参数):
+                raise 轮次永久错误("真实浏览器不能使用替身目录")
         except Exception as 错误:
             发凭证(token, {"event": "protection-error", "reason": "轮次保护失败：" + str(错误)})
             return 3
 
+    elif any(x.lower().startswith("--user-data-dir") for x in 参数):
+        发凭证(token, {"event": "protection-error", "reason": "缺少轮次保护"})
+        return 3
     故障注入 = os.environ.get("WBJOB_TEST_FAIL", "")
     if 故障注入 == "crash":
         return 6
@@ -558,11 +597,20 @@ def 主流程():
             发凭证(token, {"event": 动作, "active": 0, "reason": 原因})
             return {"aborted": 4, "error": 5, "protection-error": 3}[动作]
         助手码 = helper.wait(timeout=1)
-        return 发成功凭证(token, 助手码, 故障注入, 轮次状态, {动作: True} if 强制 else None)
+        统计 = 作业统计(job)
+        if 统计 is None or 统计.ActiveProcesses:
+            发凭证(token, {"event": "error", "reason": "无法复核作业统计"})
+            return 5
+        附加 = {"total": int(统计.TotalProcesses)}
+        if 强制:
+            附加[动作] = True
+        return 发成功凭证(token, 助手码, 故障注入, 轮次状态, 附加)
 
     try:
         限制 = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        限制.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
+        限制.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        限制.BasicLimitInformation.ActiveProcessLimit = 32
         if not KERNEL32.SetInformationJobObject(
                 job, JobObjectExtendedLimitInformation, ctypes.byref(限制), ctypes.sizeof(限制)):
             raise OSError("设置 KILL_ON_JOB_CLOSE 失败：" + 错误文本())
@@ -586,7 +634,10 @@ def 主流程():
         helper.stdin.close()
         已启动 = True
         等待宽限至 = None
+        最迟结束 = time.monotonic() + 12 * 60
         while True:
+            if time.monotonic() >= 最迟结束:
+                return 收尾("error", "单轮超过 12 分钟，已停止本作业", 强制=True)
             断开, 新动作 = 读取父消息(标准输入缓冲)
             动作 = 预读动作 + 新动作
             预读动作 = []

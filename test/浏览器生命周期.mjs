@@ -1,12 +1,10 @@
 // 浏览器测试生命周期：创建即受管、限时启动/连接/CDP、优先 Browser.close 收尾。
-// 仅服务测试。进程树保护通过注入端口预留，本模块不按 PID 或系统进程名终止其它进程。
-import { spawn as 默认spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+// 仅服务测试。使用注入的进程树保护，本模块不按 PID 或系统进程名终止其它进程。
+
 
 const 默认浏览器参数 = (目录) => [
   "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+  "--disable-background-networking", "--disable-sync", "--disable-component-update",
   "--disable-extensions", "--hide-scrollbars", "--remote-debugging-port=0",
   "--user-data-dir=" + 目录, "about:blank",
 ];
@@ -25,10 +23,11 @@ function 移除监听(目标, 事件, 处理) {
 }
 
 export function 创建浏览器生命周期(选项 = {}) {
-  const spawn进程 = 选项.spawn ?? 默认spawn;
+  const { spawn: spawn进程, 建目录, 删目录 } = 选项;
+  if (![spawn进程, 建目录, 删目录].every(fn => typeof fn === "function")) {
+    throw new Error("必须提供受保护的启动及轮次目录管理接口");
+  }
   const WebSocket构造 = 选项.WebSocket ?? globalThis.WebSocket;
-  const 建目录 = 选项.建目录 ?? (() => mkdtempSync(join(tmpdir(), "wb-edge-profile-")));
-  const 删目录 = 选项.删目录 ?? ((目录) => rmSync(目录, { recursive: true, force: true }));
   const 构造参数 = 选项.参数 ?? 默认浏览器参数;
   const 进程树 = 选项.进程树 ?? { 接管() { return undefined; }, 释放() {} };
   const 强制结束 = 选项.强制结束 ?? ((子进程) => 子进程.kill());

@@ -1,12 +1,12 @@
 // 测试01.3 独立点名验证：自建独立临时根 + 无害短命替身，不启动浏览器/不导入原面板测试。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { 创建作业防护启动器 } from "./浏览器作业防护.mjs";
 import { 创建测试轮次 } from "./测试轮次目录.mjs";
 import { 创建浏览器生命周期 } from "./浏览器生命周期.mjs";
@@ -451,4 +451,65 @@ test("01.3 无法确认作业归零时保留本轮并阻止下次启动", async 
   } finally {
     清理根(根);
   }
+});
+
+test("01.4 独立副本共享同一轮次锁，竞争失败不启动目标、不打断持有者", async () => {
+  const 根 = 新建根();
+  const 副本 = join(根, "copy");
+  const 轮次 = 创建测试轮次({ 根目录: 根 });
+  const 首 = 创建作业防护启动器({ 轮次 });
+  const 子 = 首.spawn(Python, ["-I", "-B", 无害替身, "--sleep", "5", "--run", "holder"]);
+  const 持有者 = 首.进程树.接管(子);
+  const 关闭 = 等关闭(子);
+  try {
+    await 监看进程(子).等(s => 解析行(s)?.run === "holder");
+    mkdirSync(副本);
+    for (const 文件 of ["浏览器作业防护.mjs", "浏览器Job监督.py", "浏览器Job助手.py", "测试轮次目录.mjs"]) {
+      copyFileSync(join(此处, 文件), join(副本, 文件));
+    }
+    const 另 = await import(pathToFileURL(join(副本, "浏览器作业防护.mjs")));
+    const 目录 = await import(pathToFileURL(join(副本, "测试轮次目录.mjs")));
+    const 后 = 另.创建作业防护启动器({ 轮次: 目录.创建测试轮次({ 根目录: 根 }) });
+    const 候 = 后.spawn(Python, ["-I", "-B", 无害替身, "--marker", "blocked"]);
+    const 竞争者 = 后.进程树.接管(候);
+    const 监听 = 监看进程(候);
+    await 等关闭(候);
+    await assert.rejects(后.进程树.释放(竞争者), /active 目录已存在/);
+    assert.ok(!监听.行们.some(s => 解析行(s)?.event === "marker"));
+    assert.equal(子.exitCode, null);
+    assert.ok(存在(轮次.配置目录));
+  } finally {
+    首.请求收尾(子);
+    await 关闭;
+    await 首.进程树.释放(持有者);
+    清理根(根);
+  }
+});
+
+test("01.4 预检拒绝内存、空间不足或信息不可用，不依赖测试进程的临时目录", () => {
+  assert.throws(() => 创建浏览器生命周期(), /受保护/);
+  const r = spawnSync(Python, ["-I", "-B", "-X", "utf8", "-", join(此处, "浏览器Job监督.py")], {
+    input: `import runpy,sys,os,types
+m = runpy.run_path(sys.argv[1])
+check=m["核对资源"]
+class 模拟:
+    def GlobalMemoryStatusEx(self, p):
+        p._obj[2]=memory
+        return ok
+check.__globals__["KERNEL32"]=模拟()
+check.__globals__["shutil"]=types.SimpleNamespace(disk_usage=lambda p: types.SimpleNamespace(free=disk))
+G=1024**3
+for memory,disk,ok,reason in [(G,5*G,1,"内存不足"),(4*G,G,1,"空间不足"),(5*G,6*G,0,"无法核实"),(2*G,3*G,1,None)]:
+    try:
+        check(os.getcwd(),None)
+        assert reason is None
+    except m["轮次永久错误"] as error:
+        assert reason and reason in str(error)
+try:
+    m["核对本机轮次"]({"root":os.getcwd(),"roundId":"1234","explicit":None},[])
+    raise AssertionError()
+except m["轮次永久错误"]:
+    pass
+`, encoding: "utf8", windowsHide: true, timeout: 5000 });
+  assert.equal(r.status, 0, r.stderr);
 });

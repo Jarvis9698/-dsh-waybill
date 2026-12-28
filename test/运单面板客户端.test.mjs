@@ -391,6 +391,16 @@ try {
     sid = 附.sessionId;
     await 发("Page.enable", {}, sid);
     await 发("Runtime.enable", {}, sid);
+    // 每个新文档独立保存测试复制内容。不给浏览器系统剪贴板权限，同时截断备用复制。
+    await 发("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+      let text = "";
+      document.execCommand = () => false;
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+        readText: async () => text,
+        writeText: async value => { text = String(value); }
+      } });
+      window.__wbTestClipboard = navigator.clipboard;
+    })();` }, sid);
     await 作业防护.准备夹具(信息.子);
     截图目录 = 轮次.截图目录;
     console.log("SCREENSHOT_DIR=" + 截图目录);
@@ -405,7 +415,7 @@ try {
 }
 test.before(async () => {
   起源 = await 启动测试页面(服务器, url => 发("Page.navigate", { url }, sid));
-  try { await 发("Browser.grantPermissions", { origin: 起源, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] }); } catch (e) {}
+  await 等待条件("!!window.__wbTestClipboard && window.__wbTestClipboard === navigator.clipboard", 5000, "内存剪贴板就绪");
 });
 
 async function 求值(表达式, 选项 = {}) {
@@ -464,7 +474,7 @@ async function 鼠标点击(x, y) {
     await 发("Input.dispatchMouseEvent", { type, button: "left", clickCount: 1, x, y }, sid);
   }
 }
-async function 读剪贴板() { return String(await 求值("navigator.clipboard.readText()", { userGesture: true })).replace(/\r\n/g, "\n"); }
+async function 读剪贴板() { return String(await 求值("window.__wbTestClipboard.readText()", { userGesture: true })).replace(/\r\n/g, "\n"); }
 async function 安装模拟剪贴板() {
   const 成 = await 求值("(function(){ window.__clip={ writes:[], resolves:[], rejects:[], execs:[] }; Object.defineProperty(navigator, 'clipboard', { configurable:true, value:{ writeText:function(t){ window.__clip.writes.push(String(t)); return new Promise(function(resolve,reject){ window.__clip.resolves.push(resolve); window.__clip.rejects.push(reject); }); } } }); document.execCommand=function(cmd){ window.__clip.execs.push(String(cmd)); return false; }; return true; })()");
   assert.equal(成, true);
