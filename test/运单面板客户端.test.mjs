@@ -1540,6 +1540,70 @@ test("派单03 直选默认不限时，预览设限，详情与审批改期独�
   assert.deepEqual(异常们, []);
 });
 
+test("接入02 公开邀请可整行核对并取消或拒绝，外点、重开和旧码操作互不干扰", async () => {
+  const d = 直选样本();
+  const 行 = 待审 => ({ title: "资料整理", sessionShort: "#aabb000011", deadline: Date.now() + 280000,
+    hasApplication: 待审, targetAvailable: true, publicView: crypto.randomUUID(), publicAction: crypto.randomUUID(),
+    ...(待审 && { program: "codex", clientId: crypto.randomUUID(), comparison: "004237" }) });
+  const open = 行(false), pending = 行(true);
+  d.表.pending = [open];
+  d.sessions = () => {
+    const [row] = d.表.pending;
+    d.表.pending = [];
+    return [200, { ok: true, status: row.hasApplication ? "rejected" : "cancelled" }];
+  };
+  async function 详情() {
+    await 等待条件("document.querySelector('tr[data-binding-status=pending] button.wb-title-btn')");
+    await 求值("document.querySelector('tr[data-binding-status=pending] td:nth-child(3)').click()");
+    await 等待条件("!!window.__h.找弹窗('待绑定详情')");
+    assert.doesNotMatch(await 求值("document.querySelector('dialog[open]').innerText"), /重新生成|确认绑定|取消绑定码/);
+  }
+  await 打开页({ 动态: d, 条目们: [] });
+  await 详情();
+  await 点按钮("取消邀请");
+  await 外点关闭();
+  assert.deepEqual(d.请求(), []);
+  await 详情();
+  await 点按钮("取消邀请");
+  await 点按钮("确认取消");
+  await 等待条件("document.body.innerText.includes('已取消邀请')");
+  d.表.pending = [pending];
+  await 点按钮("刷新");
+  await 详情();
+  await 核对直选弹窗("Codex", pending.clientId, "004237", "确认期限", "拒绝申请");
+  await 点按钮("拒绝申请");
+  await 点按钮("返回");
+  await 点按钮("拒绝申请");
+  await 点按钮("确认拒绝");
+  await 等待条件("document.body.innerText.includes('已拒绝申请')");
+  assert.deepEqual(d.请求(), [
+    ["sessions/dismiss", { actionId: open.publicAction, decision: "cancel" }],
+    ["sessions/dismiss", { actionId: pending.publicAction, decision: "reject" }]
+  ]);
+});
+
+test("接入02 拒绝申请回执丢失后刷新，页面不重提，传输重送不换编号", async () => {
+  const d = 直选样本();
+  const row = { title: "原对话暂不可核实", sessionShort: "aabb0000", deadline: Date.now() + 150000,
+    hasApplication: true, targetAvailable: false, publicView: crypto.randomUUID(), publicAction: crypto.randomUUID(),
+    program: null, clientId: crypto.randomUUID(), comparison: "012345" };
+  d.表.pending = [row];
+  d.sessions = () => { d.表.pending = []; return [0]; };
+  await 打开页({ 动态: d, 条目们: [] });
+  await 等待条件("document.body.innerText.includes('申请方待核实')");
+  await 点首个待绑定标题();
+  await 等待条件("!!window.__h.找弹窗('待绑定详情')");
+  await 核对直选弹窗("无法核实原对话", "拒绝申请");
+  await 求值("window.提交次数=0;const 原请求=window.fetch;window.fetch=(url,...args)=>{if(url.endsWith('/sessions/dismiss'))window.提交次数++;return 原请求(url,...args)};true");
+  await 点按钮("拒绝申请");
+  await 点按钮("确认拒绝");
+  await 等待条件("document.body.innerText.includes('操作结果待核实') && document.querySelector('.wb-empty')");
+  // 响应头前断开时，浏览器可能自行重送同一个 POST。检查页面调用次数和每次到达的原编号。
+  assert.equal(await 求值("window.提交次数"), 1);
+  assert.ok(d.请求().length >= 1);
+  for (const req of d.请求()) assert.deepEqual(req, ["sessions/dismiss", { actionId: row.publicAction, decision: "reject" }]);
+});
+
 test("RC6-B 无项目字段也可发码、核对申请、整行打开权限及确认解绑", async () => {
   const d = 直选样本();
   await 发("Emulation.setDeviceMetricsOverride", { width: 714, height: 900, deviceScaleFactor: 1, mobile: false }, sid);

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
@@ -234,7 +234,7 @@ async function 演练() {
   assert.equal(服务身份(条目().fiber.ctx.get("configEditor")), ce);
   const 服务器 = 服务身份(ctx.get("webServer"));
   const 管理器 = 服务身份(ctx.get("hmr"));
-  async function 复核(config, patches) {
+  async function 复核(config, patches, 待核对) {
     await 等到(() => 取管理站摘要(ctx).有路由, "应重新挂载管理入口");
     assert.equal(服务身份(ctx.get("webServer")), 服务器);
     assert.equal(服务身份(ctx.get("hmr")), 管理器);
@@ -263,7 +263,15 @@ async function 演练() {
         assert.match(总表.targetView, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
         delete 总表.targetView;
       }
-      assert.deepEqual(总表, { ok: true, bound: [], pending: [] });
+      if (待核对) {
+        assert.equal(总表.pending.length, 1);
+        const [row] = 总表.pending;
+        assert.ok(row.publicAction && row.publicView);
+        assert.notEqual(row.publicAction, 待核对.publicAction);
+        assert.notEqual(row.publicView, 待核对.publicView);
+        assert.deepEqual(总表, { ok: true, bound: [], pending: [{ ...待核对,
+          publicAction: row.publicAction, publicView: row.publicView }] });
+      } else assert.deepEqual(总表, { ok: true, bound: [], pending: [] });
     }
   }
   await 复核(手工配置 ? 原[0].config : 声明.config, 原);
@@ -552,6 +560,29 @@ async function 演练() {
         const cancel = await 另一登录("invitations/cancel", "POST", { actionId: old.items[0].actionId });
         assert.equal((await cancel.json()).ok, true);
         assert.equal((await 请求("sessions/invite", "POST", reserved)).status, 409);
+        const overview = async (post = 请求) => {
+          const data = await (await post("grants/overview", "POST", {})).json();
+          assert.equal(data.ok, true);
+          assert.deepEqual(data.bound, []);
+          for (const item of data.pending) {
+            for (const k of ["inviteId", "requestId", "sessionId", "source", "programKey", "actionId", "applicationView", "inviteView"])
+              assert.ok(!(k in item), k);
+          }
+          return data.pending;
+        };
+        const dismiss = (row, decision, post = 请求) =>
+          post("sessions/dismiss", "POST", { actionId: row.publicAction, decision });
+        assert.equal((await 请求("sessions/invite", "POST", await 选中())).status, 200);
+        const [first] = await overview(), [next] = await overview();
+        assert.ok(first.publicView && first.publicView === next.publicView);
+        assert.notEqual(first.publicAction, next.publicAction);
+        assert.equal((await dismiss(first, "cancel")).status, 409);
+        assert.equal((await dismiss(next, "cancel", 另一登录)).status, 409);
+        assert.equal((await dismiss(next, "approve")).status, 400);
+        assert.equal((await dismiss(next, "reject")).status, 409);
+        assert.deepEqual(await (await dismiss(next, "cancel")).json(), { ok: true, status: "cancelled" });
+        assert.equal((await dismiss(next, "cancel")).status, 409);
+        assert.deepEqual(await overview(), []);
         const stale = await 选中(), chosen = await 选中(), concurrent = await 选中(另一登录);
         assert.equal((await 另一登录("sessions/invite", "POST", chosen)).status, 409);
         assert.equal((await 请求("sessions/invite", "POST", stale)).status, 409);
@@ -565,8 +596,21 @@ async function 演练() {
         assert.ok(!list.items[0].choiceId);
         const inspect = () => 请求("sessions/inspect", "POST", { inviteId: result.inviteId });
         assert.equal((await (await inspect()).json()).status, "open");
+        const [open] = await overview();
+        assert.equal(open.hasApplication, false);
+        assert.notEqual(open.publicView, first.publicView);
+        assert.equal((await dismiss(next, "cancel")).status, 409);
         send(result);
         const receipt = await receive();
+        assert.equal((await dismiss(open, "cancel")).status, 409);
+        const [pending] = await overview();
+        assert.notEqual(pending.publicView, open.publicView);
+        assert.equal(pending.program, "codex");
+        assert.equal(pending.targetAvailable, true);
+        assert.equal(pending.deadline, receipt.confirmBy);
+        assert.equal(pending.comparison, receipt.comparison);
+        assert.equal(pending.clientId, receipt.clientId);
+        assert.equal((await dismiss(pending, "cancel")).status, 409);
         const view = await (await inspect()).json();
         assert.equal(view.title, "临时示例对话");
         assert.equal(view.status, "pending");
@@ -578,18 +622,32 @@ async function 演练() {
         await 复核(声明.config, 原);
         assert.equal(表.安装Codex, undefined);
         await ce.edit(条目(), () => config);
-        await 复核(config, [...原, { id, name: 包名, config }]);
-        let restored;
-        for (let i = 0; i < 150; i++) {
-          const r = await inspect();
-          if (r.ok) { restored = await r.json(); break; }
-          await 等待(20);
-        }
+        await 复核(config, [...原, { id, name: 包名, config }], pending);
+        const restored = await (await inspect()).json();
         assert.deepEqual(restored, view);
         assert.ok(readFileSync(pin).equals(before));
+        assert.equal((await dismiss(pending, "reject")).status, 409);
+        const [again] = await overview();
+        assert.equal(again.comparison, receipt.comparison);
+        assert.notEqual(again.publicView, pending.publicView);
         样本.live.header.createdAt++;
         assert.equal((await inspect()).status, 409);
+        const [offline] = await overview();
+        assert.equal(offline.targetAvailable, false);
+        assert.notEqual(offline.title, view.title);
+        assert.notEqual(offline.publicView, again.publicView);
+        const [other] = await overview(另一登录);
+        const decisions = await Promise.all([dismiss(offline, "reject"), dismiss(other, "reject", 另一登录)]);
+        assert.deepEqual(decisions.map(r => r.status).sort(), [200, 409]);
+        assert.equal((await dismiss(offline, "reject")).status, 409);
+        assert.equal((await dismiss(other, "reject", 另一登录)).status, 409);
+        assert.deepEqual(await overview(), []);
+        样本.live.header.createdAt--;
+        assert.equal((await (await inspect()).json()).status, "rejected");
         send({ verified: true });
+        assert.deepEqual(await receive(), { status: "rejected" });
+        assert.deepEqual(await overview(), []);
+        send({ empty: true });
       } finally { lines.close(); }
       return;
     }
@@ -802,5 +860,6 @@ try { await 演练(); }
 finally {
   await ctx.fiber.dispose();
   hook.deregister();
-  rmSync(根, { recursive: true, force: true, maxRetries: 3 });
+  // 卸载期间可能仍在异步关闭临时库，重试间让出事件循环，避免阻塞文件句柄释放。
+  await fs.promises.rm(根, { recursive: true, force: true, maxRetries: 5 });
 }

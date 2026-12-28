@@ -120,6 +120,32 @@ test("旧入口与公开邀请互斥到各自截止时刻，读取占用不写�
   check(false);
 });
 
+test("待绑定列表从原库恢复，不写过期数据，旧快照不能结束已变更的申请", t => {
+  const { s, db, owner, 甲, 乙, 状态, 签发, 新单, 打开 } = 场景(t);
+  const { inviteId } = 签发();
+  const [open] = s.列出(owner);
+  assert.equal(open.status, "open");
+  assert.equal(s.列出(乙), null);
+  const req = 新单(inviteId);
+  const receipt = s.处理(甲, req);
+  const other = 打开();
+  const [pending] = other.列出(owner);
+  assert.equal(pending.status, "pending");
+  assert.equal(pending.comparison, receipt.comparison);
+  assert.equal(other.管理(owner, inviteId, "cancel", null, open), null);
+  for (const key of ["revision", "createdAt", "sessionId", "deadline", "clientId", "comparison", "requestId"]) {
+    assert.equal(other.管理(owner, inviteId, "reject", req.requestId, { ...pending, [key]: null }), null, key);
+  }
+  assert.equal(other.管理(乙, inviteId, "reject", req.requestId, pending), null);
+  const changes = () => db.prepare("SELECT total_changes() AS n").get().n;
+  const n = changes();
+  状态.now = receipt.confirmBy;
+  assert.deepEqual(other.列出(owner), []);
+  assert.equal(changes(), n);
+  assert.equal(other.管理(owner, inviteId, "reject", req.requestId, pending), null);
+  assert.equal(other.处理(甲, { ...req, op: "check" }).status, "expired");
+});
+
 test("限频按档案跨服务重开，另一档案不受影响", t => {
   const { s, 打开, 甲, 乙, 新单, 签发 } = 场景(t);
   for (let i = 0; i < 5; i++) s.处理(甲, 新单("WB-" + "a".repeat(32)));

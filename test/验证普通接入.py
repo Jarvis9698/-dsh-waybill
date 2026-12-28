@@ -70,10 +70,15 @@ def 验证(codex, node, tmp):
                 replies = [json.loads(x["text"]) for x in model.output if x.get("text", "").startswith("{")]
                 要求(len(replies) == 1 and replies[0].get("status") == "pending", "未收到待审批结果")
                 要求(提交(replies[0]) == {"verified": True}, "管理端与 Codex 核对不一致")
+                result = call("mcpServer/tool/call", dict(threadId=tid, server="waybill", tool="waybill_apply",
+                              arguments=dict(inviteId=model.invite["inviteId"])))
+                original = json.loads(result["content"][0]["text"])
+                要求(original.get("status") == "rejected" and model.count == 2, "原对话未能直接核对拒绝结果")
+                要求(提交({"status": original["status"]}) == {"empty": True}, "拒绝后再次产生申请或授权")
         finally:
             model.shutdown()
             thread.join(3)
-    print("通过：普通模式显式安装，选择对话，转发一次，Codex 提交，管理端核对一致，目标变化后停止")
+    print("通过：一次转发，首屏恢复原申请，取消与拒绝只生效一次，原对话复查拒绝结果，无新增模型调用")
 
 
 if __name__ == "__main__":
