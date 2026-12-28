@@ -8,6 +8,7 @@ import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { 客户端, 加载会话, 模拟答复 } from "./解包服务.mjs";
+import { 模拟接收端 } from "./RC6终态接收.mjs";
 import { setTimeout as 等待 } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { 取管理站摘要, 取宿主登记表, 登记运行快照 } from "../lib/panel-host.js";
@@ -213,6 +214,8 @@ test("解包联调：默认入口、普通模式直选、双客户端等待和�
   assert.equal(甲.state, "pending");
   await 确认(A.clientId);
   const a = { taskId: randomUUID(), requestId: 甲.requestId };
+  const 接收端 = 模拟接收端(t, 根);
+  const 甲通知 = 接收端.登记(a, 问);
   const 权限 = await 问({ op: "status", requestId: a.requestId });
   assert.equal(权限.state, "approved");
   assert.deepEqual(权限.actions, 动作);
@@ -224,6 +227,8 @@ test("解包联调：默认入口、普通模式直选、双客户端等待和�
   assert.deepEqual(await 问(取答复), { state: "unavailable" });
   const 截止 = await 问({ ...a, op: "wait", waitSeconds: 0 });
   assert.deepEqual(截止, { taskId: a.taskId, state: "wait_elapsed", progress: "running", canResume: true });
+  assert.equal(await 甲通知.投递("wait", 截止), false);
+  assert.deepEqual(接收端.列表(), []);
   setTimeout(() => 收尾.resolve(), 6100).unref();
   const 开始 = performance.now();
   const 等到终态 = await A.收发({ ...a, op: "wait", waitSeconds: 30 });
@@ -231,6 +236,23 @@ test("解包联调：默认入口、普通模式直选、双客户端等待和�
   assert.ok(经过 > 5900);
   const 完成 = { taskId: a.taskId, state: "completed" };
   assert.deepEqual(等到终态.内容, 完成);
+  // 先模拟收件前断线，再模拟持久化后丢失回执。复核原任务后重投，合并 task 与 wait。
+  assert.equal(await 甲通知.投递("wait", 等到终态.内容, "before"), false);
+  assert.deepEqual(接收端.列表(), []);
+  assert.equal(await 甲通知.投递("wait", 等到终态.内容, "after"), false);
+  const 甲记录 = { target: 甲通知.target, ...完成 };
+  assert.deepEqual(接收端.列表(), [甲记录]);
+  const 重试 = 接收端.登记(a, 问);
+  assert.equal(重试.id, 甲通知.id);
+  assert.equal(await 重试.投递("wait", 等到终态.内容), true);
+  assert.equal(await 甲通知.投递("task", await 问({ ...a, op: "task" })), true);
+  assert.deepEqual(接收端.列表(), [甲记录]);
+  for (const 无效 of [截止, { state: "failed" }, { state: "unavailable" },
+    { ...完成, text: "附带正文" }, { ...完成, taskId: randomUUID() }, { ...完成, state: "failed" }]) {
+    assert.equal(await 甲通知.投递("wait", 无效), false);
+  }
+  assert.equal(await 甲通知.投递("reply", 完成), false);
+  await 接收端.核实拒收(甲通知, a.taskId);
   assert.deepEqual(await 问({ ...a, op: "task" }), 完成);
   assert.deepEqual(await 问({ ...a, op: "wait", waitSeconds: 0 }), 完成);
   assert.deepEqual(await 问(首单), 完成);
@@ -242,8 +264,13 @@ test("解包联调：默认入口、普通模式直选、双客户端等待和�
 
   // 首单跳过答复也能继续派单。完成第二轮后回读前一轮，不应串入第二轮、工具或思考。
   const 续单 = { requestId: a.requestId, taskId: randomUUID() };
+  const 待补 = 接收端.登记(续单, 问);
+  assert.equal(待补.target, 甲通知.target);
+  assert.notEqual(待补.id, 甲通知.id);
   assert.equal((await 问({ ...续单, op: "dispatch", text: "测试 A 第二轮" })).state, "accepted");
-  assert.deepEqual(await 问({ ...续单, op: "wait", waitSeconds: 30 }), { taskId: 续单.taskId, state: "completed" });
+  const 续单完成 = await 问({ ...续单, op: "wait", waitSeconds: 30 });
+  assert.deepEqual(续单完成, { taskId: 续单.taskId, state: "completed" });
+  assert.equal(await 待补.投递("wait", 续单完成, "before"), false);
   assert.equal((await 问({ ...续单, op: "reply" })).text, "本轮答复 2");
   let offset = 0, 总计 = 0;
   const 分页 = [];
@@ -274,10 +301,17 @@ test("解包联调：默认入口、普通模式直选、双客户端等待和�
   assert.equal(换绑.pendingCleanup, false);
   assert.equal(await 标记数(), 0);
   assert.equal((await 问(取答复)).state, "unavailable");
+  assert.equal(await 甲通知.投递("wait", 完成), false, "换绑后不得补发旧授权通知");
+  assert.equal(await 待补.投递("wait", 续单完成), false);
+  assert.deepEqual(接收端.列表(), [甲记录]);
   const B = await 单次("binding-open");
   assert.equal(B.state, "ready");
   assert.equal(readdirSync(身份).length, 1);
-  const 调用 = 消息 => 单次("binding-call", B.clientId, 消息);
+  const 同号操作 = [];
+  const 调用 = 消息 => {
+    if (消息.taskId === a.taskId) 同号操作.push(消息.op);
+    return 单次("binding-call", B.clientId, 消息);
+  };
   const 乙 = await 调用({ op: "apply", code: 换绑.invitation.code });
   assert.equal(乙.state, "pending");
   const b = { requestId: 乙.requestId, taskId: randomUUID() };
@@ -286,26 +320,58 @@ test("解包联调：默认入口、普通模式直选、双客户端等待和�
   assert.equal(投递, 2);
   await 确认(B.clientId);
   assert.equal((await 问({ ...续单, op: "reply" })).state, "unavailable");
-  assert.equal((await 调用({ ...取答复, requestId: b.requestId })).state, "unavailable");
+  assert.equal((await 调用({ ...续单, op: "reply", requestId: b.requestId })).state, "unavailable");
   assert.equal((await 调用(新单)).state, "accepted");
   assert.deepEqual(await 调用({ ...b, op: "wait", waitSeconds: 30 }), { taskId: b.taskId, state: "completed" });
   assert.equal((await 调用({ ...b, op: "reply" })).text, "本轮答复 3");
   assert.equal(投递, 3);
   assert.equal((await 已绑定())[0].callCount, 1);
 
+  // 新客户端独立使用相同任务号。全程只等通知，不取答复，也不沿用甲的事件号。
+  const 只通知 = { requestId: 乙.requestId, taskId: a.taskId };
+  assert.deepEqual(await 调用({ ...只通知, op: "task" }), { state: "unavailable" });
+  const 乙通知 = 接收端.登记(只通知, 调用);
+  assert.notEqual(乙通知.id, 甲通知.id);
+  assert.notEqual(乙通知.target, 甲通知.target);
+  const 放行 = Promise.withResolvers(), 正在收尾 = Promise.withResolvers();
+  agent.whenIdle = () => { 正在收尾.resolve(); return 放行.promise; };
+  try {
+    assert.equal((await 调用({ ...只通知, op: "dispatch", text: "测试 B 仅通知" })).state, "accepted");
+    assert.equal(await Promise.race([正在收尾.promise.then(() => true), 等待(15000, false, { ref: false })]), true);
+    const 短等 = await 调用({ ...只通知, op: "wait", waitSeconds: 0 });
+    assert.deepEqual(短等, { taskId: 只通知.taskId, state: "wait_elapsed", progress: "running", canResume: true });
+    assert.equal(await 乙通知.投递("wait", 短等), false);
+    assert.deepEqual(接收端.列表(), [甲记录]);
+  } finally { 放行.resolve(); }
+  const 乙完成 = await 调用({ ...只通知, op: "wait", waitSeconds: 30 });
+  assert.deepEqual(乙完成, { taskId: 只通知.taskId, state: "completed" });
+  assert.equal(await 乙通知.投递("wait", 乙完成), true);
+  const 两条 = [甲记录, { target: 乙通知.target, ...乙完成 }];
+  assert.deepEqual(接收端.列表(), 两条);
+  assert.equal((await 已绑定())[0].callCount, 2);
+  assert.equal(投递, 4);
+
   // 真实会话服务缺少落盘监听时，即便模拟代理已发出完成事件，也不能签收或重投。
   停写();
   const c = { requestId: b.requestId, taskId: randomUUID() };
+  const 异常通知 = 接收端.登记(c, 调用);
   const 异常单 = { ...c, op: "dispatch", text: "无落盘确认" };
   assert.equal((await 调用(异常单)).state, "accepted");
-  assert.equal((await 调用({ ...c, op: "wait", waitSeconds: 30 })).state, "needs_review");
+  const 待核查 = await 调用({ ...c, op: "wait", waitSeconds: 30 });
+  assert.equal(待核查.state, "needs_review");
+  assert.equal(await 异常通知.投递("wait", 待核查), false);
   assert.deepEqual(await 调用({ ...c, op: "reply" }), { state: "unavailable" });
   assert.equal((await 调用(异常单)).state, "needs_review");
-  assert.equal(投递, 4);
+  assert.equal(投递, 5);
   const [行B] = await 已绑定();
   await 请求("grants/revoke", { actionId: 行B.actionId });
   assert.equal(await 标记数(), 0);
   assert.equal((await 调用({ ...b, op: "reply" })).state, "unavailable");
+  assert.equal(await 乙通知.投递("wait", 乙完成), false);
+  assert.deepEqual(同号操作, ["task", "dispatch", "wait", "wait", "task", "task"]);
+  assert.deepEqual(接收端.列表(), 两条);
+  t.diagnostic(JSON.stringify({ 接收记录: 两条.length, B仅通知任务显式reply次数: 同号操作.filter(x => x === "reply").length,
+    终态JSON重算字节含LF: Buffer.byteLength(JSON.stringify(乙完成)) + 1 }));
   assert.equal((await 调用({ op: "logout" })).state, "closed");
   assert.deepEqual(readdirSync(身份), []);
   assert.equal((await 问({ op: "logout" })).state, "closed");
@@ -319,5 +385,5 @@ test("解包联调：默认入口、普通模式直选、双客户端等待和�
   const [遗留] = await 对话列表();
   assert.equal(遗留.blocked, "unfinished");
   assert.equal(遗留.choiceId, undefined);
-  assert.equal(投递, 4);
+  assert.equal(投递, 5);
 });

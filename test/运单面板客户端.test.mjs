@@ -237,6 +237,7 @@ const 服务器 = createServer(async (req, res) => {
   const 是总览 = u.pathname === "/api/waybill/v1/overview";
   const 是详情 = u.pathname.indexOf("/api/waybill/v1/bindings/") === 0;
   try {
+    if (u.pathname === "/waybill-test-port") { res.writeHead(200, { "content-type": "text/html" }).end("<!doctype html>"); return; }
     if (u.pathname === "/") { res.setHeader("content-type", "text/html; charset=utf-8"); res.end(页面); return; }
     if (u.pathname === "/plugin/client.js") { res.setHeader("content-type", "text/javascript; charset=utf-8"); res.end(readFileSync(join(仓库根, "lib", "client.js"), "utf8")); return; }
     if (u.pathname.indexOf("/dsh-ui-react/") === 0) { res.setHeader("content-type", "text/javascript; charset=utf-8"); res.end(readFileSync(join(uiReact目录, u.pathname.slice("/dsh-ui-react/".length)), "utf8")); return; }
@@ -318,9 +319,23 @@ const 服务器 = createServer(async (req, res) => {
   }
 });
 
-await new Promise((r) => 服务器.listen(0, "127.0.0.1", () => r()));
-const 端口 = 服务器.address().port;
-const 起源 = "http://127.0.0.1:" + 端口;
+// 系统分配的临时端口可能被 Chromium 禁用。只在加载应用之前重选，不能重放页面操作。
+async function 启动测试页面(站, 导航) {
+  for (let i = 0; ; i++) {
+    站.listen(0, "127.0.0.1");
+    await once(站, "listening");
+    const 地址 = "http://127.0.0.1:" + 站.address().port;
+    try {
+      const { errorText } = await 导航(地址 + "/waybill-test-port");
+      if (!errorText) return 地址;
+      if (errorText !== "net::ERR_UNSAFE_PORT" || i >= 2) throw new Error("测试页导航失败 " + errorText);
+    } catch (e) {
+      await new Promise(r => 站.close(r));
+      throw e;
+    }
+    await new Promise(r => 站.close(r));
+  }
+}
 
 // ── 浏览器查找与启动（Edge 失败时自动回退到 Chrome，并输出诊断） ──
 function 候选浏览器() {
@@ -409,7 +424,11 @@ const 附 = await 发("Target.attachToTarget", { targetId: 目标.targetId, flat
 const sid = 附.sessionId;
 await 发("Page.enable", {}, sid);
 await 发("Runtime.enable", {}, sid);
-try { await 发("Browser.grantPermissions", { origin: 起源, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] }); } catch (e) {}
+let 起源;
+test.before(async () => {
+  起源 = await 启动测试页面(服务器, url => 发("Page.navigate", { url }, sid));
+  try { await 发("Browser.grantPermissions", { origin: 起源, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] }); } catch (e) {}
+});
 
 async function 求值(表达式, 选项 = {}) {
   const r = await 发("Runtime.evaluate", { expression: 表达式, returnByValue: true, awaitPromise: true, userGesture: 选项.userGesture === true }, sid);
@@ -618,6 +637,27 @@ async function 刷新并等待新总览() {
   await 点按钮("刷新");
   await 等待条件(元信息 + " && " + 元信息 + " !== " + JSON.stringify(旧));
 }
+
+test("RC6-C 浏览器只在预检明确拒绝临时端口时重新监听，最多三次", async t => {
+  const 站 = createServer();
+  t.after(() => 站.close());
+  const 禁用 = { errorText: "net::ERR_UNSAFE_PORT" };
+  let 次数 = 0;
+  const 地址 = await 启动测试页面(站, async url => {
+    assert.equal(url, "http://127.0.0.1:" + 站.address().port + "/waybill-test-port");
+    return ++次数 === 1 ? 禁用 : {};
+  });
+  assert.equal(次数, 2);
+  assert.equal(地址, "http://127.0.0.1:" + 站.address().port);
+  await new Promise(r => 站.close(r));
+  for (const [错误, 上限] of [[禁用, 3], [{ errorText: "net::ERR_CONNECTION_REFUSED" }, 1]]) {
+    次数 = 0;
+    await assert.rejects(启动测试页面(站, async () => { 次数++; return 错误; }),
+      { message: "测试页导航失败 " + 错误.errorText });
+    assert.equal(次数, 上限);
+    assert.equal(站.listening, false);
+  }
+});
 
 test("RC4-C 空态、刷新、键盘与遮罩取消均不提交，窄屏及深浅主题", async () => {
   const s = 首次样本();

@@ -9424,7 +9424,7 @@ test("RC6 旧项目的交付权限不授予对话直选和读取答复", async t
   assert.equal((await client.发(查)).state, "completed");
 });
 
-test("RC6 普通模式真实插件与回环客户端仅向原申请人提供本轮答复", { timeout: 30000 }, async t => {
+async function 对话回环管理(t) {
   const { origin, agents, 次数 } = await 直接任务站(t, true);
   const api = origin + "/api/waybill/v1/";
   const headers = { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "same-origin", "X-Waybill-Panel": "1" };
@@ -9434,6 +9434,11 @@ test("RC6 普通模式真实插件与回环客户端仅向原申请人提供本�
     assert.equal(r.headers.get("cache-control"), "no-store");
     return status === 200 ? r.json() : r.text();
   }
+  return { origin, agents, 次数, api, headers, 管理 };
+}
+
+test("RC6 普通模式真实插件与回环客户端仅向原申请人提供本轮答复", { timeout: 30000 }, async t => {
+  const { origin, agents, 次数, api, headers, 管理 } = await 对话回环管理(t);
   const { capabilities: 能力 } = await (await fetch(api + "overview", { headers })).json();
   assert.equal(能力.sessionScope, true);
   assert.equal(能力.projectScope, false);
@@ -9472,6 +9477,40 @@ test("RC6 普通模式真实插件与回环客户端仅向原申请人提供本�
   assert.ok((await 管理("grants/revoke", { actionId })).ok);
   assert.deepEqual(await client.发(取), { state: "unavailable" });
   assert.equal(次数(), 1);
+});
+
+test("RC6-C 对话直连发送等待后关闭写端，原申请续等只执行一次", { timeout: 30000 }, async t => {
+  const { origin, agents, 次数, 管理 } = await 对话回环管理(t);
+  const 身份 = await 登记客户(t, origin);
+  const 发 = (消息, 断开) => 分次调用(t, origin, 身份, 消息, 断开);
+  const { items } = await 管理("sessions/list");
+  const { choiceId } = items.find(x => x.sessionShort === "aaaaaaaa");
+  const { selectionId } = await 管理("sessions/preview", { choiceId });
+  const { code } = await 管理("invitations/issue", { selectionId });
+  const { requestId } = await 发({ op: "apply", code });
+  const [{ reviewChoiceId }] = (await 管理("invitations/list")).items;
+  const { reviewId, clientId } = await 管理("invitations/review", { reviewChoiceId });
+  assert.equal(clientId, 身份.clientId);
+  assert.equal((await 管理("invitations/decide", { reviewId, decision: "approve" })).approved, true);
+  const taskId = randomUUID(), 任务 = { taskId, requestId };
+  const agent = agents.get("session-aaaaaaaa-1"), 已投 = agent.已投.promise;
+  const body = Buffer.from("只执行一次").toString("base64url");
+  assert.deepEqual(await 发({ ...任务, op: "dispatch", body }), { state: "accepted", taskId });
+  await 已投;
+  const 续等 = { ...任务, op: "wait", waitSeconds: 10 };
+  try {
+    assert.equal(await 发(续等, true), undefined, "关闭写端前必须已建立本次连接");
+    assert.deepEqual(await 发({ ...任务, op: "task" }), { taskId, state: "running" });
+    assert.deepEqual(await 发({ ...续等, waitSeconds: 0 }),
+      { taskId, state: "wait_elapsed", progress: "running", canResume: true });
+  } finally { agent.完成("无需读取"); }
+  assert.deepEqual(await 发(续等), { taskId, state: "completed" });
+  const [行] = (await 管理("grants/overview")).bound;
+  assert.equal(行.callCount, 1);
+  assert.equal(次数(), 1);
+  assert.ok((await 管理("grants/revoke", { actionId: 行.actionId })).ok);
+  assert.deepEqual(await 发(续等), { state: "unavailable" });
+  assert.deepEqual(await 发({ op: "logout" }), { state: "closed" });
 });
 
 test("RC6 无目录对话两次派单，短回执与按原任务读取独立，撤权阻断在途答复", { timeout: 20000 }, async t => {
