@@ -463,7 +463,9 @@ def _公开帮助对象(topic):
         "version": __version__,
         "offline": True,
         "usage": "python client/it_master.py help [handshake|tips] [--json]",
-        "commands": ["help", "help handshake", "help tips", "handshake", "check", "apply", "work", *_旧版本机命令],
+        "commands": ["help", "help handshake", "help tips", "handshake", "check", "apply", "work",
+                     "codex-check", "codex-prompt-check", *_旧版本机命令],
+        "codexProbeVersion": 1,
         "handshakeUsage": "handshake --json",
         "checkAvailable": True,
         "workAvailable": True,
@@ -523,6 +525,8 @@ def _渲染公开帮助(topic):
         "  help tips           查看可选拆单技巧与示例",
         "  handshake --json    检查已配置的本机入口与协议，不申请授权",
         "  check --json        离线检查分次调用条件，按需提供 --client-id 公开编号",
+        "  codex-check --json  离线核对当前进程的对话来源和实际客户端，不登记、不授权",
+        "  codex-prompt-check  仅供隔离的 Codex 消息输入自检，不提交申请",
         "  apply --json CLIENT_ID  仅申请绑定，用户需在 DSH 核对编号并确认",
         "  work --json CLIENT_ID   已批准的对话按短号发送并等待、续等或读取答复",
         "  apply 和 work 仅供 Windows 已登记客户端使用。通过受控管道输入一次并关闭输入。",
@@ -1352,6 +1356,94 @@ def _申请输入(raw):
     return 命令
 
 
+# 0.8 接入01 / 身份01。来源只用于区分对话，不能用来授权或查找其他客户端身份。
+_Codex编号 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
+def _Codex来源(事件=None):
+    """每次从当前调用取得完整来源。钩子可能没有命令进程的环境变量。"""
+    环境号 = os.environ.get("CODEX_THREAD_ID")
+    if 事件 is None:
+        编号 = 环境号
+    else:
+        if (not isinstance(事件, dict) or 事件.get("hook_event_name") != "UserPromptSubmit"
+                or 事件.get("agent_id") is not None or 事件.get("agent_type") is not None
+                or not isinstance(事件.get("turn_id"), str) or not _Codex编号.fullmatch(事件["turn_id"])):
+            return None
+        编号 = 事件.get("session_id")
+        if 环境号 is not None and 环境号 != 编号:
+            return None
+    if not isinstance(编号, str) or not _Codex编号.fullmatch(编号):
+        return None
+    return ("codex", 编号)
+
+
+def _来源短号(来源):
+    # 仅用于脱敏比对。不得将截断摘要用作唯一键、档案号或持有证明。
+    return hashlib.sha256(("\0".join(来源)).encode("ascii")).hexdigest()[:12]
+
+
+def _Codex检查(args):
+    if args != ["--json"]:
+        _绑定输出(ok=False, code="invalid_arguments")
+        return 2
+    来源 = _Codex来源()
+    入口 = _核对当前脚本()
+    端口 = os.environ.get(_握手端口变量, "")
+    try:
+        摘要 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    except OSError:
+        摘要 = None
+    _绑定输出(ok=来源 is not None and 摘要 is not None, offline=True, program="codex", codexProbeVersion=1,
+            sourceHint=_来源短号(来源) if 来源 else None, sourceVerified=False,
+            clientVersion=__version__, clientSha256=摘要, clientEntry=入口,
+            portConfigured=bool(re.fullmatch(r"[1-9][0-9]{0,4}", 端口) and int(端口) <= 65535),
+            profileConfigured=bool(os.environ.get("DSH_WAYBILL_PROFILE")),
+            hostChecked=False, canApply=False, submitted=False)
+    return 0 if 来源 and 摘要 else 2
+
+
+_Codex样本 = "0" * 22 + "." + "0" * 32
+
+
+def _Codex读申请(raw):
+    """只提取本次提交的完整三行指令。返回未验证的来源和本轮编号，不授予任何权限。"""
+    if len(raw) > 16384:
+        return None
+    事件 = json.loads(raw.decode("utf-8"), object_pairs_hook=_握手读无重复对象)
+    if not isinstance(事件, dict) or 事件.get("hook_event_name") != "UserPromptSubmit":
+        return None
+    文本 = 事件.get("prompt")
+    if not isinstance(文本, str) or not 文本.startswith(_申请开头) or _Codex样本 not in 文本:
+        return None
+    行 = 文本.replace("\r\n", "\n").removesuffix("\n").split("\n")
+    if len(行) != 3 or 行[0] != _申请开头 or 行[2] != _申请结尾:
+        return None
+    申请 = _申请输入(文本.encode("utf-8"))
+    来源 = _Codex来源(事件)
+    return 来源, 事件.get("turn_id") if 来源 else None, 申请
+
+
+def _Codex消息检查(args):
+    """只识别公开固定样本。与真实登记、申请和派单完全隔离。"""
+    if args or _管道输入() is not True:
+        return 0
+    try:
+        收到 = _Codex读申请(sys.stdin.buffer.read(16385))
+        if 收到 is None:
+            return 0
+        来源, _, 申请 = 收到
+        if 申请["code"] != _Codex样本:
+            return 0
+        摘要 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    except (ValueError, OSError, RecursionError, AttributeError):
+        return 0
+    # 仅阻止离线样本进入模型。没有确认来源的样本也不继续。
+    结果 = "source=" + _来源短号(来源) if 来源 else "source_unavailable"
+    _绑定输出(decision="block", reason="Waybill 离线自检 " + 结果 + "，未提交申请 build=" + 摘要)
+    return 0
+
+
 def _准备分次(args):
     端口 = os.environ.get(_握手端口变量, "")
     if (len(args) != 2 or args[0] != "--json" or not _绑定编号.fullmatch(args[1])
@@ -1517,6 +1609,10 @@ def _工作入口(args):
 
 def main() -> int:
     argv = sys.argv[1:]
+    if argv and argv[0] == "codex-check":
+        return _Codex检查(argv[1:])
+    if argv and argv[0] == "codex-prompt-check":
+        return _Codex消息检查(argv[1:])
     if argv and argv[0] == "help":
         return _公开帮助入口(argv[1:])
     if argv and argv[0] == "work":
