@@ -109,6 +109,15 @@ class 本机档案:
         if self.安装 != self._读取安装():
             raise ValueError("身份环境变化")
 
+    def 核对服务(self):
+        self._复核()
+        nonce = secrets.token_hex(32)
+        reply = self.交换(dict(action="hello", nonce=nonce))
+        if (not isinstance(reply, dict) or type(reply.get("protocol")) is not int
+                or reply["protocol"] != 2 or reply.get("service") != self.sid):
+            raise ValueError("服务或协议不匹配")
+        self.验证服务.verify(bytes.fromhex(reply["signature"]), _编码("hello", self.sid, 2, nonce))
+
     def 取通道(self, 来源):
         program, thread = 来源
         if (program != self.program or not isinstance(thread, str) or not 1 <= len(thread) <= 256

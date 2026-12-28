@@ -5,23 +5,15 @@ import sqlite3
 import sys
 import uuid
 
+if __name__ == "__main__" and sys.flags.isolated:
+    # 兼容开发脚本的未配对自检。安装版从已核对的 pyz 内导入。
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from waybill_entry import _唯一, _答复, 标准输入服务
+
 
 _对话 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 _邀请 = re.compile(r"WB-[0-9a-f]{32}")
-_工具 = {
-    "name": "waybill_apply",
-    "description": "仅在用户明确转发 Waybill 公开邀请时申请绑定。重复调用只核对原申请。需用户在 DSH 批准，不派单。",
-    "inputSchema": {"type": "object", "properties": {"inviteId": {"type": "string",
-                    "pattern": "^WB-[0-9a-f]{32}$"}}, "required": ["inviteId"], "additionalProperties": False},
-    "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-}
-
-
-def _唯一(项):
-    结果 = dict(项)
-    if len(结果) != len(项):
-        raise ValueError()
-    return 结果
 
 
 def _来源(meta):
@@ -79,12 +71,6 @@ class 原申请:
             raise
 
 
-def _答复(status, **字段):
-    data = dict(status=status, **字段)
-    return dict(isError=status in ("not_submitted", "unknown", "unavailable"),
-                content=[dict(type="text", text=json.dumps(data, separators=(",", ":")))])
-
-
 def 申请(params, 请求库, 取通道):
     args = params.get("arguments")
     if (set(params) - {"name", "arguments", "_meta"} or params.get("name") != "waybill_apply"
@@ -122,51 +108,10 @@ def 申请(params, 请求库, 取通道):
 
 
 def 运行(请求库=None, 取通道=None, 输入=None, 输出=None):
-    输入 = sys.stdin.buffer if 输入 is None else 输入
-    输出 = sys.stdout.buffer if 输出 is None else 输出
-    状态 = "new"
-    while True:
-        raw = 输入.readline(65537)
-        if not raw or len(raw) > 65536 or not raw.endswith(b"\n"):
-            return
-        响应 = dict(jsonrpc="2.0", id=None)
-        try:
-            msg = json.loads(raw.decode("utf-8"), object_pairs_hook=_唯一)
-            if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
-                raise ValueError()
-            方法 = msg["method"]
-            if "id" not in msg:
-                if 方法 == "notifications/initialized" and 状态 == "initializing":
-                    状态 = "ready"
-                continue
-            if type(msg["id"]) not in (int, str):
-                raise ValueError()
-            响应["id"] = msg["id"]
-            p = msg.get("params", {})
-            if not isinstance(p, dict):
-                raise ValueError()
-            if 方法 == "initialize" and 状态 == "new" and isinstance(p.get("protocolVersion"), str):
-                v = p["protocolVersion"]
-                响应["result"] = dict(protocolVersion=v if v in ("2025-03-26", "2025-06-18") else "2025-06-18",
-                                    capabilities={"tools": {}}, serverInfo=dict(name="waybill", version="0.8.0-dev"))
-                状态 = "initializing"
-            elif 方法 == "ping":
-                响应["result"] = {}
-            elif 状态 != "ready":
-                响应["error"] = dict(code=-32600, message="Not initialized")
-            elif 方法 == "tools/list":
-                响应["result"] = {"tools": [_工具]}
-            elif 方法 == "tools/call" and p.get("name") == _工具["name"]:
-                响应["result"] = 申请(p, 请求库, 取通道)
-            else:
-                响应["error"] = dict(code=-32601, message="Unsupported operation")
-        except (ValueError, RecursionError, TypeError, sqlite3.Error):
-            响应["error"] = dict(code=-32600, message="Invalid request")
-        输出.write(json.dumps(响应, separators=(",", ":")).encode("ascii") + b"\n")
-        输出.flush()
+    return 标准输入服务(lambda p: 申请(p, 请求库, 取通道), 输入, 输出)
 
 
-def 运行已配对(db, 服务, 端口, *, 输入=None, 输出=None):
+def 配对入口(db, 服务, 端口):
     """服务与端口由安装组件核对。仅从本次 MCP 调用识别对话。"""
     from http.client import HTTPConnection
     from waybill_identity import 本机档案
@@ -189,8 +134,12 @@ def 运行已配对(db, 服务, 端口, *, 输入=None, 输出=None):
         finally:
             conn.close()
 
+    return 本机档案(db, 服务, "codex", 交换)
+
+
+def 运行已配对(db, 服务, 端口, *, 输入=None, 输出=None):
     try:
-        档案 = 本机档案(db, 服务, "codex", 交换)
+        档案 = 配对入口(db, 服务, 端口)
         请求库 = 原申请(db)
     except (ValueError, TypeError, KeyError, sqlite3.Error):
         return 运行(输入=输入, 输出=输出)
@@ -198,5 +147,4 @@ def 运行已配对(db, 服务, 端口, *, 输入=None, 输出=None):
 
 
 if __name__ == "__main__":
-    # 安装配对交付前直启只报告未配置，绝不自行选择本机服务。
     运行()

@@ -1,0 +1,161 @@
+"""Codex 的固定 stdio 入口。标准库独立运行，版本化组件只处理单次业务调用。"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+
+
+_工具 = {
+    "name": "waybill_apply",
+    "description": "仅在用户明确转发 Waybill 公开邀请时申请绑定。重复调用只核对原申请。需用户在 DSH 批准，不派单。",
+    "inputSchema": {"type": "object", "properties": {"inviteId": {"type": "string",
+                    "pattern": "^WB-[0-9a-f]{32}$"}}, "required": ["inviteId"], "additionalProperties": False},
+    "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+}
+
+
+def _唯一(项):
+    结果 = dict(项)
+    if len(结果) != len(项):
+        raise ValueError()
+    return 结果
+
+
+def _答复(status, **字段):
+    data = dict(status=status, **字段)
+    return dict(isError=status in ("not_submitted", "unknown", "unavailable"),
+                content=[dict(type="text", text=json.dumps(data, separators=(",", ":")))])
+
+
+def 标准输入服务(调用, 输入=None, 输出=None):
+    输入 = sys.stdin.buffer if 输入 is None else 输入
+    输出 = sys.stdout.buffer if 输出 is None else 输出
+    状态 = "new"
+    while True:
+        raw = 输入.readline(65537)
+        if not raw or len(raw) > 65536 or not raw.endswith(b"\n"):
+            return
+        响应 = dict(jsonrpc="2.0", id=None)
+        try:
+            msg = json.loads(raw.decode("utf-8"), object_pairs_hook=_唯一)
+            if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
+                raise ValueError()
+            方法 = msg["method"]
+            if "id" not in msg:
+                if 方法 == "notifications/initialized" and 状态 == "initializing":
+                    状态 = "ready"
+                continue
+            if type(msg["id"]) not in (int, str):
+                raise ValueError()
+            响应["id"] = msg["id"]
+            p = msg.get("params", {})
+            if not isinstance(p, dict):
+                raise ValueError()
+            if 方法 == "initialize" and 状态 == "new" and isinstance(p.get("protocolVersion"), str):
+                v = p["protocolVersion"]
+                响应["result"] = dict(protocolVersion=v if v in ("2025-03-26", "2025-06-18") else "2025-06-18",
+                                    capabilities={"tools": {}}, serverInfo=dict(name="waybill", version="0.8.0-dev"))
+                状态 = "initializing"
+            elif 方法 == "ping":
+                响应["result"] = {}
+            elif 状态 != "ready":
+                响应["error"] = dict(code=-32600, message="Not initialized")
+            elif 方法 == "tools/list":
+                响应["result"] = {"tools": [_工具]}
+            elif 方法 == "tools/call" and p.get("name") == _工具["name"]:
+                响应["result"] = 调用(p)
+            else:
+                响应["error"] = dict(code=-32601, message="Unsupported operation")
+        except (ValueError, RecursionError, TypeError):
+            响应["error"] = dict(code=-32600, message="Invalid request")
+        输出.write(json.dumps(响应, separators=(",", ":")).encode("ascii") + b"\n")
+        输出.flush()
+
+
+def 读取(path, limit):
+    s = 文件检查(path)
+    if s.st_size > limit:
+        raise ValueError("安装文件过大")
+    with path.open("rb") as f:
+        data = f.read(limit + 1)
+    if len(data) != s.st_size:
+        raise ValueError("安装文件变化")
+    return data
+
+
+def 文件检查(path):
+    s = path.lstat()
+    if (not stat.S_ISREG(s.st_mode) or s.st_nlink != 1
+            or getattr(s, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError("安装文件异常")
+    return s
+
+
+def 根目录(root):
+    if not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir():
+        raise ValueError("安装目录无效")
+    return root
+
+
+def 包路径(root, digest):
+    if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+        raise ValueError("摘要无效")
+    path = root / ("waybill-" + digest + ".pyz")
+    if hashlib.sha256(读取(path, 2**20)).hexdigest() != digest:
+        raise ValueError("客户端损坏")
+    return path
+
+
+def 清单(root):
+    cfg = json.loads(读取(根目录(root) / "active.json", 1024).decode("utf-8"), object_pairs_hook=_唯一)
+    if (not isinstance(cfg, dict) or set(cfg) != {"format", "protocol", "current", "previous"}
+            or type(cfg["format"]) is not int or cfg["format"] != 1
+            or type(cfg["protocol"]) is not int or cfg["protocol"] != 2
+            or not isinstance(cfg["current"], str) or not re.fullmatch("[a-f0-9]{64}", cfg["current"])
+            or (cfg["previous"] is not None and (not isinstance(cfg["previous"], str)
+                or not re.fullmatch("[a-f0-9]{64}", cfg["previous"]) or cfg["previous"] == cfg["current"]))):
+        raise ValueError("客户端清单不可用")
+    return cfg
+
+
+def 选择(root):
+    cfg = 清单(root)
+    return cfg, 包路径(root, cfg["current"])
+
+
+def 单次(path, digest, params):
+    env = {k: v for k, v in os.environ.items() if k.upper() in
+           {"SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA"}}
+    data = json.dumps(dict(build=digest, protocol=2, params=params), separators=(",", ":")).encode("ascii")
+    r = subprocess.run([sys.executable, "-I", "-B", str(path)], input=data, cwd=path.parent, env=env,
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True)
+    if len(r.stdout) > 4096:
+        raise ValueError()
+    out = json.loads(r.stdout, object_pairs_hook=_唯一)
+    if (not isinstance(out, dict) or out.get("build") != digest or out.get("protocol") != 2
+            or not isinstance(out.get("result"), dict)):
+        raise ValueError()
+    return out["result"]
+
+
+def 调用当前版(root, params):
+    try:
+        cfg, path = 选择(root)
+    except (ValueError, TypeError, OSError, RuntimeError):
+        return _答复("not_submitted", reason="entry_unavailable")
+    try:
+        return 单次(path, cfg["current"], params)
+    except (ValueError, TypeError, OSError, RuntimeError, subprocess.SubprocessError):
+        # 子进程异常退出时不能断言未提交。
+        return _答复("unknown", next="check_original")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["stdio"] or not sys.flags.isolated:
+        sys.exit(2)
+    标准输入服务(lambda p: 调用当前版(Path(__file__).parent, p))

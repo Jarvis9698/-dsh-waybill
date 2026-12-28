@@ -1,4 +1,5 @@
 """Windows 隔离专项。真实 Codex、MCP、双端档案和公开邀请。固定模型响应、模拟管理登录。"""
+import hashlib
 import json
 from contextlib import contextmanager, ExitStack
 from concurrent.futures import ThreadPoolExecutor
@@ -28,23 +29,8 @@ def 停机登记数(目录):
         db.close()
 
 
-def 工具():
-    root = Path(__file__).resolve().parent
-    if Path(__file__).name != "probe.py" or not (root / "fixture.mjs").is_file():
-        sys.exit("只允许从本次临时夹具启动")
-    sys.path.insert(0, str(root))
-    import waybill_mcp
-    cfg = json.loads((root / "fixture.json").read_bytes())
-    db = sqlite3.connect(root / "requests.sqlite")
-    try:
-        waybill_mcp.运行已配对(db, cfg["service"], cfg["port"])
-    finally:
-        db.close()
-
-
 @contextmanager
 def 启动(node, 目录, mode):
-    sys.path.insert(0, str(目录))
     child = subprocess.Popen([node, str(目录 / "identity.mjs"), mode], cwd=目录, stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
     timer = threading.Timer(50, child.kill)
@@ -71,8 +57,9 @@ def 启动(node, 目录, mode):
 
 @contextmanager
 def 安装(node, 目录):
-    sys.path.insert(0, str(目录))
-    from waybill_identity import 准备程序
+    from waybill_install import 首次准备, 更新端口, 组包
+    src = Path(__file__).resolve().parents[1] / "client"
+    root = 目录 / "Waybill 客户端"
     记录 = dict(storeId=str(uuid.uuid4()))
     宿主文件 = 目录 / "fixture-host.json"
     宿主文件.write_text(json.dumps(记录), encoding="ascii")
@@ -80,14 +67,8 @@ def 安装(node, 目录):
         操作, cfg = 栈.enter_context(启动(node, 目录, "create"))
         记录["pin"] = cfg["service"]
         宿主文件.write_text(json.dumps(记录), encoding="ascii")
-        db = sqlite3.connect(目录 / "requests.sqlite")
-        try:
-            record = 准备程序(db, cfg["service"], "codex")
-            if not 操作(op="pair", record=record):
-                raise RuntimeError("隔离配对失败")
-        finally:
-            db.close()
-        (目录 / "fixture.json").write_text(json.dumps(cfg), encoding="ascii")
+        data = 组包(src)
+        首次准备(root, cfg, lambda record: 操作(op="pair", record=record), data, hashlib.sha256(data).hexdigest())
 
         def 管理(**msg):
             return 操作(**msg)
@@ -100,9 +81,9 @@ def 安装(node, 目录):
             操作, new = 栈.enter_context(启动(node, 目录, "open"))
             if new["service"] != 记录["pin"]:
                 raise RuntimeError("服务身份变化")
-            (目录 / "fixture.json").write_text(json.dumps(new), encoding="ascii")
+            更新端口(root, new)
 
-        yield 管理, 重开
+        yield 管理, 重开, root
 
 
 class 固定响应(BaseHTTPRequestHandler):
@@ -153,6 +134,8 @@ def 验证(codex, node, root):
     repo = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(repo / "test"))
     from 验证Codex输入 import 服务, 隔离环境, 要求
+    sys.path.insert(0, str(repo / "client"))
+    from waybill_install import Codex配置, 切换版本, 组包
     home, work = root / "home", root / "empty"
     home.mkdir()
     work.mkdir()
@@ -163,21 +146,16 @@ def 验证(codex, node, root):
                      ("lib/client-identity.js", root / "lib/client-identity.js"),
                      ("lib/service-identity.js", root / "lib/service-identity.js"),
                      ("test/身份服务夹具.mjs", 夹具 / "identity.mjs"),
-                     ("client/it_master.py", 夹具 / "it_master.py"),
-                     ("client/waybill_identity.py", 夹具 / "waybill_identity.py"),
-                     ("test/公开邀请夹具.mjs", 夹具 / "fixture.mjs"),
-                     ("test/验证Codex邀请.py", 夹具 / "probe.py"),
-                     ("client/waybill_mcp.py", 夹具 / "waybill_mcp.py")]:
+                     ("test/公开邀请夹具.mjs", 夹具 / "fixture.mjs")]:
         shutil.copyfile(repo / src, dst)
     (root / "package.json").write_text('{"type":"module"}', encoding="ascii")
-    with 安装(node, 夹具) as (管理, 重开服务), ThreadingHTTPServer(("127.0.0.1", 0), 固定响应) as model:
+    with 安装(node, 夹具) as (管理, 重开服务, install), ThreadingHTTPServer(("127.0.0.1", 0), 固定响应) as model:
         邀请 = 管理(op="issue")
         model.count = 0
         env = 隔离环境(home, model.server_port)
-        args = ["-I", "-B", str(夹具 / "probe.py"), "stdio"]
-        with (home / "config.toml").open("a", encoding="utf-8") as f:
-            f.write("\n[mcp_servers.waybill]\ncommand=" + json.dumps(sys.executable)
-                    + "\nargs=" + json.dumps(args) + "\nrequired=true\nenabled=true\n")
+        config = home / "config.toml"
+        registered = Codex配置(install, config.read_text(encoding="utf-8"))
+        config.write_text(registered, encoding="utf-8")
         params = dict(cwd=str(work), modelProvider="local-fixture", sandbox="read-only", approvalPolicy="never")
         线程 = threading.Thread(target=model.serve_forever, daemon=True)
 
@@ -225,6 +203,35 @@ def 验证(codex, node, root):
                     info = call("thread/read", dict(threadId=tid, includeTurns=False))["thread"]
                     要求(info["id"] == tid and info["name"] == "same title", "未确认同名对话")
                 交错核对()
+                # 仍在同一 Codex 进程中。临时制造清单不可用，不能命中缓存或旧入口。
+                active = install / "active.json"
+                old = active.read_bytes()
+                active.write_bytes(b"{}")
+                要求(核对(a) == dict(status="not_submitted", reason="entry_unavailable"), "未复查清单")
+                active.write_bytes(old)
+                src = root / "upgrade"
+                src.mkdir()
+                for name in ("waybill_worker.py", "waybill_entry.py", "waybill_identity.py", "waybill_mcp.py", "it_master.py"):
+                    shutil.copyfile(repo / "client" / name, src / name)
+                with (src / "waybill_worker.py").open("ab") as f:
+                    f.write(b"\n# second isolated build\n")
+                new = 组包(src)
+                digest = hashlib.sha256(new).hexdigest()
+                切换版本(install, new, digest)
+                current = json.loads(active.read_bytes())
+                要求(current["current"] == digest != current["previous"] == json.loads(old)["current"], "未切换版本")
+                要求(Codex配置(install, registered) == registered, "版本切换改动了宿主配置")
+                要求(核对(a) == 首单, "切换版本后未恢复原申请")
+                # 破坏选中的版本，确认不能悄悄回退到仍存在的上一版。
+                selected = install / ("waybill-" + digest + ".pyz")
+                selected.write_bytes(new[:-1])
+                要求(核对(a) == dict(status="not_submitted", reason="entry_unavailable"), "损坏后继续执行")
+                first = 组包(repo / "client")
+                切换版本(install, first, current["previous"])
+                要求(核对(a) == 首单, "显式回退后未恢复原申请")
+                selected.write_bytes(new)
+                切换版本(install, new, digest)
+                print("通过：同一 Codex 进程复查清单，损坏停止，显式回退和再升级均认回原申请")
                 model.invite = None
                 call("thread/compact/start", dict(threadId=a))
                 要求(模型申请(a, 邀请) == 首单, "压缩后的真实工具调用换档")
@@ -245,7 +252,7 @@ def 验证(codex, node, root):
                 分叉单 = 模型申请(分叉, 分叉邀请)
                 要求(分叉 not in (a, b) and 核对(分叉) == dict(status="unavailable"), "分叉继承了申请")
             详情 = 管理(op="view", inviteId=邀请["inviteId"])
-            db = sqlite3.connect(夹具 / "requests.sqlite")
+            db = sqlite3.connect(install / "requests.sqlite")
             try:
                 档案 = dict(db.execute("SELECT thread,client FROM profiles"))
                 要求(档案 == {a: 首单["clientId"], b: 乙单["clientId"], 分叉: 分叉单["clientId"]}
@@ -288,14 +295,11 @@ def 验证(codex, node, root):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["stdio"]:
-        工具()
-    else:
-        if sys.platform != "win32" or len(sys.argv) != 3:
-            sys.exit("请提供已核准的 codex.exe 和 node.exe 绝对路径")
-        for value, name in zip(sys.argv[1:], ("codex.exe", "node.exe")):
-            path = Path(value)
-            if not path.is_absolute() or path.name.lower() != name or not path.is_file():
-                sys.exit("入口无效")
-        with tempfile.TemporaryDirectory(prefix="waybill-probe-") as tmp:
-            验证(sys.argv[1], sys.argv[2], Path(tmp).resolve())
+    if sys.platform != "win32" or len(sys.argv) != 3:
+        sys.exit("请提供已核准的 codex.exe 和 node.exe 绝对路径")
+    for value, name in zip(sys.argv[1:], ("codex.exe", "node.exe")):
+        path = Path(value)
+        if not path.is_absolute() or path.name.lower() != name or not path.is_file():
+            sys.exit("入口无效")
+    with tempfile.TemporaryDirectory(prefix="waybill-probe-") as tmp:
+        验证(sys.argv[1], sys.argv[2], Path(tmp).resolve())
