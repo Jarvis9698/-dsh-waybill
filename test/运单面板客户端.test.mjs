@@ -925,8 +925,8 @@ test("D2 已有范围和宿主只读规则不申请覆盖，取消与 Esc 不授
   await 等待条件("!!window.__h.找弹窗('核对项目范围')");
   for (const type of ["keyDown", "keyUp"]) await 发("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }, sid);
   await 等待条件("!document.querySelector('dialog')");
-  assert.deepEqual(d.请求().slice(-2), [["preview", { choiceId: d.list.items[0].choiceId, mode: "status", hours: 1 }],
-    ["decide", { reviewId: d.preview.reviewId, decision: "reject" }]]);
+  assert.deepEqual(d.请求().slice(-1), [["preview", { choiceId: d.list.items[0].choiceId, mode: "status", hours: 1 }]]);
+  assert.ok(!d.请求().some(([op]) => op === "decide"), "Esc 仅关闭，不代用户拒绝");
 });
 
 test("D2 项目筛选只在当前页进行，重名按目录区分，空列表和歧义分开提示", async () => {
@@ -1112,6 +1112,90 @@ async function 核对直选弹窗(...词) {
   assert.doesNotMatch(文本, /选择项目|项目目录|工作树|允许分支|项目授权|重选项目|undefined/);
   assert.ok(await 求值("[...document.querySelectorAll('dialog[open],.wb-targets,.wb-targets button,.wb-preview dd')].every(e=>e.scrollWidth<=e.clientWidth+1)"));
 }
+
+async function 外点关闭() {
+  const 之前 = await 求值("document.querySelectorAll('.wb-root dialog[open]').length");
+  assert.ok(之前 > 0);
+  await 鼠标点击(2, 3);
+  await 等待条件("document.querySelectorAll('.wb-root dialog[open]').length===" + (之前 - 1), 2000, "只关闭最上层");
+}
+
+test("面板01 外点只关顶层，内侧空白、拖动、滚轮、取消和副指针不误关，返回触发位置", async () => {
+  await 打开页();
+  await 等待列表();
+  await 打开使用说明();
+  const { x, y } = await 求值JSON("JSON.stringify((()=>{let r=document.querySelector('dialog').getBoundingClientRect();return {x:r.left+5,y:r.top+5}})())");
+  await 鼠标点击(x, y);
+  for (const [a, b] of [[[x,y],[3,4]], [[3,4],[x,y]], [[4,4],[18,18]]]) {
+    await 发("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x: a[0], y: a[1] }, sid);
+    await 发("Input.dispatchMouseEvent", { type: "mouseMoved", button: "left", buttons: 1, x: b[0], y: b[1] }, sid);
+    await 发("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: b[0], y: b[1] }, sid);
+    assert.ok(await 求值("!!document.querySelector('dialog[open]')"));
+  }
+  for (const mode of ["pointercancel", "wheel", "secondary"]) {
+    await 求值("(()=>{const d=document.querySelector('dialog[open]'), mode='" + mode + "';" +
+      "const send=k=>d.dispatchEvent(new PointerEvent(k,{bubbles:true,isPrimary:mode!=='secondary',detail:1,pointerId:9,clientX:1,clientY:2}));" +
+      "send('pointerdown');send(mode);send('pointerup');send('click');})()");
+    assert.ok(await 求值("!!document.querySelector('dialog[open]')"));
+  }
+  await 外点关闭();
+  await 等待条件("window.__h.活动文本()==='使用说明'");
+  await 打开旧版区();
+  await 点按钮("旧版说明");
+  await 等待条件("!!window.__h.找弹窗('旧版文件队列')");
+  await 外点关闭();
+  await 点行标题("waybill-a");
+  await 等待条件("!!document.querySelector('dialog .wb-advanced')");
+  await 求值("document.querySelector('dialog .wb-advanced summary').click()");
+  await 点按钮("复制接入信息");
+  await 等待条件("!!window.__h.找弹窗('复制接入信息')");
+  await 外点关闭();
+  await 等待条件("window.__h.活动文本()==='复制接入信息'");
+  assert.ok(await 求值("!!window.__h.找弹窗('绑定详情')"));
+  await 外点关闭();
+  assert.deepEqual(异常们, []);
+});
+
+test("面板01 外点不批准项目、不发码、不撤码、不拒绝申请、不解绑", async () => {
+  const 项目 = 项目样本();
+  await 核对项目(项目);
+  await 外点关闭();
+  assert.equal(项目.请求().filter(([op]) => op === "decide").length, 0);
+  const d = 直选样本();
+  await 打开直选(d);
+  await 点对话(1);
+  await 等待条件("!!window.__h.找弹窗('绑定预览')");
+  await 外点关闭();
+  assert.deepEqual(审批请求(d), []);
+  await 点按钮("＋ 新增绑定");
+  await 等待条件("document.querySelector('.wb-targets button')");
+  await 点对话(1);
+  await 等待条件("!!window.__h.找弹窗('绑定预览')");
+  await 点按钮("生成绑定码");
+  await 等待条件("document.querySelector('.wb-ticket')?.textContent.length===55");
+  await 外点关闭();
+  assert.ok(!(await 求值("document.body.innerHTML")).includes(d.code));
+  await 码详情();
+  await 点按钮("取消绑定码");
+  await 等待条件("!!window.__h.找弹窗('取消绑定码？')");
+  await 外点关闭();
+  assert.ok(!d.请求().some(([op]) => op === "invitations/cancel"));
+  d.表.pending = [d.申请];
+  await 点按钮("刷新");
+  await 等待条件("document.body.innerText.includes('待核对申请')");
+  await 打开审批(d);
+  await 外点关闭();
+  assert.ok(!d.请求().some(([op]) => op === "invitations/decide"));
+  const g = 换绑样本("收尾");
+  await 打开动态页(g);
+  for (const op of ["解绑", "换绑"]) {
+    await 进入绑定操作(op);
+    await 等待条件("!!window.__h.找弹窗('确认" + op + "')");
+    await 外点关闭();
+  }
+  assert.ok(!g.calls.some(([op]) => op === "revoke" || op === "rebind"));
+  assert.deepEqual(异常们, []);
+});
 
 test("派单02 旧任务核查按需展开，取消、响应错位、明确确认与失联互不混淆", async () => {
   const d = 直选样本(), choiceId = crypto.randomUUID(), reviewId = crypto.randomUUID();
