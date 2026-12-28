@@ -154,6 +154,37 @@ def 运行(请求库=None, 取通道=None, 输入=None, 输出=None):
         输出.flush()
 
 
+def 运行已配对(db, 服务, 当前账号, 端口, 输入=None, 输出=None):
+    """只由安装组件传入已核验分区和端口。工具参数不能选择服务或账号。"""
+    from http.client import HTTPConnection
+    from waybill_identity import 本机档案
+
+    if type(端口) is not int or not 1 <= 端口 <= 65535:
+        raise ValueError("配对服务不可用")
+
+    def 交换(msg):
+        conn = HTTPConnection("127.0.0.1", 端口, timeout=3)
+        try:
+            conn.request("POST", "/waybill/identity", json.dumps(msg, separators=(",", ":")),
+                         {"Content-Type": "application/json"})
+            r = conn.getresponse()
+            if r.status != 200:
+                raise ValueError("服务不可用")
+            data = r.read(4097)
+            if len(data) > 4096:
+                raise ValueError("服务回执过长")
+            return json.loads(data.decode("utf-8"), object_pairs_hook=_唯一)
+        finally:
+            conn.close()
+
+    try:
+        档案 = 本机档案(db, 服务, "codex", 当前账号, 交换)
+        请求库 = 原申请(db)
+    except (ValueError, TypeError, KeyError, sqlite3.Error):
+        return 运行(输入=输入, 输出=输出)
+    return 运行(请求库, 档案.取通道, 输入, 输出)
+
+
 if __name__ == "__main__":
     # 安装配对交付前直启只报告未配置，绝不自行选择本机服务。
     运行()
