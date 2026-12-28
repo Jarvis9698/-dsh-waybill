@@ -363,7 +363,7 @@ test("01.2 启动超时与断连主动请求监督器收尾并取得归零凭证
         : ["-I", "-B", 无害替身, "--fake-cdp", "--sleep", "0.3", "--run", "timeout-next"];
     },
     WebSocket: class extends 假WebSocket { constructor() { super(); ws数 += 1; } },
-    启动超时Ms: 250,
+    启动超时Ms: 900,
     连接超时Ms: 1000,
     请求超时Ms: 1000,
     关闭请求超时Ms: 1000,

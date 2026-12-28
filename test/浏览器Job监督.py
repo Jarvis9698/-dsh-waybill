@@ -1,14 +1,15 @@
-"""测试专用：Windows 专有 Job Object 监督器，无第三方依赖。
+"""测试专用：Windows Job Object 监督器，校验并清理本轮受管目录，无第三方依赖。
 
-由 Node 生命周期以 python -I -B 启动。只操作本进程创建的 Job Object 与其受控助手，
-不按 PID 或进程名称扫描/终止其它进程。stdin 首行是启动配置；之后用非阻塞管道轮询
-检测父进程消息和断连，避免后台线程在解释器终结时阻塞。
+只操作本进程创建的 Job Object、受控助手和受管轮次目录；不按 PID 或进程名称扫描/终止
+其它进程，也不接受任意外部删除路径。stdin 首行是启动配置；之后用非阻塞管道轮询。
 """
 import ctypes
+import hashlib
 import json
 import msvcrt
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -22,9 +23,9 @@ KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 JobObjectBasicAccountingInformation = 1
 JobObjectExtendedLimitInformation = 9
-PROCESS_TERMINATE = 0x0001
-PROCESS_SET_QUOTA = 0x0100
-PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+轮次重试次数 = 8
+轮次重试间隔 = 0.12
 
 class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
     _fields_ = [
@@ -77,8 +78,6 @@ KERNEL32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wint
 KERNEL32.SetInformationJobObject.restype = wintypes.BOOL
 KERNEL32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
 KERNEL32.AssignProcessToJobObject.restype = wintypes.BOOL
-KERNEL32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-KERNEL32.OpenProcess.restype = wintypes.HANDLE
 KERNEL32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
 KERNEL32.TerminateJobObject.restype = wintypes.BOOL
 KERNEL32.QueryInformationJobObject.argtypes = [
@@ -92,6 +91,10 @@ KERNEL32.CloseHandle.argtypes = [wintypes.HANDLE]
 KERNEL32.CloseHandle.restype = wintypes.BOOL
 KERNEL32.ExitProcess.argtypes = [wintypes.UINT]
 KERNEL32.ExitProcess.restype = None
+
+
+class 轮次永久错误(Exception):
+    pass
 
 
 def 错误文本():
@@ -123,7 +126,7 @@ def 读首行():
 
 
 def 读取父消息(缓冲):
-    """返回 (管道已断开, 动作列表)，只用非阻塞 PeekNamedPipe 与 os.read，不使用后台线程。"""
+    """返回 (管道已断开, 动作列表)，只用非阻塞 PeekNamedPipe 与 os.read。"""
     try:
         句柄 = msvcrt.get_osfhandle(0)
         if 句柄 is None or 句柄 < 0:
@@ -150,8 +153,8 @@ def 读取父消息(缓冲):
             消息 = json.loads(原始.decode("utf-8"))
         except Exception:
             continue
-        if isinstance(消息, dict) and 消息.get("action") == "shutdown":
-            动作.append("shutdown")
+        if isinstance(消息, dict) and 消息.get("action") in ("shutdown", "fixtures"):
+            动作.append(消息["action"])
     return False, 动作
 
 
@@ -212,16 +215,286 @@ def 清理未启动助手(helper):
         pass
 
 
-def 发出成功凭证(token, 助手码, 故障注入, 额外=None):
+def 是链接或重解析(状态):
+    return stat.S_ISLNK(状态.st_mode) or bool(
+        getattr(状态, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def 目录身份(路径, 期望=None):
+    绝对 = os.path.abspath(路径)
+    if not os.path.isabs(路径) or os.path.normcase(绝对) != os.path.normcase(路径):
+        raise 轮次永久错误("受管路径不是规范绝对路径")
+    try:
+        状态 = os.lstat(路径)
+    except OSError as 错误:
+        raise 轮次永久错误("受管目录不可访问：" + str(错误))
+    if 是链接或重解析(状态) or not stat.S_ISDIR(状态.st_mode):
+        raise 轮次永久错误("受管路径是链接、重解析点或非目录：" + 路径)
+    if 状态.st_ino == 0:
+        raise 轮次永久错误("无法确认受管目录物理身份")
+    身份 = (os.path.normcase(绝对), int(状态.st_dev), int(状态.st_ino))
+    if 期望 is not None and (身份[0] != 期望[0] or 身份[1] != 期望[1] or 身份[2] != 期望[2]):
+        raise 轮次永久错误("受管目录物理身份或路径已变化：" + 路径)
+    return 身份
+
+
+def 普通文件身份(路径, 期望=None):
+    try:
+        状态 = os.lstat(路径)
+    except OSError as 错误:
+        raise 轮次永久错误("受管文件不可访问：" + str(错误))
+    if 是链接或重解析(状态) or not stat.S_ISREG(状态.st_mode):
+        raise 轮次永久错误("受管标记不是普通文件：" + 路径)
+    身份 = (os.path.normcase(os.path.abspath(路径)), int(状态.st_dev), int(状态.st_ino))
+    if 期望 is not None and (身份[0] != 期望[0] or 身份[1] != 期望[1] or 身份[2] != 期望[2]):
+        raise 轮次永久错误("受管标记物理身份或路径已变化")
+    return 身份
+
+
+def 安全子目录名(名):
+    return (isinstance(名, str) and 名 not in ("", ".", "..") and
+            "/" not in 名 and "\\" not in 名 and ":" not in 名 and "\x00" not in 名)
+
+
+def 解析轮次配置(原始):
+    if not isinstance(原始, dict):
+        raise 轮次永久错误("轮次配置无效")
+    根 = 原始.get("rootDir")
+    编号 = 原始.get("roundId")
+    夹具们 = 原始.get("fixtureDirs", [])
+    显式 = 原始.get("explicitScreenshotDir")
+    if not isinstance(根, str) or not os.path.isabs(根) or os.path.dirname(os.path.abspath(根)) == os.path.abspath(根):
+        raise 轮次永久错误("轮次根目录无效")
+    if not isinstance(编号, str) or not re.fullmatch(r"[0-9a-f]{16,64}", 编号):
+        raise 轮次永久错误("轮次编号无效")
+    if not isinstance(夹具们, list) or any(not 安全子目录名(x) for x in 夹具们) or len(set(夹具们)) != len(夹具们):
+        raise 轮次永久错误("夹具子目录列表无效")
+    if 显式 is not None and (not isinstance(显式, str) or not os.path.isabs(显式)):
+        raise 轮次永久错误("显式截图目录无效")
+    根 = os.path.abspath(根)
+    显式绝对 = os.path.abspath(显式) if 显式 is not None else None
+    if 显式绝对 is not None:
+        if not os.path.isdir(os.path.dirname(显式绝对)):
+            raise 轮次永久错误("显式截图目录父目录不存在")
+        父状态 = os.lstat(os.path.dirname(显式绝对))
+        if 是链接或重解析(父状态) or not stat.S_ISDIR(父状态.st_mode):
+            raise 轮次永久错误("显式截图目录父目录是链接、重解析点或非目录")
+        if os.path.lexists(显式绝对):
+            raise 轮次永久错误("显式截图目录已存在，拒绝覆盖")
+    return {"root": 根, "roundId": 编号, "fixtureDirs": list(夹具们), "explicit": 显式绝对}
+
+
+def 检查祖先(路径):
+    当前 = os.path.abspath(路径)
+    while os.path.dirname(当前) != 当前:
+        目录身份(当前)
+        当前 = os.path.dirname(当前)
+
+
+def 校验无链接树(路径):
+    for 条目 in os.scandir(路径):
+        状态 = 条目.stat(follow_symlinks=False)
+        if 是链接或重解析(状态):
+            raise 轮次永久错误("轮次目录包含链接或重解析点：" + 条目.path)
+        if stat.S_ISDIR(状态.st_mode):
+            校验无链接树(条目.path)
+
+
+def 校验轮次结构(状态):
+    检查祖先(状态["root"])
+    目录身份(状态["root"], 状态["root_id"])
+    目录身份(状态["active"], 状态["active_id"])
+    目录身份(状态["round"], 状态["round_id"])
+    目录身份(状态["profile"], 状态["profile_id"])
+    目录身份(状态["screenshots"], 状态["screenshots_id"])
+    if 状态["fixture_id"] is not None:
+        目录身份(状态["fixture"], 状态["fixture_id"])
+        for 子路径, 子身份 in 状态["fixture_children"]:
+            目录身份(子路径, 子身份)
+    普通文件身份(状态["marker"], 状态["marker_id"])
+    try:
+        标记文本 = open(状态["marker"], "r", encoding="utf-8").read()
+    except Exception as 错误:
+        raise 轮次永久错误("无法读取轮次归属标记：" + str(错误))
+    if 标记文本 != 状态["marker_text"]:
+        raise 轮次永久错误("轮次归属标记内容不符")
+    允许 = {os.path.basename(状态["profile"]), os.path.basename(状态["screenshots"]),
+            os.path.basename(状态["marker"])}
+    if 状态["fixture_id"] is not None:
+        允许.add(os.path.basename(状态["fixture"]))
+    for 条目 in os.scandir(状态["round"]):
+        if 条目.name not in 允许:
+            raise 轮次永久错误("轮次目录出现非本轮创建的条目：" + 条目.name)
+    校验无链接树(状态["round"])
+    active条目 = os.listdir(状态["active"])
+    if active条目 != [os.path.basename(状态["round"])]:
+        raise 轮次永久错误("active 目录包含非本轮内容")
+    return True
+
+
+def 删除树安全(路径, 保留名=None):
+    for 条目 in list(os.scandir(路径)):
+        if 保留名 is not None and 条目.name == 保留名:
+            continue
+        状态 = 条目.stat(follow_symlinks=False)
+        if 是链接或重解析(状态):
+            raise 轮次永久错误("清理时发现链接或重解析点：" + 条目.path)
+        if stat.S_ISDIR(状态.st_mode):
+            删除树安全(条目.path)
+            os.rmdir(条目.path)
+        else:
+            os.unlink(条目.path)
+
+
+def 准备轮次(token, 配置):
+    root = 配置["root"]
+    父目录 = os.path.dirname(root)
+    检查祖先(父目录)
+    if not os.path.isdir(父目录):
+        raise 轮次永久错误("轮次根目录的父目录不存在")
+    父状态 = os.lstat(父目录)
+    if 是链接或重解析(父状态) or not stat.S_ISDIR(父状态.st_mode):
+        raise 轮次永久错误("轮次根目录的父目录无效")
+    if os.path.lexists(root):
+        目录身份(root)
+    else:
+        os.mkdir(root)
+        目录身份(root)
+    active = os.path.join(root, "active")
+    round_dir = os.path.join(active, "round-" + 配置["roundId"])
+    profile = os.path.join(round_dir, "profile")
+    screenshots = os.path.join(round_dir, "screenshots")
+    fixture = os.path.join(round_dir, "fixture")
+    marker_name = ".waybill-round-owner.json"
+    marker = os.path.join(round_dir, marker_name)
+    状态 = {
+        "root": root, "root_id": 目录身份(root), "active": active, "round": round_dir, "roundId": 配置["roundId"],
+        "profile": profile, "screenshots": screenshots, "fixture": fixture,
+        "marker": marker, "marker_name": marker_name, "marker_id": None,
+        "active_id": None, "round_id": None, "profile_id": None, "screenshots_id": None,
+        "fixture_id": None, "fixture_children": [], "fixtureDirs": 配置["fixtureDirs"],
+        "explicit": 配置["explicit"], "explicit_created": False, "cleaned": False,
+        "cleanup_attempted": False, "marker_text": "",
+    }
+    try:
+        try:
+            os.mkdir(active)
+        except FileExistsError:
+            raise 轮次永久错误("active 目录已存在，拒绝启动且不触碰")
+        状态["active_id"] = 目录身份(active)
+        os.mkdir(round_dir)
+        状态["round_id"] = 目录身份(round_dir)
+        os.mkdir(profile)
+        状态["profile_id"] = 目录身份(profile)
+        os.mkdir(screenshots)
+        状态["screenshots_id"] = 目录身份(screenshots)
+        标记 = {"roundId": 配置["roundId"],
+               "tokenHash": hashlib.sha256(token.encode("utf-8")).hexdigest()}
+        标记文本 = json.dumps(标记, ensure_ascii=False, separators=(",", ":"))
+        文件描述 = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.write(文件描述, 标记文本.encode("utf-8"))
+        finally:
+            os.close(文件描述)
+        状态["marker_id"] = 普通文件身份(marker)
+        状态["marker_text"] = 标记文本
+        return 状态
+    except Exception:
+        if 状态["marker_id"] is not None:
+            try:
+                清理轮次(状态)
+            except Exception:
+                pass
+        raise
+
+
+def 创建夹具(状态):
+    if 状态 is None:
+        raise 轮次永久错误("未配置轮次目录")
+    if 状态["fixture_id"] is not None:
+        return
+    if os.path.lexists(状态["fixture"]):
+        raise 轮次永久错误("夹具目录已存在，拒绝覆盖")
+    if 状态["explicit"] is not None:
+        检查祖先(os.path.dirname(状态["explicit"]))
+        os.mkdir(状态["explicit"])
+        目录身份(状态["explicit"])
+        状态["explicit_created"] = True
+    os.mkdir(状态["fixture"])
+    状态["fixture_id"] = 目录身份(状态["fixture"])
+    for 名 in 状态["fixtureDirs"]:
+        子路径 = os.path.join(状态["fixture"], 名)
+        os.mkdir(子路径)
+        状态["fixture_children"].append([子路径, 目录身份(子路径)])
+
+
+def 清理轮次(状态):
+    if 状态 is None:
+        return True, None
+    if 状态["cleaned"]:
+        return True, None
+    if 状态["cleanup_attempted"]:
+        return False, "轮次清理已经失败，保留现场"
+    状态["cleanup_attempted"] = True
+    try:
+        校验轮次结构(状态)
+    except 轮次永久错误 as 错误:
+        return False, str(错误)
+    已删标记 = False
+    已删轮次 = False
+    最后错误 = None
+    for _ in range(轮次重试次数):
+        try:
+            检查祖先(状态["root"])
+            目录身份(状态["root"], 状态["root_id"])
+            目录身份(状态["active"], 状态["active_id"])
+            if not 已删标记:
+                目录身份(状态["round"], 状态["round_id"])
+                for key in ("profile", "screenshots", "fixture"):
+                    if os.path.lexists(状态[key]):
+                        if not 状态[key + "_id"]:
+                            raise 轮次永久错误("出现非本轮目录")
+                        目录身份(状态[key], 状态[key + "_id"])
+                普通文件身份(状态["marker"], 状态["marker_id"])
+                标记文本 = open(状态["marker"], "r", encoding="utf-8").read()
+                if 标记文本 != 状态["marker_text"]:
+                    raise 轮次永久错误("轮次归属标记内容变化")
+                删除树安全(状态["round"], 保留名=状态["marker_name"])
+                剩余 = [条目.name for 条目 in os.scandir(状态["round"])]
+                if 剩余 != [状态["marker_name"]]:
+                    raise 轮次永久错误("轮次目录存在无法删除的额外条目")
+                os.unlink(状态["marker"])
+                已删标记 = True
+            if not 已删轮次:
+                目录身份(状态["round"], 状态["round_id"])
+                os.rmdir(状态["round"])
+                已删轮次 = True
+            目录身份(状态["active"], 状态["active_id"])
+            if os.listdir(状态["active"]):
+                raise 轮次永久错误("active 目录包含非本轮内容")
+            os.rmdir(状态["active"])
+            状态["cleaned"] = True
+            return True, None
+        except 轮次永久错误 as 错误:
+            return False, str(错误)
+        except OSError as 错误:
+            最后错误 = 错误
+            time.sleep(轮次重试间隔)
+    return False, "轮次目录清理失败：" + str(最后错误)
+
+
+def 发成功凭证(token, 助手码, 故障注入, 轮次状态, 额外=None):
     内容 = {
         "event": "closed", "protocol": 1, "active": 0,
         "code": int(助手码), "supervisorExit": 0 if 助手码 == 0 else 1,
     }
+    if 轮次状态 is not None:
+        内容.update({"roundId": 轮次状态["roundId"], "roundRemoved": True, "activeRemoved": True,
+                    "explicitScreenshotKept": bool(轮次状态["explicit_created"])})
     if 额外:
         内容.update(额外)
     发凭证(token, 内容)
     if 故障注入 == "crash-after-proof":
-        # 测试注入：先发出成功凭证，再以异常码崩溃，调用方必须核对 close 状态。
         KERNEL32.ExitProcess(0xC0000005)
     return 0 if 助手码 == 0 else 1
 
@@ -241,12 +514,20 @@ def 主流程():
             return 2
         if not isinstance(参数, list) or any(not isinstance(x, str) for x in 参数):
             return 2
+        原始轮次配置 = 配置.get("round")
     except Exception:
         return 2
 
+    轮次配置 = None
+    if 原始轮次配置 is not None:
+        try:
+            轮次配置 = 解析轮次配置(原始轮次配置)
+        except Exception as 错误:
+            发凭证(token, {"event": "protection-error", "reason": "轮次保护失败：" + str(错误)})
+            return 3
+
     故障注入 = os.environ.get("WBJOB_TEST_FAIL", "")
     if 故障注入 == "crash":
-        # 测试注入：监督器在无可核查凭证时异常退出，由调用方拒绝清理目录。
         return 6
     if 故障注入 == "create":
         发凭证(token, {"event": "protection-error", "reason": "测试注入：CreateJobObject 失败"})
@@ -259,117 +540,76 @@ def 主流程():
 
     helper = None
     已启动 = False
+    轮次状态 = None
     标准输入缓冲 = bytearray()
+
+    def 收尾(动作, 原因="", 强制=False):
+        # 所有已接管的出口共用同一道门。查询失败不能视作空作业。
+        if 强制:
+            终止作业(job)
+        if not 等待归零(job, 2.0) or 活动进程数(job) != 0 or 故障注入 == "unknown-active":
+            发凭证(token, {"event": "error", "reason": "未确认作业归零，保留现场。" + 原因})
+            return 5
+        已清, 清错 = 清理轮次(轮次状态)
+        if not 已清:
+            发凭证(token, {"event": "error", "reason": "轮次清理失败：" + str(清错)})
+            return 5
+        if 动作 in ("aborted", "error", "protection-error"):
+            发凭证(token, {"event": 动作, "active": 0, "reason": 原因})
+            return {"aborted": 4, "error": 5, "protection-error": 3}[动作]
+        助手码 = helper.wait(timeout=1)
+        return 发成功凭证(token, 助手码, 故障注入, 轮次状态, {动作: True} if 强制 else None)
+
     try:
         限制 = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
         限制.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if not KERNEL32.SetInformationJobObject(
                 job, JobObjectExtendedLimitInformation, ctypes.byref(限制), ctypes.sizeof(限制)):
-            发凭证(token, {"event": "protection-error", "reason": "设置 KILL_ON_JOB_CLOSE 失败：" + 错误文本()})
-            return 3
-
+            raise OSError("设置 KILL_ON_JOB_CLOSE 失败：" + 错误文本())
+        if 故障注入 == "helper":
+            raise OSError("受控助手不可用")
         助手路径 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "浏览器Job助手.py")
-        if 故障注入 != "helper":
-            try:
-                helper = subprocess.Popen(
-                    [sys.executable, "-I", "-B", 助手路径],
-                    stdin=subprocess.PIPE, stdout=None, stderr=None, close_fds=True)
-            except Exception as 错误:
-                发凭证(token, {"event": "protection-error", "reason": "启动受控助手失败：" + str(错误)})
-                return 3
-
+        helper = subprocess.Popen([sys.executable, "-I", "-B", 助手路径],
+                                  stdin=subprocess.PIPE, close_fds=True)
         if 故障注入 == "assign":
-            发凭证(token, {"event": "protection-error", "reason": "测试注入：AssignProcessToJobObject 失败"})
-            return 3
-        if helper is not None:
-            hproc = KERNEL32.OpenProcess(
-                PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, False, helper.pid)
-            if not hproc:
-                发凭证(token, {"event": "protection-error", "reason": "打开受控助手失败：" + 错误文本()})
-                return 3
-            已加入 = bool(KERNEL32.AssignProcessToJobObject(job, hproc))
-            KERNEL32.CloseHandle(hproc)
-            if not 已加入:
-                发凭证(token, {"event": "protection-error", "reason": "将受控助手加入作业失败：" + 错误文本()})
-                return 3
-
-        断开, 动作 = 读取父消息(标准输入缓冲)
+            raise OSError("测试注入：AssignProcessToJobObject 失败")
+        # Popen 持有创建返回的原始进程句柄，避免重新按编号寻找进程。
+        if not KERNEL32.AssignProcessToJobObject(job, int(helper._handle)):
+            raise OSError("将受控助手加入作业失败：" + 错误文本())
+        断开, 预读动作 = 读取父消息(标准输入缓冲)
         if 断开:
-            return 4
-
-        if helper is None:
-            发凭证(token, {"event": "protection-error", "reason": "受控助手不可用"})
-            return 3
-        try:
-            启动信息 = json.dumps({"path": 路径, "args": 参数}, ensure_ascii=False) + "\n"
-            helper.stdin.write(启动信息.encode("utf-8"))
-            helper.stdin.flush()
-            helper.stdin.close()
-            已启动 = True
-        except Exception as 错误:
-            发凭证(token, {"event": "protection-error", "reason": "发送启动许可失败：" + str(错误)})
-            终止作业(job)
-            等待归零(job, 2.0)
-            return 3
-
+            return 收尾("aborted", 强制=True)
+        if 轮次配置 is not None:
+            轮次状态 = 准备轮次(token, 轮次配置)
+        启动信息 = json.dumps({"path": 路径, "args": 参数}, ensure_ascii=False) + "\n"
+        helper.stdin.write(启动信息.encode("utf-8"))
+        helper.stdin.close()
+        已启动 = True
         等待宽限至 = None
-        已请求收尾 = False
         while True:
-            断开, 动作 = 读取父消息(标准输入缓冲)
+            断开, 新动作 = 读取父消息(标准输入缓冲)
+            动作 = 预读动作 + 新动作
+            预读动作 = []
             if 断开:
-                # 父进程消失或管道断开：只终止本作业，等待活动进程归零。
-                终止作业(job)
-                等待归零(job, 2.0)
-                发凭证(token, {"event": "aborted", "active": 活动进程数(job)})
-                return 4
+                return 收尾("aborted", 强制=True)
             if "shutdown" in 动作 and 故障注入 != "ignore-shutdown":
-                已请求收尾 = True
-            if 已请求收尾:
-                # Node 在断连/启动超时时请求收尾：终止本作业并等待归零，再给收尾凭证。
-                终止作业(job)
-                已归零 = 等待归零(job, 2.0)
-                数量 = 活动进程数(job)
-                助手码 = helper.poll()
-                if 助手码 is None:
-                    助手码 = 0
-                if 已归零 and 数量 == 0:
-                    return 发出成功凭证(token, 助手码, 故障注入, {"shutdown": True})
-                发凭证(token, {"event": "error", "reason": "作业活动进程未归零"})
-                return 5
-
-            助手码 = helper.poll()
+                return 收尾("shutdown", 强制=True)
+            if "fixtures" in 动作:
+                创建夹具(轮次状态)
+                发凭证(token, {"event": "fixtures-ready", "roundId": 轮次配置["roundId"]})
             数量 = 活动进程数(job)
             if 数量 is None:
-                发凭证(token, {"event": "error", "reason": "无法读取作业活动进程数"})
-                终止作业(job)
-                等待归零(job, 2.0)
-                return 5
-
-            if 助手码 is not None and 数量 == 0:
-                return 发出成功凭证(token, 助手码, 故障注入)
-
-            if 助手码 is not None and 数量 > 0:
+                return 收尾("error", "无法读取作业活动进程数", 强制=True)
+            if helper.poll() is not None:
+                if 数量 == 0:
+                    return 收尾("closed")
                 if 等待宽限至 is None:
                     等待宽限至 = time.monotonic() + 2.0
                 elif time.monotonic() >= 等待宽限至:
-                    终止作业(job)
-                    已归零 = 等待归零(job, 2.0)
-                    数量2 = 活动进程数(job)
-                    if 已归零 and 数量2 == 0:
-                        return 发出成功凭证(token, 助手码, 故障注入, {"forced": True})
-                    发凭证(token, {"event": "error", "reason": "作业活动进程未归零"})
-                    return 5
-            else:
-                等待宽限至 = None
+                    return 收尾("forced", 强制=True)
             time.sleep(0.02)
     except Exception as 错误:
-        try:
-            发凭证(token, {"event": "error", "reason": "监督器异常：" + str(错误)})
-        except Exception:
-            pass
-        终止作业(job)
-        等待归零(job, 2.0)
-        return 1
+        return 收尾("error" if 已启动 else "protection-error", str(错误), 强制=True)
     finally:
         if not 已启动 and helper is not None:
             清理未启动助手(helper)

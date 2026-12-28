@@ -6,13 +6,12 @@ import { createServer } from "node:http";
 import { createHash, randomBytes } from "node:crypto";
 import { fork } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { 记临时目录 } from "./helpers.mjs";
 import { 创建浏览器生命周期 } from "./浏览器生命周期.mjs";
 import { 创建作业防护启动器 } from "./浏览器作业防护.mjs";
+import { 创建测试轮次 } from "./测试轮次目录.mjs";
 
 const 此处 = dirname(fileURLToPath(import.meta.url));
 const 仓库根 = join(此处, "..");
@@ -31,12 +30,16 @@ const 宿主 = await import("../lib/panel-host.js");
 
 const 所有者 = { principal: { kind: "owner" } };
 const 非所有者 = { principal: { kind: "member" } };
-const 根目录 = 记临时目录(mkdtempSync(join(tmpdir(), "wb-browser-data-")));
+const 显式截图目录 = process.env.DSH_WAYBILL_SCREENSHOT_DIR || process.env.WB_SCREENSHOT_DIR || null;
+const 夹具配置名 = ["jia", "yi", "jia-new", ...Array.from({ length: 9 }, (_, 编号) => "id-" + 编号)];
+const 轮次 = 创建测试轮次({
+  夹具子目录: 夹具配置名.flatMap(名 => ["queue-" + 名, "wt-" + 名]),
+  显式截图目录,
+});
+const 根目录 = 轮次.夹具目录;
 function 配置(名, 额外 = {}) {
   const q = join(根目录, "queue-" + 名);
   const wt = join(根目录, "wt-" + 名);
-  mkdirSync(q, { recursive: true });
-  mkdirSync(wt, { recursive: true });
   return Object.assign({ queueDir: q, sessionId: "session-" + 名 + "-0000", worktree: wt, expectedBranch: "main", pollMs: 3000, enable: true }, 额外);
 }
 function 条目(id, cfg, 额外 = {}) { return { options: { id, name: "dsh-waybill", config: cfg }, disabled: 额外.disabled === true, fiber: { state: 额外.fiberState === undefined ? 2 : 额外.fiberState } }; }
@@ -359,13 +362,14 @@ let 异常们 = [];
 let 起源;
 let sid;
 let 截图目录;
-const 作业防护 = 创建作业防护启动器();
+const 作业防护 = 创建作业防护启动器({ 轮次 });
 const 浏览器生命周期 = 创建浏览器生命周期({
   spawn: 作业防护.spawn,
   进程树: 作业防护.进程树,
   请求收尾: 作业防护.请求收尾,
   兜底终止: 作业防护.兜底终止,
-  建目录: () => mkdtempSync(join(tmpdir(), "wb-edge-profile-")),
+  建目录: () => 轮次.配置目录,
+  删目录: () => { 轮次.确认已回收(); },
   收到事件: 消息 => { if (消息.method === "Runtime.exceptionThrown") 异常们.push(消息.params); },
 });
 test.after(async () => {
@@ -381,13 +385,14 @@ function 发(method, params, sessionId) {
   return 浏览器生命周期.发(method, params, sessionId);
 }
 try {
-  await 浏览器生命周期.启动(候选浏览器(), async () => {
+  await 浏览器生命周期.启动(候选浏览器(), async 信息 => {
     const 目标 = await 发("Target.createTarget", { url: "about:blank" });
     const 附 = await 发("Target.attachToTarget", { targetId: 目标.targetId, flatten: true });
     sid = 附.sessionId;
     await 发("Page.enable", {}, sid);
     await 发("Runtime.enable", {}, sid);
-    截图目录 = (() => { const d = join(tmpdir(), "wb-panel-shots-" + Date.now()); mkdirSync(d, { recursive: true }); return d; })();
+    await 作业防护.准备夹具(信息.子);
+    截图目录 = 轮次.截图目录;
     console.log("SCREENSHOT_DIR=" + 截图目录);
   });
 } catch (错误) {
@@ -470,7 +475,7 @@ async function 截图(名) {
   assert.ok(buf.length > 3000, "截图字节过小：" + 名);
   assert.equal(buf.slice(1, 4).toString("ascii"), "PNG");
   const 文件 = join(截图目录, 名);
-  writeFileSync(文件, buf);
+  writeFileSync(文件, buf, { flag: "wx" });
   return 文件;
 }
 function 重置状态(选项 = {}) {
