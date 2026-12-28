@@ -4,13 +4,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createHash, randomBytes } from "node:crypto";
-import { fork, spawn } from "node:child_process";
+import { fork } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { 记临时目录 } from "./helpers.mjs";
+import { 创建浏览器生命周期 } from "./浏览器生命周期.mjs";
 
 const 此处 = dirname(fileURLToPath(import.meta.url));
 const 仓库根 = join(此处, "..");
@@ -353,78 +354,44 @@ function 候选浏览器() {
   for (const p of [...环境, ...列]) if (p && existsSync(p) && !环境.includes(p)) 环境.push(p);
   return [...new Set(环境)];
 }
-function 尝试启动浏览器(路径) {
-  return new Promise((resolve, reject) => {
-    const 用户目录 = 记临时目录(mkdtempSync(join(tmpdir(), "wb-edge-profile-")));
-    const 子 = spawn(路径, ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--hide-scrollbars", "--remote-debugging-port=0", "--user-data-dir=" + 用户目录, "about:blank"]);
-    let 输出 = "";
-    let 已结束 = false;
-    const 收尾 = () => { try { 子.kill(); } catch (e) {} try { rmSync(用户目录, { recursive: true, force: true }); } catch (e) {} };
-    const 限 = setTimeout(() => {
-      if (已结束) return;
-      已结束 = true;
-      收尾();
-      reject(new Error("启动超时（未出现 DevTools 监听）：" + 输出.slice(-300)));
-    }, 15000);
-    const 处理输出 = (d) => {
-      if (已结束) return;
-      输出 += String(d);
-      const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(输出);
-      if (m) {
-        已结束 = true;
-        clearTimeout(限);
-        resolve({ 路径, 子, 用户目录, wsUrl: m[1] });
-      }
-    };
-    子.stderr.on("data", 处理输出);
-    子.stdout.on("data", 处理输出);
-    子.on("error", (e) => { if (已结束) return; 已结束 = true; clearTimeout(限); 收尾(); reject(new Error("spawn 失败：" + String(e.message || e))); });
-    子.on("exit", (code, signal) => {
-      if (已结束) return;
-      已结束 = true;
-      clearTimeout(限);
-      收尾();
-      reject(new Error("浏览器提前退出 code=" + code + " signal=" + signal + "；输出：" + 输出.slice(-300)));
-    });
-  });
-}
-async function 启动浏览器() {
-  const 候选们 = 候选浏览器();
-  if (!候选们.length) throw new Error("找不到可用的 Chromium/Edge 浏览器（可用 DSH_TEST_BROWSER 指定）");
-  const 失败 = [];
-  for (const p of 候选们) {
-    try { return await 尝试启动浏览器(p); } catch (e) { 失败.push(p + " → " + String(e.message || e).slice(0, 240)); }
-  }
-  throw new Error("所有浏览器启动失败：" + 失败.join(" | "));
-}
-const 浏览器信息 = await 启动浏览器();
-const 浏览器 = 浏览器信息.子;
-const 用户目录 = 浏览器信息.用户目录;
-let ws = new WebSocket(浏览器信息.wsUrl);
-await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
-let 序号 = 0;
-const 待 = new Map();
 let 异常们 = [];
-ws.onmessage = (ev) => {
-  const msg = JSON.parse(String(ev.data));
-  if (msg.id) {
-    const p = 待.get(String(msg.id));
-    if (p) { 待.delete(String(msg.id)); if (msg.error) p.reject(new Error("CDP " + JSON.stringify(msg.error))); else p.resolve(msg.result); }
-  } else if (msg.method === "Runtime.exceptionThrown") 异常们.push(msg.params);
-};
-function 发(method, params, sessionId) {
-  const id = ++序号;
-  return new Promise((resolve, reject) => {
-    待.set(String(id), { resolve, reject });
-    ws.send(JSON.stringify({ id, method, params: params || {}, ...(sessionId ? { sessionId } : {}) }));
-  });
-}
-const 目标 = await 发("Target.createTarget", { url: "about:blank" });
-const 附 = await 发("Target.attachToTarget", { targetId: 目标.targetId, flatten: true });
-const sid = 附.sessionId;
-await 发("Page.enable", {}, sid);
-await 发("Runtime.enable", {}, sid);
 let 起源;
+let sid;
+let 截图目录;
+const 浏览器生命周期 = 创建浏览器生命周期({
+  建目录: () => mkdtempSync(join(tmpdir(), "wb-edge-profile-")),
+  收到事件: 消息 => { if (消息.method === "Runtime.exceptionThrown") 异常们.push(消息.params); },
+});
+test.after(async () => {
+  let 清理错误 = null;
+  try { await 浏览器生命周期.关闭(); } catch (错误) { 清理错误 = 错误; }
+  for (const res of 挂起响应们) { try { res.destroy(); } catch (e) {} }
+  挂起响应们.clear();
+  try { if (typeof 服务器.closeAllConnections === "function") 服务器.closeAllConnections(); } catch (e) {}
+  try { 服务器.close(); } catch (e) {}
+  if (清理错误) throw 清理错误;
+});
+function 发(method, params, sessionId) {
+  return 浏览器生命周期.发(method, params, sessionId);
+}
+try {
+  await 浏览器生命周期.启动(候选浏览器(), async () => {
+    const 目标 = await 发("Target.createTarget", { url: "about:blank" });
+    const 附 = await 发("Target.attachToTarget", { targetId: 目标.targetId, flatten: true });
+    sid = 附.sessionId;
+    await 发("Page.enable", {}, sid);
+    await 发("Runtime.enable", {}, sid);
+    截图目录 = (() => { const d = join(tmpdir(), "wb-panel-shots-" + Date.now()); mkdirSync(d, { recursive: true }); return d; })();
+    console.log("SCREENSHOT_DIR=" + 截图目录);
+  });
+} catch (错误) {
+  let 清理错误 = null;
+  try { await 浏览器生命周期.关闭(); } catch (e) { 清理错误 = e; }
+  if (清理错误 && !错误?.清理失败) {
+    throw new AggregateError([错误, 清理错误], "浏览器启动或初始化失败且清理失败");
+  }
+  throw 错误;
+}
 test.before(async () => {
   起源 = await 启动测试页面(服务器, url => 发("Page.navigate", { url }, sid));
   try { await 发("Browser.grantPermissions", { origin: 起源, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] }); } catch (e) {}
@@ -500,20 +467,6 @@ async function 截图(名) {
   writeFileSync(文件, buf);
   return 文件;
 }
-const 截图目录 = (() => { const d = join(tmpdir(), "wb-panel-shots-" + Date.now()); mkdirSync(d, { recursive: true }); return d; })();
-console.log("SCREENSHOT_DIR=" + 截图目录);
-
-test.after(async () => {
-  try { ws.close(); } catch (e) {}
-  try { 浏览器.kill(); } catch (e) {}
-  await 睡(150);
-  for (const res of 挂起响应们) { try { res.destroy(); } catch (e) {} }
-  挂起响应们.clear();
-  try { if (typeof 服务器.closeAllConnections === "function") 服务器.closeAllConnections(); } catch (e) {}
-  try { 服务器.close(); } catch (e) {}
-  try { rmSync(用户目录, { recursive: true, force: true }); } catch (e) {}
-});
-
 function 重置状态(选项 = {}) {
   状态.动态 = 选项.动态;
   状态.准备 = 选项.准备;
