@@ -1,6 +1,7 @@
 """安装时打包为 __main__.py。每个进程只处理一份已选版的调用。"""
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -10,21 +11,41 @@ from waybill_entry import _唯一, _答复, 根目录, 读取, 文件检查
 from waybill_mcp import 原申请, 配对入口, 申请
 
 
+def 读取端口(cfg):
+    if (not isinstance(cfg, dict) or not isinstance(cfg.get("service"), dict)
+            or set(cfg["service"]) != {"service", "serverKey"}):
+        raise ValueError()
+    if set(cfg) == {"service", "port"}:
+        return cfg["port"]
+    if set(cfg) != {"service", "runtime"} or not isinstance(cfg["runtime"], str):
+        raise ValueError()
+    path = Path(cfg["runtime"])
+    if (os.name != "nt" or len(path.drive) != 2 or not path.drive[0].isalpha()
+            or not path.is_absolute() or path.name != "runtime.json" or path.parent.name != "identity-v1"):
+        raise ValueError()
+    根目录(path.parent)
+    current = json.loads(读取(path, 1024).decode("utf-8"), object_pairs_hook=_唯一)
+    if (not isinstance(current, dict) or set(current) != {"service", "port"}
+            or current["service"] != cfg["service"]["service"] or type(current["port"]) is not int
+            or not 1 <= current["port"] <= 65535):
+        raise ValueError()
+    return current["port"]
+
+
 def 执行(root, params):
     # 只重开原库，避免文件丢失后生成新身份或遗忘旧请求。
     path = root / "requests.sqlite"
     db = None
     try:
         cfg = json.loads(读取(root / "endpoint.json", 2048).decode("utf-8"), object_pairs_hook=_唯一)
-        if set(cfg) != {"service", "port"} or set(cfg["service"]) != {"service", "serverKey"}:
-            raise ValueError()
+        port = 读取端口(cfg)
         if 文件检查(path).st_size == 0:
             raise ValueError()
         db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=2)
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("SELECT program,thread,invite,client,request FROM requests LIMIT 0")
         db.execute("SELECT program,thread,client,public,sealed FROM profiles LIMIT 0")
-        store = 配对入口(db, cfg["service"], cfg["port"])
+        store = 配对入口(db, cfg["service"], port)
         requests = 原申请(db)
     except Exception:
         if db is not None:

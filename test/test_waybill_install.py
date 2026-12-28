@@ -73,6 +73,38 @@ class 入口(unittest.TestCase):
             self.assertEqual(run.call_count, 1)
 
     @unittest.skipUnless(sys.platform == "win32", "DPAPI")
+    def test_重载地址每次核对且不能切回旧端口(self):
+        import waybill_worker
+        runtime = self.root / "identity-v1" / "runtime.json"
+        runtime.parent.mkdir()
+        sid = str(uuid.uuid4())
+        service = dict(service=sid, serverKey=ids._公钥(ids.Ed25519PrivateKey.generate()))
+        cfg = dict(service=service, runtime=str(runtime))
+        endpoint = self.root / "endpoint.json"
+        endpoint.write_text(json.dumps(cfg), encoding="ascii")
+        old = endpoint.read_bytes()
+        with patch("http.client.HTTPConnection") as http:
+            with self.assertRaises(ValueError):
+                install.更新端口(self.root, dict(service=service, port=1))
+            for port in (3012, 3013):
+                runtime.write_text(json.dumps(dict(service=sid, port=port)), encoding="ascii")
+                self.assertEqual(waybill_worker.读取端口(cfg), port)
+            for data in (dict(service=sid, port=0), dict(service=sid, port=True),
+                         dict(service=sid, port=65536), dict(service=sid, port=1, host="localhost"),
+                         dict(service=str(uuid.uuid4()), port=3013)):
+                runtime.write_text(json.dumps(data), encoding="ascii")
+                with self.assertRaises(ValueError):
+                    waybill_worker.读取端口(cfg)
+            runtime.write_text('{"port":1,"port":2,"service":"' + sid + '"}', encoding="ascii")
+            with self.assertRaises(ValueError):
+                waybill_worker.读取端口(cfg)
+            runtime.unlink()
+            with self.assertRaises(FileNotFoundError):
+                waybill_worker.读取端口(cfg)
+            self.assertEqual(endpoint.read_bytes(), old)
+            http.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "win32", "DPAPI")
     def test_换服务和错误证明不申请也不更换端口(self):
         cfg = dict(service=dict(service=str(uuid.uuid4()), serverKey=ids._公钥(ids.Ed25519PrivateKey.generate())), port=1)
         endpoint = self.root / "endpoint.json"

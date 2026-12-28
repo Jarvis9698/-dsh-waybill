@@ -57,7 +57,7 @@ def 启动(node, 目录, mode):
 
 @contextmanager
 def 安装(node, 目录):
-    from waybill_install import 首次准备, 更新端口, 组包
+    from waybill_install import 首次准备, 组包
     src = Path(__file__).resolve().parents[1] / "client"
     root = 目录 / "Waybill 客户端"
     记录 = dict(storeId=str(uuid.uuid4()))
@@ -65,8 +65,6 @@ def 安装(node, 目录):
     宿主文件.write_text(json.dumps(记录), encoding="ascii")
     with ExitStack() as 栈:
         操作, cfg = 栈.enter_context(启动(node, 目录, "create"))
-        记录["pin"] = cfg["service"]
-        宿主文件.write_text(json.dumps(记录), encoding="ascii")
         data = 组包(src)
         首次准备(root, cfg, lambda record: 操作(op="pair", record=record), data, hashlib.sha256(data).hexdigest())
 
@@ -75,13 +73,17 @@ def 安装(node, 目录):
 
         def 重开():
             nonlocal 操作
+            old = (root / "endpoint.json").read_bytes()
+            runtime = Path(cfg["runtime"])
+            port = json.loads(runtime.read_bytes())["port"]
             栈.close()
             if 停机登记数(目录) != 2:
                 raise RuntimeError("服务停机后应保存 A 和 B 两条档案")
             操作, new = 栈.enter_context(启动(node, 目录, "open"))
-            if new["service"] != 记录["pin"]:
-                raise RuntimeError("服务身份变化")
-            更新端口(root, new)
+            if new != {"ready": True} or (root / "endpoint.json").read_bytes() != old:
+                raise RuntimeError("服务身份或客户端安装记录变化")
+            if json.loads(runtime.read_bytes())["port"] == port:
+                raise RuntimeError("未覆盖端口变化")
 
         yield 管理, 重开, root
 
@@ -145,6 +147,9 @@ def 验证(codex, node, root):
     for src, dst in [("lib/public-invitations.js", root / "lib/public-invitations.js"),
                      ("lib/client-identity.js", root / "lib/client-identity.js"),
                      ("lib/service-identity.js", root / "lib/service-identity.js"),
+                     ("lib/identity-host.js", root / "lib/identity-host.js"),
+                     ("lib/panel-host.js", root / "lib/panel-host.js"),
+                     ("lib/atomic.js", root / "lib/atomic.js"),
                      ("test/身份服务夹具.mjs", 夹具 / "identity.mjs"),
                      ("test/公开邀请夹具.mjs", 夹具 / "fixture.mjs")]:
         shutil.copyfile(repo / src, dst)
@@ -237,11 +242,12 @@ def 验证(codex, node, root):
                 要求(模型申请(a, 邀请) == 首单, "压缩后的真实工具调用换档")
                 交错核对()
                 print("通过：同目录同名 A、B 交错核对，实际压缩完成后原回执仍只属于 A")
-            原申请 = 管理(op="view", inviteId=邀请["inviteId"])
-            重开服务()
-            要求(原申请.get("status") == "pending" and 管理(op="view", inviteId=邀请["inviteId"]) == 原申请,
-               "服务重启后原档案或申请未恢复")
-            print("通过：新 Node 进程认回原服务、两条档案及待审批记录，未重新配对")
+                原申请 = 管理(op="view", inviteId=邀请["inviteId"])
+                重开服务()
+                要求(原申请.get("status") == "pending" and 管理(op="view", inviteId=邀请["inviteId"]) == 原申请,
+                   "服务重启后原档案或申请未恢复")
+                要求(核对(a) == 首单, "已运行的 Codex 没有认回新进程")
+                print("通过：DSH WebServer 重开后原 Codex 进程自动认回服务与待审批申请")
             with 服务(codex, work, env) as call:
                 重开 = call("thread/resume", dict(params, threadId=a))["thread"]["id"]
                 要求(重开 == a and 核对(重开) == 首单, "重启后核对原号失败")

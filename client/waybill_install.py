@@ -98,7 +98,7 @@ def 切换版本(root, data, expected):
 def 更新端口(root, cfg):
     选择(root)
     old = json.loads(读取(root / "endpoint.json", 2048), object_pairs_hook=_唯一)
-    if (set(cfg) != {"port", "service"} or cfg["service"] != old["service"]
+    if (set(old) != {"port", "service"} or set(cfg) != {"port", "service"} or cfg["service"] != old["service"]
             or type(cfg["port"]) is not int or not 1 <= cfg["port"] <= 65535):
         raise ValueError("只允许原服务更新端口")
     path = root / "requests.sqlite"
