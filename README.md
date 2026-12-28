@@ -372,7 +372,8 @@ dsh-waybill 绑定的 DSH 对话是**无人值守的自动执行代理**：上�
 
 ## 测试
 
-    node --test --test-timeout=180000 "test/*.test.mjs"  # 含真实 Cordis、真实 webServer、真实 ConfigEditor、真实 client-modules 发现、无头浏览器、双包与故障恢复
+    # 测试01验收前暂停以下全量命令，详见 docs/测试01浏览器资源回收.md
+    # node --test --test-timeout=180000 "test/*.test.mjs"  # 含真实 Cordis、真实 webServer、真实 ConfigEditor、真实 client-modules 发现、无头浏览器、双包与故障恢复
     python -m unittest discover -s test -p "test_*.py"   # 客户端回归，含离线帮助和旧版兼容
 
 `test/真实Cordis.test.mjs` 会加载本机安装的 DSH 运行时（真实 Context / ToolsService / ctx.plugin()）验证插件能真正加载、
