@@ -38,6 +38,7 @@ import os
 import random
 import re
 import socket
+import stat
 import string
 import sys
 import time
@@ -461,8 +462,10 @@ def _公开帮助对象(topic):
         "version": __version__,
         "offline": True,
         "usage": "python client/it_master.py help [handshake|tips] [--json]",
-        "commands": ["help", "help handshake", "help tips", "handshake", *_旧版本机命令],
+        "commands": ["help", "help handshake", "help tips", "handshake", "check", *_旧版本机命令],
         "handshakeUsage": "handshake --json",
+        "checkAvailable": True,
+        "checkUsage": "check --json [--client-id ID]",
         "publicHelpCommands": ["help", "help handshake", "help tips"],
         "legacyCommands": list(_旧版本机命令),
         "legacyCommandNote": "现有本机文件队列命令仍需本地配置与明确目标；公开帮助不读取或展示目标别名、队列、授权、会话或凭据。",
@@ -513,6 +516,7 @@ def _渲染公开帮助(topic):
         "  help handshake      查看握手用途、授权边界与失败处理",
         "  help tips           查看可选拆单技巧与示例",
         "  handshake --json    检查已配置的本机入口与协议，不申请授权",
+        "  check --json        离线检查分次调用条件，按需提供 --client-id 公开编号",
         "  现有本机文件队列命令（需本地配置）：" + " / ".join(_旧版本机命令),
         "主题：" + " / ".join(d["topics"]),
         d["next"],
@@ -1110,6 +1114,90 @@ def _绑定目录():
     return 路径
 
 
+def _核对当前脚本():
+    # 只同当前正在运行的脚本进行路径比较，不探测环境变量指定的其他文件。
+    入口 = os.environ.get("DSH_WAYBILL_CLIENT", "")
+    if not 入口:
+        return "not_configured"
+    路径 = Path(入口)
+    if not 路径.is_absolute() or ".." in 路径.parts or 路径 != Path(__file__):
+        return "mismatch"
+    return "matched"
+
+
+def _管道输入():
+    # 非交互也可能是普通文件。只看描述符类型，不消费任何输入，无法判定上游是否可信。
+    try:
+        return not sys.stdin.isatty() and stat.S_ISFIFO(os.fstat(sys.stdin.fileno()).st_mode)
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _登记外观(编号):
+    """指定目录、指定公开编号。只看文件元数据，不枚举、不解密、不联网。"""
+    if sys.platform != "win32":
+        return "unsupported", None
+    if not os.environ.get("DSH_WAYBILL_PROFILE"):
+        return "not_configured", None
+    try:
+        目录 = _绑定目录()
+    except (ValueError, OSError, RuntimeError):
+        return "invalid", None
+    if not 编号:
+        return "configured", None
+    try:
+        s = (目录 / (编号 + ".dpapi")).lstat()
+        if (s.st_nlink != 1 or s.st_file_attributes & 0x400 or not stat.S_ISREG(s.st_mode)
+                or not 0 < s.st_size <= 4096):
+            return "configured", "invalid"
+        return "configured", "present_unverified"
+    except FileNotFoundError:
+        return "configured", "absent"
+    except (ValueError, OSError):
+        return "configured", "unknown"
+
+
+def _接入检查(args):
+    # 与 help、handshake 分开。这里检查当前进程的 Windows 分次调用条件，不接收绑定码。
+    if args != ["--json"] and not (len(args) == 3 and args[:2] == ["--json", "--client-id"]
+                                     and _绑定编号.fullmatch(args[2])):
+        _绑定输出(ok=False, code="invalid_argument", next="只支持 check --json，可追加 --client-id 和本次登记的公开编号。")
+        return 2
+    入口 = _核对当前脚本()
+    端口 = os.environ.get(_握手端口变量, "")
+    端口状态 = ("not_configured" if not 端口 else
+              "configured" if re.fullmatch(r"[1-9][0-9]{0,4}", 端口) and int(端口) <= 65535 else "invalid")
+    管道 = _管道输入()
+    目录 = 身份 = None
+    if 入口 != "matched":
+        原因, 建议 = "client_entry", "先在调用程序中核对已批准的配套脚本入口，再重新检查。"
+    elif 端口状态 != "configured":
+        原因, 建议 = "port_entry", "请在调用程序中配置已核实的本机服务端口，再重新检查。"
+    else:
+        目录, 身份 = _登记外观(args[2] if len(args) == 3 else None)
+        if 目录 == "unsupported":
+            原因, 建议 = "unsupported", "当前平台不支持 Windows 分次登记。请核对调用方式。"
+        elif 目录 != "configured":
+            原因, 建议 = "profile", "请由维护者准备本次调用专用的身份目录，并确认当前进程已使用该目录。"
+        elif 身份 is None:
+            原因, 建议 = "identity_unknown", "未指定本次登记的公开编号。请向启动器核对，未登记时先请用户确认登记。"
+        elif 身份 == "absent":
+            原因, 建议 = "identity_missing", "指定的登记文件不存在。请核对原编号和目录，不要重复申请。"
+        elif 身份 != "present_unverified":
+            原因, 建议 = "identity_unverified", "无法核对登记文件。请保留现场，让维护者检查原登记。"
+        elif 管道 is not True:
+            原因, 建议 = "input_channel", "未检测到输入管道。请使用受信启动器，不要把绑定码填入命令行。"
+        else:
+            原因, 建议 = "local_only", "本地条件初查通过。登记有效性与管道来源未验证，仍需核对握手和申请权限。"
+    _绑定输出(ok=True, offline=True, clientVersion=__version__, code=原因,
+            clientReady=True, clientEntry=入口, port=端口状态, profile=目录, identityFile=身份,
+            hostChecked=False, hostReachable=None, compatible=None, identityReady=None,
+            stdinPipe=管道, controlledInput=None,
+            canApply=None if 原因 in ("local_only", "identity_unknown", "identity_unverified") else False,
+            next=建议)
+    return 0
+
+
 def _检查绑定身份(x, 登记):
     if not isinstance(x, dict) or set(x) != ({"credential", "clientId", "expiresAt"} | ({"instanceId"} if 登记 else set())):
         raise ValueError()
@@ -1229,6 +1317,8 @@ def main() -> int:
     argv = sys.argv[1:]
     if argv and argv[0] == "help":
         return _公开帮助入口(argv[1:])
+    if argv and argv[0] == "check":
+        return _接入检查(argv[1:])
     if argv and argv[0] == "handshake":
         return _公开握手入口(argv[1:])
     if argv and argv[0] in ("binding-session", "binding-open", "binding-call"):

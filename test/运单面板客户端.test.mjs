@@ -260,6 +260,10 @@ const 服务器 = createServer(async (req, res) => {
         res.writeHead(403).end();
         return;
       }
+      // 项目预览必须在浏览器发起与收到请求之间定时。给模拟服务留出跨进程时钟粒度，
+      // 避免同一毫秒内 Node 和 Edge 的取整差异。真实客户端仍按原上下界严格校验。
+      const 项目预览 = 区 === "projects" && op === "preview";
+      if (项目预览) await 睡(20);
       let 响应;
       if (["projects", "targets", "sessions", "invitations", "legacy", "setup", "cleanup"].includes(区)) 响应 = d[区](op, JSON.parse(body));
       else if (op === "indicators" && typeof d.indicators === "function") 响应 = d.indicators(JSON.parse(body), d);
@@ -268,6 +272,7 @@ const 服务器 = createServer(async (req, res) => {
       if (!status) { res.destroy(); return; }
       if (status === "cut") { if (delay) await 睡(delay); 发截断响应(res, 200); return; }
       const text = JSON.stringify(data);
+      if (项目预览) await 睡(20);
       if (delay) await 睡(delay);
       if (!res.destroyed) res.writeHead(status, { "Content-Type": "application/json" }).end(text);
       return;
@@ -957,7 +962,7 @@ test("D2 过期、预览身份不符或意外扩权，禁止确认", async () =>
   await 等待条件("document.body.innerText.includes('已到期')", 3600);
   assert.equal(d.请求().length, 2);
   for (const 改 of [x => { x.cwd += "2"; }, x => { x.rule.actions.unshift("dispatch"); }, x => { x.previous = x.rule; },
-    x => { x.rule.expiresAt += 3600000; }, x => { x.confirmBy += 10; }]) {
+    x => { x.rule.expiresAt += 3600000; }, x => { x.rule.expiresAt -= 120000; }, x => { x.confirmBy += 10; }]) {
     const e = 项目样本();
     const 原 = e.projects;
     e.projects = (op, b) => {
@@ -2397,6 +2402,30 @@ test("C2 标题：刷新更新、重名追加短标识、无标题回退、仅�
 });
 
 const 公开握手文案 = "请只检查 Waybill，使用已核准的本机 Python 和 PowerShell。仅当 DSH_WAYBILL_CLIENT 已指向可信的配套脚本绝对路径时，才执行以下检查。\n先运行 python -I -B \"$env:DSH_WAYBILL_CLIENT\" help --json\n仅当帮助成功且 handshakeAvailable 为 true 时，再运行一次 python -I -B \"$env:DSH_WAYBILL_CLIENT\" handshake --json\n入口缺失、版本不支持或检查失败就停止。不要搜索安装、读取项目或对话、使用授权、申请绑定、派单、安装软件或修改配置。\n简短说明客户端是否可用、插件是否可达、协议是否兼容及下一步。未知项请标明未知，不要输出路径、端口或凭据。";
+
+test("接入01 公开离线检查不夹带身份或发码，握手仍独立", async () => {
+  await 打开页();
+  await 等待列表();
+  await 打开使用说明();
+  const 说明 = "window.__h.找弹窗('使用说明')";
+  await 点按钮("复制接入检查指令", 说明);
+  await 等待条件(说明 + ".innerText.includes('已复制接入检查指令')", 3000);
+  const 文案 = await 读剪贴板();
+  assert.equal(文案, await 求值(说明 + ".querySelector('textarea[aria-label=接入检查指令]').value"));
+  assert.match(文案, /help --json[\s\S]+checkAvailable[\s\S]+check --json/);
+  for (const 禁词 of ["binding-open", "binding-call", "handshake --json", 甲配置.queueDir, 甲配置.sessionId, 根目录]) {
+    assert.ok(!文案.includes(禁词));
+  }
+  const 路径 = join(仓库根, "docs", "运单使用说明.md");
+  if (existsSync(路径)) {
+    const 文档 = readFileSync(路径, "utf8").replace(/\r\n/g, "\n");
+    assert.equal(文案, [...文档.matchAll(/\x60{3}text\n([\s\S]*?)\n\x60{3}/g)][1][1]);
+  }
+  await 点按钮("复制握手指令", 说明);
+  await 等待条件(说明 + ".innerText.includes('已复制握手指令')", 3000);
+  assert.equal(await 读剪贴板(), 公开握手文案);
+  assert.equal(await 求值(说明 + ".innerText.includes('已复制接入检查指令')"), false);
+});
 
 test("C3 使用说明：教程文案、握手指令与文档一致、复制不发起握手、返回列表保留状态", async () => {
   await 打开页();

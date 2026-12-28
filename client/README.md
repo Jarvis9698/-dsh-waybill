@@ -24,6 +24,24 @@ python client/it_master.py help tips
 
 `help handshake` 只解释握手。`handshakeAvailable: true` 表示脚本支持探测，`hostChecked: false` 表示这次帮助没有连接宿主。旧 `--help` 可能列出本机登记的别名，避免把它作为公开说明转发。
 
+## 申请前检查
+
+接入01 开发版支持离线检查 Windows 分次调用。先执行 `help --json`，只有 `checkAvailable: true` 才使用下列命令。RC.6 已安装客户端没有此项。版本字符串相同也要核对能力，不能直接替换脚本。检查在实际准备调用的进程环境中运行。
+
+```powershell
+python -I -B "$env:DSH_WAYBILL_CLIENT" check --json
+```
+
+若受信启动器已有本对话登记的公开编号，可在末尾追加 `--client-id <编号>`。不提供时不枚举目录、不猜身份。命令不读取输入内容、不联网、不解密或登记。它只对比脚本入口与当前脚本的路径，检查端口格式、指定目录、可选的登记文件元数据和标准输入类型。不能据此验证脚本来源。
+
+| 返回值 | 如何理解 |
+| --- | --- |
+| `ok`、`code`、`next` | 检查是否正常执行、最先需要处理的条件及建议。`ok: true` 不表示能发码 |
+| `clientEntry`、`port` | 脚本入口是否匹配，端口是否已配置且格式正确。服务与协议另行握手 |
+| `profile`、`identityFile` | 专用目录及指定文件的外观。空值为未核对。`present_unverified` 不代表凭据仍有效 |
+| `stdinPipe`、`controlledInput` | 是否检测到管道。来源可信度始终未知，由调用方核对 |
+| `canApply` | 明确受阻为 false，其余为未知。未证明可以安全提交前不发码 |
+
 ## 本机握手
 
 适用于同机运行的开发版面板与配套 Python 单文件。RC.1 不支持。外部智能体需要能在自己的执行环境中运行已核准的 Python 3 和 PowerShell，并能直连目标 DSH 现有的本机 HTTP 服务。容器、沙箱、远端终端的回环地址可能指向不同环境。

@@ -1196,5 +1196,95 @@ class D21分次客户端测试(unittest.TestCase):
         self.assertEqual(self.服务.异常, [])
 
 
+class 接入01离线检查(unittest.TestCase):
+    编号 = "11111111-1111-4111-8111-111111111111"
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.根 = Path(t.name).resolve()
+        self.脚本 = self.根 / "配套 脚本.py"
+        self.脚本.write_bytes(Path(it_master.__file__).read_bytes())
+        self.环境 = {k: v for k, v in os.environ.items() if not k.upper().startswith("DSH_")}
+        self.环境.update(DSH_WAYBILL_CLIENT=str(self.脚本), DSH_WAYBILL_PORT="46837",
+                       DSH_WAYBILL_PROFILE=str(self.根))
+        self.文件 = self.根 / (self.编号 + ".dpapi")
+
+    def 执行(self, *参数, 输入=None):
+        前 = list(self.根.iterdir())
+        r = subprocess.run([sys.executable, "-I", "-B", str(self.脚本), "check", *参数],
+                           env=self.环境, cwd=self.根, stdin=输入,
+                           input=None if 输入 else b"UNREAD_PRIVATE_DATA\n", capture_output=True, timeout=6)
+        self.assertEqual(r.stderr, b"")
+        self.assertEqual(len(r.stdout.splitlines()), 1)
+        d = json.loads(r.stdout)
+        self.assertEqual(list(self.根.iterdir()), 前)
+        for 隐私 in ["UNREAD", "SECRET", self.编号, self.根.name, self.脚本.name, "46837", ".dpapi"]:
+            self.assertNotIn(隐私, str(d))
+        if d["ok"]:
+            self.assertEqual(r.returncode, 0)
+            self.assertTrue(d["offline"] and d["clientReady"])
+            self.assertFalse(d["hostChecked"])
+            for k in ("identityReady", "hostReachable", "compatible", "controlledInput"):
+                self.assertIsNone(d[k])
+            self.assertIsNot(d["canApply"], True)
+        else:
+            self.assertEqual(r.returncode, 2)
+        return d
+
+    def test_帮助声明及错误参数不回显(self):
+        self.assertTrue(it_master._公开帮助对象(None)["checkAvailable"])
+        for a in [[], ["--json", "SECRET"], ["--client-id", self.编号, "--json"],
+                  ["--json", "--client-id", "SECRET"], ["--json", "--json"]]:
+            self.assertEqual(self.执行(*a)["code"], "invalid_argument")
+
+    def test_脚本端口缺失或不匹配不碰身份目录(self):
+        for 值 in ["", "SECRET", "relative/path", str(self.根 / "other.py")]:
+            self.环境["DSH_WAYBILL_CLIENT"] = 值
+            d = self.执行("--json")
+            self.assertEqual(d["code"], "client_entry")
+            self.assertIsNone(d["profile"])
+        self.环境["DSH_WAYBILL_CLIENT"] = str(self.脚本)
+        for 值 in ["", "0001", "0", "65536", "８０", "SECRET"]:
+            self.环境["DSH_WAYBILL_PORT"] = 值
+            d = self.执行("--json")
+            self.assertEqual(d["code"], "port_entry")
+            self.assertIsNone(d["identityFile"])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows 分次调用")
+    def test_只看指定文件外观_不认定身份有效或管道可信(self):
+        a = ["--json", "--client-id", self.编号]
+        self.assertEqual(self.执行(*a)["code"], "identity_missing")
+        self.文件.write_bytes(b"SECRET")
+        self.assertEqual(self.执行("--json")["code"], "identity_unknown")
+        d = self.执行(*a)
+        self.assertEqual((d["code"], d["identityFile"]), ("local_only", "present_unverified"))
+        self.assertIs(d["stdinPipe"], True)
+        self.assertIsNone(d["canApply"])
+        with self.脚本.open("rb") as f:
+            self.assertEqual(self.执行(*a, 输入=f)["code"], "input_channel")
+            self.assertEqual(f.tell(), 0)
+        self.assertEqual(self.文件.read_bytes(), b"SECRET")
+        self.文件.write_bytes(b"")
+        self.assertEqual(self.执行(*a)["identityFile"], "invalid")
+        for 路径 in ["", str(self.根 / "SECRET"), "relative"]:
+            self.环境["DSH_WAYBILL_PROFILE"] = 路径
+            self.assertEqual(self.执行(*a)["code"], "profile")
+
+    def test_不连接_不登记_不枚举_不读正文(self):
+        self.环境["DSH_WAYBILL_CLIENT"] = str(Path(it_master.__file__))
+        self.文件.write_bytes(b"SECRET")
+        with contextlib.ExitStack() as 栈:
+            栈.enter_context(mock.patch.dict(os.environ, self.环境, clear=True))
+            for obj, k in [(socket, "socket"), (Path, "open"), (Path, "iterdir"),
+                           (it_master, "_保护绑定数据"), (it_master, "_绑定会话入口"),
+                           (it_master, "探测本机握手")]:
+                栈.enter_context(mock.patch.object(obj, k, side_effect=AssertionError(k)))
+            out = 栈.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            self.assertEqual(it_master._接入检查(["--json", "--client-id", self.编号]), 0)
+            d = json.loads(out.getvalue())
+            self.assertEqual(d["profile"], "configured" if sys.platform == "win32" else "unsupported")
+
+
 if __name__ == "__main__":
     unittest.main()
