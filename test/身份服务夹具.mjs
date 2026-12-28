@@ -1,17 +1,19 @@
 // 临时宿主。只有父进程的标准输入能调用管理方法，回环接口仅接受两阶段持有证明。
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
-import { generateKeyPairSync, randomUUID } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
-import { 创建身份入口 } from "../lib/client-identity.js";
+import { readFileSync, realpathSync } from "node:fs";
+import { basename } from "node:path";
+import { 首次创建服务身份, 打开服务身份 } from "../lib/service-identity.js";
 
-const db = new DatabaseSync(":memory:");
+if (basename(process.argv[1]) !== "identity.mjs") throw new Error("限临时夹具");
+const cfg = JSON.parse(readFileSync("fixture-host.json", "utf8"));
 const owner = {};
-const api = 创建身份入口({
-  db, service: randomUUID(), 服务私钥: generateKeyPairSync("ed25519").privateKey,
+const 选项 = {
+  parent: realpathSync.native("."), storeId: cfg.storeId,
   允许配对: x => x === owner, 核对管理: x => x === owner,
   核对目标: x => x.sessionId === "fixture" && x.createdAt === 1 && x.revision === 1
-});
+};
+const api = await (process.argv[2] === "create" ? 首次创建服务身份(选项) : 打开服务身份(选项, cfg.pin));
 const server = createServer(async (req, res) => {
   try {
     if (req.method !== "POST" || req.url !== "/waybill/identity" || req.headers.origin ||
@@ -37,12 +39,11 @@ try {
     if (msg.op === "pair") out = api.配对(owner, msg.record);
     else if (msg.op === "issue") out = api.生成(owner, { sessionId: "fixture", createdAt: 1, revision: 1 });
     else if (msg.op === "view") out = api.管理(owner, msg.inviteId);
-    else if (msg.op === "count") out = db.prepare("SELECT count(*) AS n FROM verified_profiles").get().n;
     else throw new Error("未知夹具操作");
     console.log(JSON.stringify(out));
   }
 } finally {
   server.close();
   server.closeAllConnections();
-  db.close();
+  api.关闭();
 }

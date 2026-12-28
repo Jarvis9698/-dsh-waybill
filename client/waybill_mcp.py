@@ -86,7 +86,10 @@ def 申请(params, 请求库, 取通道):
         return _答复("not_submitted", reason="not_paired")
     try:
         # 受信安装组件按来源取通道。编号只供比对，不能替代服务端的持有证明。
-        client, 发送 = 取通道(来源)
+        channel = 取通道(来源)
+        if channel is None:
+            return _答复("not_submitted", reason="account_unavailable")
+        client, 发送 = channel
         if (not callable(发送) or not isinstance(client, str) or not _对话.fullmatch(client)
                 or uuid.UUID(client).version != 4):
             raise ValueError()
@@ -154,9 +157,10 @@ def 运行(请求库=None, 取通道=None, 输入=None, 输出=None):
         输出.flush()
 
 
-def 运行已配对(db, 服务, 当前账号, 端口, 输入=None, 输出=None):
-    """只由安装组件传入已核验分区和端口。工具参数不能选择服务或账号。"""
+def 运行已配对(db, 服务, 同宿主调用, 端口, 输入=None, 输出=None):
+    """安装组件传入与发起 MCP 调用的宿主相同的 RPC 通道。工具参数不能选择服务或账号。"""
     from http.client import HTTPConnection
+    from codex_account import Codex账号, 账号不可用
     from waybill_identity import 本机档案
 
     if type(端口) is not int or not 1 <= 端口 <= 65535:
@@ -177,12 +181,24 @@ def 运行已配对(db, 服务, 当前账号, 端口, 输入=None, 输出=None):
         finally:
             conn.close()
 
+    # 只有有效工具调用才读账号。连接协商、工具发现和普通消息不触发查询。
     try:
-        档案 = 本机档案(db, 服务, "codex", 当前账号, 交换)
+        当前账号 = Codex账号(同宿主调用, 服务["service"])
         请求库 = 原申请(db)
     except (ValueError, TypeError, KeyError, sqlite3.Error):
         return 运行(输入=输入, 输出=输出)
-    return 运行(请求库, 档案.取通道, 输入, 输出)
+    档案 = None
+
+    def 取通道(来源):
+        nonlocal 档案
+        try:
+            if 档案 is None:
+                档案 = 本机档案(db, 服务, "codex", 当前账号, 交换)
+            return 档案.取通道(来源)
+        except 账号不可用:
+            return None
+
+    return 运行(请求库, 取通道, 输入, 输出)
 
 
 if __name__ == "__main__":

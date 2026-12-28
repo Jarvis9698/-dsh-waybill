@@ -1,7 +1,6 @@
 """Windows 隔离专项。真实 Codex、MCP、双端档案和公开邀请。固定模型响应、模拟账号和管理登录。"""
 import json
-from contextlib import contextmanager
-import secrets
+from contextlib import contextmanager, ExitStack
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,6 +19,21 @@ def 节点(node, root, **操作):
     return json.loads(r.stdout)
 
 
+def 模拟账号(method, params):
+    if method != "account/read" or params != {"refreshToken": False}:
+        raise ValueError()
+    return dict(account=dict(type="chatgpt"), userId="fixture-user", workspaceRouting=dict(chatgptAccountId="fixture-scope"))
+
+
+def 停机登记数(目录):
+    uri = (目录 / "identity-v1" / "service.sqlite").as_uri() + "?mode=ro"
+    db = sqlite3.connect(uri, uri=True)
+    try:
+        return db.execute("SELECT count(*) FROM verified_profiles WHERE active=1").fetchone()[0]
+    finally:
+        db.close()
+
+
 def 工具():
     root = Path(__file__).resolve().parent
     if Path(__file__).name != "probe.py" or not (root / "fixture.mjs").is_file():
@@ -29,16 +43,15 @@ def 工具():
     cfg = json.loads((root / "fixture.json").read_bytes())
     db = sqlite3.connect(root / "requests.sqlite")
     try:
-        waybill_mcp.运行已配对(db, cfg["service"], lambda: cfg["scope"], cfg["port"])
+        waybill_mcp.运行已配对(db, cfg["service"], 模拟账号, cfg["port"])
     finally:
         db.close()
 
 
 @contextmanager
-def 安装(node, 目录):
+def 启动(node, 目录, mode):
     sys.path.insert(0, str(目录))
-    from waybill_identity import 准备程序
-    child = subprocess.Popen([node, str(目录 / "identity.mjs")], cwd=目录, stdin=subprocess.PIPE,
+    child = subprocess.Popen([node, str(目录 / "identity.mjs"), mode], cwd=目录, stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
     timer = threading.Timer(50, child.kill)
     timer.start()
@@ -48,16 +61,7 @@ def 安装(node, 目录):
             child.stdin.flush()
             return json.loads(child.stdout.readline())
         cfg = json.loads(child.stdout.readline())
-        cfg["scope"] = secrets.token_hex(32)
-        db = sqlite3.connect(目录 / "requests.sqlite")
-        try:
-            record = 准备程序(db, cfg["service"], "codex", lambda: cfg["scope"])
-            if not 管理(op="pair", record=record):
-                raise RuntimeError("隔离配对失败")
-        finally:
-            db.close()
-        (目录 / "fixture.json").write_text(json.dumps(cfg), encoding="ascii")
-        yield 管理
+        yield 管理, cfg
     finally:
         timer.cancel()
         try:
@@ -69,6 +73,43 @@ def 安装(node, 目录):
         finally:
             child.stdout.close()
             timer.join()
+
+
+@contextmanager
+def 安装(node, 目录):
+    sys.path.insert(0, str(目录))
+    from waybill_identity import 准备程序
+    from codex_account import Codex账号
+    记录 = dict(storeId=str(uuid.uuid4()))
+    宿主文件 = 目录 / "fixture-host.json"
+    宿主文件.write_text(json.dumps(记录), encoding="ascii")
+    with ExitStack() as 栈:
+        操作, cfg = 栈.enter_context(启动(node, 目录, "create"))
+        记录["pin"] = cfg["service"]
+        宿主文件.write_text(json.dumps(记录), encoding="ascii")
+        db = sqlite3.connect(目录 / "requests.sqlite")
+        try:
+            record = 准备程序(db, cfg["service"], "codex", Codex账号(模拟账号, cfg["service"]["service"]))
+            if not 操作(op="pair", record=record):
+                raise RuntimeError("隔离配对失败")
+        finally:
+            db.close()
+        (目录 / "fixture.json").write_text(json.dumps(cfg), encoding="ascii")
+
+        def 管理(**msg):
+            return 操作(**msg)
+
+        def 重开():
+            nonlocal 操作
+            栈.close()
+            if 停机登记数(目录) != 2:
+                raise RuntimeError("服务停机后应保存 A 和 B 两条档案")
+            操作, new = 栈.enter_context(启动(node, 目录, "open"))
+            if new["service"] != 记录["pin"]:
+                raise RuntimeError("服务身份变化")
+            (目录 / "fixture.json").write_text(json.dumps(new), encoding="ascii")
+
+        yield 管理, 重开
 
 
 class 固定响应(BaseHTTPRequestHandler):
@@ -123,6 +164,8 @@ def 验证(codex, node, root):
     夹具 = root / "test"
     for src, dst in [("lib/public-invitations.js", root / "lib/public-invitations.js"),
                      ("lib/client-identity.js", root / "lib/client-identity.js"),
+                     ("lib/service-identity.js", root / "lib/service-identity.js"),
+                     ("client/codex_account.py", 夹具 / "codex_account.py"),
                      ("test/身份服务夹具.mjs", 夹具 / "identity.mjs"),
                      ("client/it_master.py", 夹具 / "it_master.py"),
                      ("client/waybill_identity.py", 夹具 / "waybill_identity.py"),
@@ -131,9 +174,8 @@ def 验证(codex, node, root):
                      ("client/waybill_mcp.py", 夹具 / "waybill_mcp.py")]:
         shutil.copyfile(repo / src, dst)
     (root / "package.json").write_text('{"type":"module"}', encoding="ascii")
-    with 安装(node, 夹具) as 管理, ThreadingHTTPServer(("127.0.0.1", 0), 固定响应) as model:
+    with 安装(node, 夹具) as (管理, 重开服务), ThreadingHTTPServer(("127.0.0.1", 0), 固定响应) as model:
         邀请 = 管理(op="issue")
-        要求(管理(op="count") == 0, "程序配对不应创建对话登记")
         model.invite, model.output, model.count = 邀请, None, 0
         env = 隔离环境(home, model.server_port)
         args = ["-I", "-B", str(夹具 / "probe.py"), "stdio"]
@@ -147,19 +189,31 @@ def 验证(codex, node, root):
             with 服务(codex, work, env) as call:
                 account = call("account/read", {"refreshToken": False})
                 要求(account.get("account") is None and account.get("userId") is None, "专项必须使用无登录的隔离宿主")
+                from codex_account import Codex账号, 账号不可用
+                try:
+                    Codex账号(call, "test-service")()
+                except 账号不可用:
+                    print("通过：隔离 App Server 无登录时拒绝恢复，正向联调使用模拟账号")
+                else:
+                    raise RuntimeError("未登录时误识别账号")
                 a, b = [call("thread/start", params)["thread"]["id"] for _ in range(2)]
                 call("turn/start", dict(threadId=a, input=[dict(type="text", text=邀请["instruction"])]))
                 要求(model.count == 2 and isinstance(model.output, list), "未收到模拟模型的工具回执")
                 消息 = [x["text"] for x in model.output if x.get("text", "").startswith("{")]
                 要求(len(消息) == 1, "宿主未返回申请结果")
                 首单 = json.loads(消息[0])
-                要求(首单.get("status") == "pending" and 管理(op="count") == 1, "未取得 A 的待确认回执")
+                要求(首单.get("status") == "pending", "未取得 A 的待确认回执")
                 def 核对(tid):
                     r = call("mcpServer/tool/call", dict(threadId=tid, server="waybill", tool="waybill_apply",
                                                         arguments=dict(inviteId=邀请["inviteId"])))
                     return json.loads(r["content"][0]["text"])
                 要求(核对(b) == dict(status="unavailable"), "对话 B 取得了其他对话的申请")
                 要求(核对(a) == 首单, "对话 A 无法核对原申请")
+            原申请 = 管理(op="view", inviteId=邀请["inviteId"])
+            重开服务()
+            要求(原申请.get("status") == "pending" and 管理(op="view", inviteId=邀请["inviteId"]) == 原申请,
+               "服务重启后原档案或申请未恢复")
+            print("通过：新 Node 进程认回原服务、两条档案及待审批记录，未重新配对")
             with 服务(codex, work, env) as call:
                 重开 = call("thread/resume", dict(params, threadId=a))["thread"]["id"]
                 要求(重开 == a and 核对(重开) == 首单, "重启后核对原号失败")
@@ -169,7 +223,7 @@ def 验证(codex, node, root):
             db = sqlite3.connect(夹具 / "requests.sqlite")
             try:
                 档案 = dict(db.execute("SELECT thread,client FROM profiles"))
-                要求(set(档案) == {a, b, 分叉} and 档案[a] == 首单["clientId"] and 管理(op="count") == 3,
+                要求(set(档案) == {a, b, 分叉} and 档案[a] == 首单["clientId"],
                    "持有证明、档案或来源数量异常")
             finally:
                 db.close()
@@ -180,6 +234,7 @@ def 验证(codex, node, root):
         finally:
             model.shutdown()
             线程.join(3)
+    要求(停机登记数(夹具) == 3, "服务端未保留三条独立档案")
     # 另一个独立数据库。让不同的服务进程并发提交同一邀请。
     竞态 = root / "race"
     竞态.mkdir()
