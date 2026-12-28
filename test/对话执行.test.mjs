@@ -139,6 +139,64 @@ test("RC6-A 宿主提醒与压缩替换既不抢占领取也不替换公开答�
   assert.deepEqual(e.进度.答复, { text: "应返回此文本", truncated: false });
 });
 
+// 只重放宿主事件种类和顺序，无真实会话、指令或目录。
+const 量身消息 = kind => ({ role: "user", id: randomUUID(), source: { kind }, content: [文字("模拟上下文")] });
+
+test("派单02.1 压缩后量身模式补入目录与上下文，同一轮次只领取一次并等待最终答复", async t => {
+  const e = 模拟(t);
+  const 目录 = 量身消息("liangshen-tool-catalog");
+  const 环境 = 量身消息("liangshen-working-context");
+  e.代理.followup = m => {
+    e.开始(m);
+    e.答([文字("阶段说明")]);
+    e.发("compaction/start", { turn: 1, compactionId: "c1" });
+    e.发("user/message", { ...量身消息("compact-checkpoint"), source: {
+      kind: "compact-checkpoint", compactionId: "c1",
+    } }, { op: "replace", startSeq: 1, endSeq: 9 });
+    e.发("compaction/end", { turn: 1, compactionId: "c1" });
+    e.发("step/start", { turn: 1, step: 2 });
+    for (const [kind, form] of [["agent-instructions", "instructions"], ["runtime-context", "snapshot"],
+      ["skill-catalog", "catalog"]]) {
+      e.发("user/message", { ...量身消息(kind), source: { kind, form } });
+    }
+    e.发("user/message", 目录);
+    e.发("user/message", 环境);
+    assert.equal(e.内核.复核(e.范围), null);
+    e.答([文字("模型最后一步")], 2);
+    e.结束();
+  };
+  const proof = await e.运行();
+  assert.equal(e.创建().复核(e.范围), proof);
+  assert.deepEqual(e.领取, [true]);
+  assert.deepEqual(e.进度, { 已领取: true, 终态: "已完成", 答复: { text: "模型最后一步", truncated: false } });
+});
+
+test("派单02.1 只允许已确认的量身上下文形状，不把其他输入当成提醒", async t => {
+  for (const kind of ["liangshen-tool-catalog", "liangshen-working-context"]) {
+    for (const 修改 of [
+      (x, m) => { x.id = m.id; }, x => { x.id = ""; }, x => { x.role = "assistant"; },
+      x => { x.source.kind += "-other"; }, x => { x.source.form = "instructions"; },
+      x => { x.content.push({ type: "tool-call" }); }, x => { x.content = []; },
+      x => { x.content[0].text = ""; }, x => { x.extra = true; }, x => { x.content[0].other = true; },
+      x => { x.source.kind = "compact-checkpoint"; },
+    ]) {
+      const e = 模拟(t);
+      e.代理.followup = m => {
+        e.开始(m);
+        const 输入 = 量身消息(kind);
+        修改(输入, m);
+        e.发("user/message", 输入);
+        e.答([文字("不可返回")]);
+        e.结束();
+      };
+      await assert.rejects(e.运行());
+      assert.equal(e.内核.复核(e.范围), null);
+      assert.deepEqual(e.领取, [true]);
+      assert.equal(e.进度.答复, undefined);
+    }
+  }
+});
+
 test("RC6-A 仅接受已定位步骤且来源为模型的 append 助手输出", async t => {
   const 模型 = { kind: "model" };
   for (const [step, 标记, source] of [[1, null, 模型], [1, { op: "replace", startSeq: 1, endSeq: 3 }, 模型],

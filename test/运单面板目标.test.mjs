@@ -9310,8 +9310,14 @@ async function 直接任务站(t, 启用回环 = false) {
         发("user/message", { role: "user", source: { kind: "time-context", form: "snapshot" }, id: randomUUID() });
         回(1, [{ type: "text", text: "中间步骤" }, { type: "tool-call", id: "first" }]);
         发("step/end", { turn, step: 1 });
-        this.完成 = text => {
+        this.完成 = (text, 补入量身上下文 = false) => {
           发("step/start", { turn, step: 2 });
+          if (补入量身上下文) {
+            for (const kind of ["liangshen-tool-catalog", "liangshen-working-context"]) {
+              发("user/message", { id: randomUUID(), role: "user", source: { kind },
+                content: [{ type: "text", text: "不应返回的上下文" }] });
+            }
+          }
           回(2, [{ type: "reasoning", text: "隐藏思考" }, { type: "text", text }]);
           发("step/end", { turn, step: 2 });
           发("turn/end", { turn, reason: { kind: "completed" } });
@@ -9526,7 +9532,7 @@ test("RC6 无目录对话两次派单，短回执与按原任务读取独立，�
     { taskId: 首.taskId, state: "wait_elapsed", progress: "running", canResume: true });
   const 短 = { taskId: 首.taskId, state: "completed" };
   const 通知 = 发(首.等);
-  agent.完成("结果甲🚀\n余下内容");
+  agent.完成("结果甲🚀\n余下内容", true);
   assert.deepEqual(await 通知, 短);
   assert.deepEqual(await 发(首.任务), 短);
   const 次 = await 派("整理第二批材料");
@@ -9552,7 +9558,7 @@ test("RC6 无目录对话两次派单，短回执与按原任务读取独立，�
   assert.deepEqual(迟到(), 无);
   assert.deepEqual(await 发(首.取), 无);
   for (const f of readdirSync(e.目录, { recursive: true, withFileTypes: true })) {
-    if (f.isFile()) assert.doesNotMatch(readFileSync(join(f.parentPath, f.name), "utf8"), /结果甲|中间步骤|隐藏思考|整理第一批/);
+    if (f.isFile()) assert.doesNotMatch(readFileSync(join(f.parentPath, f.name), "utf8"), /结果甲|中间步骤|隐藏思考|整理第一批|不应返回的上下文/);
   }
 });
 
