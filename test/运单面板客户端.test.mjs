@@ -12,6 +12,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { 记临时目录 } from "./helpers.mjs";
 import { 创建浏览器生命周期 } from "./浏览器生命周期.mjs";
+import { 创建作业防护启动器 } from "./浏览器作业防护.mjs";
 
 const 此处 = dirname(fileURLToPath(import.meta.url));
 const 仓库根 = join(此处, "..");
@@ -358,7 +359,12 @@ let 异常们 = [];
 let 起源;
 let sid;
 let 截图目录;
+const 作业防护 = 创建作业防护启动器();
 const 浏览器生命周期 = 创建浏览器生命周期({
+  spawn: 作业防护.spawn,
+  进程树: 作业防护.进程树,
+  请求收尾: 作业防护.请求收尾,
+  兜底终止: 作业防护.兜底终止,
   建目录: () => mkdtempSync(join(tmpdir(), "wb-edge-profile-")),
   收到事件: 消息 => { if (消息.method === "Runtime.exceptionThrown") 异常们.push(消息.params); },
 });
