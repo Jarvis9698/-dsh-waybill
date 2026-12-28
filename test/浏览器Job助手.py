@@ -1,5 +1,6 @@
 """测试专用受控启动助手：先等待监督器的启动许可，再启动目标程序。"""
 import json
+import os
 import subprocess
 import sys
 
@@ -21,8 +22,11 @@ def 主流程():
     except Exception:
         return 2
     try:
+        if "temp" in 配置:
+            os.environ.update(TEMP=配置["temp"], TMP=配置["temp"], TMPDIR=配置["temp"])
         子 = subprocess.Popen(
-            [路径, *参数], stdin=subprocess.DEVNULL, stdout=None, stderr=None, close_fds=True)
+            [路径, *参数], stdin=subprocess.DEVNULL, stdout=None, stderr=None, close_fds=True,
+            creationflags=subprocess.CREATE_NO_WINDOW)
     except Exception as 错误:
         sys.stderr.write("WBJOB-HELPER 启动目标失败：" + str(错误) + "\n")
         sys.stderr.flush()

@@ -5,6 +5,7 @@
 const 默认浏览器参数 = (目录) => [
   "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
   "--disable-background-networking", "--disable-sync", "--disable-component-update",
+  "--disable-background-mode", "--disable-features=msEdgeStartupBoost,msEdgeBackgroundMode",
   "--disable-extensions", "--hide-scrollbars", "--remote-debugging-port=0",
   "--user-data-dir=" + 目录, "about:blank",
 ];
@@ -40,8 +41,8 @@ export function 创建浏览器生命周期(选项 = {}) {
   const 连接超时Ms = 选项.连接超时Ms ?? 5000;
   const 请求超时Ms = 选项.请求超时Ms ?? 15000;
   const 关闭请求超时Ms = 选项.关闭请求超时Ms ?? 5000;
-  const 退出超时Ms = 选项.退出超时Ms ?? 5000;
-  const 强制退出超时Ms = 选项.强制退出超时Ms ?? 1000;
+  const 退出超时Ms = 选项.退出超时Ms ?? 8000;
+  const 强制退出超时Ms = 选项.强制退出超时Ms ?? 4000;
 
   let 当前 = null;
   let 已启动 = false;
@@ -76,7 +77,7 @@ export function 创建浏览器生命周期(选项 = {}) {
         try { 收到事件(消息); } catch (e) {}
       }
     };
-    ws.onerror = () => 断开资源(资源, "CDP WebSocket 发生错误");
+    ws.onerror = e => 断开资源(资源, "CDP WebSocket 发生错误 " + String(e?.error?.message ?? "").slice(0, 140));
     ws.onclose = () => 断开资源(资源, "CDP WebSocket 已断开");
   }
 
@@ -312,8 +313,12 @@ export function 创建浏览器生命周期(选项 = {}) {
       let 保护已释放 = !资源.保护已接管;
       if (资源.保护已接管) {
         try {
-          await 进程树.释放(资源.保护句柄, 资源.子);
+          const 收尾 = await 进程树.释放(资源.保护句柄, 资源.子);
           保护已释放 = true;
+          if (收尾?.event === "closed" && 资源.连接成功 &&
+              (收尾.code !== 0 || 收尾.shutdown || !已请求Browser关闭)) {
+            错误们.push(new Error("浏览器会话异常结束，已核实作业归零，退出码 " + 收尾.code));
+          }
         } catch (错误) {
           保护已释放 = false;
           错误们.push(new Error("释放进程树保护失败：" + 错误消息(错误)));
@@ -373,6 +378,7 @@ export function 创建浏览器生命周期(选项 = {}) {
       const wsUrl = await 等待调试地址(资源);
       资源.wsUrl = wsUrl;
       await 连接WebSocket(资源, wsUrl);
+      资源.连接成功 = true;
       return { ok: true, 资源 };
     } catch (启动错误) {
       let 清理错误 = null;

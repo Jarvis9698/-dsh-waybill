@@ -372,15 +372,17 @@ dsh-waybill 绑定的 DSH 对话是**无人值守的自动执行代理**：上�
 
 ## 测试
 
-    # 测试01验收前暂停以下全量命令，详见 docs/测试01浏览器资源回收.md
-    # node --test --test-timeout=180000 "test/*.test.mjs"  # 含真实 Cordis、真实 webServer、真实 ConfigEditor、真实 client-modules 发现、无头浏览器、双包与故障恢复
+    # 面板及全量回归需要 Windows、Python 与下方列出的环境。日常测试可点名专项。
+    node --test --test-timeout=180000 "test/*.test.mjs"  # 含真实 Cordis、真实 webServer、真实 ConfigEditor、真实 client-modules 发现、无头浏览器、双包与故障恢复
     python -m unittest discover -s test -p "test_*.py"   # 客户端回归，含离线帮助和旧版兼容
 
 `test/真实Cordis.test.mjs` 会加载本机安装的 DSH 运行时（真实 Context / ToolsService / ctx.plugin()）验证插件能真正加载、
 拦截生效；运行时目录用 `DSH_RUNTIME_NODE_MODULES` 指定，没设时从 node 可执行文件位置推断，找不到会直接报错（不跳过）。
 
 测试用临时 Git 仓库、临时队列和模拟会话（node:test / unittest）。真实集成测试另需上述 DSH 依赖，旧客户端兼容测试需保留 Git 历史。
-`test/运单面板客户端.test.mjs` 另需本机 Chromium/Edge（优先使用 `DSH_TEST_BROWSER`，并自动尝试 Edge/Chrome 候选；启动失败会输出诊断并逐个回退，全部失败时直接报错，不跳过）：在隔离临时目录启动无头浏览器，加载真实 DSH React 19 与主题 CSS 执行页面交互。其他面板测试使用真实 Cordis 与 DSH 宿主模块（含真实 `@deepseek-ai/dsh-host-webserver` 鉴权验证），不连接真实 DSH profile、会话、队列或已安装插件。
+`test/运单面板客户端.test.mjs` 在 Windows 上使用本机 Python（仅标准库）监督 Chromium/Edge（优先使用 `DSH_TEST_BROWSER`，并自动尝试 Edge/Chrome 候选；启动失败会输出诊断并逐个回退，全部失败时直接报错，不跳过）：在隔离临时目录启动无头浏览器，加载真实 DSH React 19 与主题 CSS 执行页面交互。其他面板测试使用真实 Cordis 与 DSH 宿主模块（含真实 `@deepseek-ai/dsh-host-webserver` 鉴权验证），不连接真实 DSH profile、会话、队列或已安装插件。
+
+[浏览器测试保护](docs/测试01浏览器资源回收.md)使用 Windows 作业对象与同一用户共享的轮次目录。普通回归不保留截图，只在需要留证时将 `DSH_WAYBILL_SCREENSHOT_DIR` 指向父目录已存在的新目录。复制操作在测试页面内模拟。启动前检查失败或发现已有轮次时，请停止并核查，勿手工删除占位、强行启动或清理其他 Edge 进程。
 @deepseek-ai/dsh-llm 的测试桩通过 loader hook 重定向（test/stubs），不写仓库的 node_modules。
 
 ## 试用统计与路线图

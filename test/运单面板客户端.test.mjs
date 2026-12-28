@@ -365,7 +365,17 @@ let 截图目录;
 const 作业防护 = 创建作业防护启动器({ 轮次 });
 const 浏览器生命周期 = 创建浏览器生命周期({
   spawn: 作业防护.spawn,
-  进程树: 作业防护.进程树,
+  进程树: {
+    接管: 作业防护.进程树.接管,
+    async 释放(句柄) {
+      const r = await 作业防护.进程树.释放(句柄);
+      console.log("BROWSER_CLEANUP", JSON.stringify({
+        total: r.total, peak: r.peak, active: r.active, removed: r.roundRemoved,
+        shutdown: !!r.shutdown, forced: !!r.forced, exit: r.code,
+      }));
+      return r;
+    },
+  },
   请求收尾: 作业防护.请求收尾,
   兜底终止: 作业防护.兜底终止,
   建目录: () => 轮次.配置目录,
@@ -759,6 +769,7 @@ test("RC4-C 准备时离开页面，重新进入只核对现状，不续接旧�
 
 test("RC6-B 真实浏览器直连临时宿主，首次确认后原端口续选、发码和取消，重进不再准备", { timeout: 60000 }, async () => {
   const { NODE_TEST_CONTEXT, ...env } = process.env;
+  env.TEMP = env.TMP = env.TMPDIR = 轮次.夹具目录;
   const 子 = fork(join(此处, "首次准备宿主.mjs"), ["B-浏览器"], {
     execArgv: ["--expose-internals"], env, windowsHide: true, timeout: 50000 });
   const 已退出 = once(子, "exit");

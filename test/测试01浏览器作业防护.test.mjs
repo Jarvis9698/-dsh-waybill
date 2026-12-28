@@ -400,7 +400,7 @@ test("01.2 启动超时与断连主动请求监督器收尾并取得归零凭证
   });
   await 生命周期2.启动([Python], async () => {});
   ws断开.onclose?.({});
-  await 生命周期2.关闭();
+  await assert.rejects(生命周期2.关闭(), /会话异常结束，已核实作业归零/);
   assert.deepEqual(删除2, ["/mock/disconnect"]);
 });
 

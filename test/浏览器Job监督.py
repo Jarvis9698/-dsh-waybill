@@ -581,6 +581,7 @@ def 主流程():
     已启动 = False
     轮次状态 = None
     标准输入缓冲 = bytearray()
+    峰值 = 0
 
     def 收尾(动作, 原因="", 强制=False):
         # 所有已接管的出口共用同一道门。查询失败不能视作空作业。
@@ -601,7 +602,7 @@ def 主流程():
         if 统计 is None or 统计.ActiveProcesses:
             发凭证(token, {"event": "error", "reason": "无法复核作业统计"})
             return 5
-        附加 = {"total": int(统计.TotalProcesses)}
+        附加 = {"total": int(统计.TotalProcesses), "peak": 峰值}
         if 强制:
             附加[动作] = True
         return 发成功凭证(token, 助手码, 故障注入, 轮次状态, 附加)
@@ -618,7 +619,8 @@ def 主流程():
             raise OSError("受控助手不可用")
         助手路径 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "浏览器Job助手.py")
         helper = subprocess.Popen([sys.executable, "-I", "-B", 助手路径],
-                                  stdin=subprocess.PIPE, close_fds=True)
+                                  stdin=subprocess.PIPE, close_fds=True,
+                                  creationflags=subprocess.CREATE_NO_WINDOW)
         if 故障注入 == "assign":
             raise OSError("测试注入：AssignProcessToJobObject 失败")
         # Popen 持有创建返回的原始进程句柄，避免重新按编号寻找进程。
@@ -629,7 +631,13 @@ def 主流程():
             return 收尾("aborted", 强制=True)
         if 轮次配置 is not None:
             轮次状态 = 准备轮次(token, 轮次配置)
-        启动信息 = json.dumps({"path": 路径, "args": 参数}, ensure_ascii=False) + "\n"
+        启动项 = {"path": 路径, "args": 参数}
+        if 轮次状态 and 原始轮次配置.get("host") is True:
+            # Chromium 在 user-data-dir 外也会使用临时文件。只重定向本轮目标进程及其子孙。
+            临时 = os.path.join(轮次状态["profile"], "temp")
+            os.mkdir(临时)
+            启动项["temp"] = 临时
+        启动信息 = json.dumps(启动项, ensure_ascii=False) + "\n"
         helper.stdin.write(启动信息.encode("utf-8"))
         helper.stdin.close()
         已启动 = True
@@ -651,6 +659,7 @@ def 主流程():
             数量 = 活动进程数(job)
             if 数量 is None:
                 return 收尾("error", "无法读取作业活动进程数", 强制=True)
+            峰值 = max(峰值, 数量)
             if helper.poll() is not None:
                 if 数量 == 0:
                     return 收尾("closed")
