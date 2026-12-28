@@ -124,15 +124,19 @@ class 固定响应(BaseHTTPRequestHandler):
         s = self.server
         s.count += 1
         i = s.count
-        if i == 1:
+        if s.invite is None:
+            item = dict(type="message", role="assistant", id="summary",
+                        content=[dict(type="output_text", text="Fixture summary")])
+        elif s.call_id is None:
             if not any(x.get("name") == "mcp__waybill" and "waybill_apply" in str(x) for x in body["tools"]):
                 return self.send_error(400)
             if s.invite["instruction"] not in str(body["input"]):
                 return self.send_error(400)
-            item = dict(type="function_call", namespace="mcp__waybill", name="waybill_apply", call_id="fixture1",
+            s.call_id = "fixture" + str(i)
+            item = dict(type="function_call", namespace="mcp__waybill", name="waybill_apply", call_id=s.call_id,
                         arguments=json.dumps(dict(inviteId=s.invite["inviteId"])))
-        elif i == 2:
-            out, = [x for x in body["input"] if x.get("type") == "function_call_output" and x.get("call_id") == "fixture1"]
+        elif s.output is None:
+            out, = [x for x in body["input"] if x.get("type") == "function_call_output" and x.get("call_id") == s.call_id]
             s.output = out["output"]
             item = dict(type="message", role="assistant", id="msg",
                         content=[dict(type="output_text", text="Fixture complete")])
@@ -176,7 +180,7 @@ def 验证(codex, node, root):
     (root / "package.json").write_text('{"type":"module"}', encoding="ascii")
     with 安装(node, 夹具) as (管理, 重开服务), ThreadingHTTPServer(("127.0.0.1", 0), 固定响应) as model:
         邀请 = 管理(op="issue")
-        model.invite, model.output, model.count = 邀请, None, 0
+        model.count = 0
         env = 隔离环境(home, model.server_port)
         args = ["-I", "-B", str(夹具 / "probe.py"), "stdio"]
         with (home / "config.toml").open("a", encoding="utf-8") as f:
@@ -184,6 +188,35 @@ def 验证(codex, node, root):
                     + "\nargs=" + json.dumps(args) + "\nrequired=true\nenabled=true\n")
         params = dict(cwd=str(work), modelProvider="local-fixture", sandbox="read-only", approvalPolicy="never")
         线程 = threading.Thread(target=model.serve_forever, daemon=True)
+
+        def 模型申请(tid, invite):
+            before = model.count
+            model.invite, model.output, model.call_id = invite, None, None
+            call("turn/start", dict(threadId=tid, input=[dict(type="text", text=invite["instruction"])]))
+            要求(model.count == before + 2 and isinstance(model.output, list), "未收到模拟模型的工具回执")
+            消息 = [x["text"] for x in model.output if x.get("text", "").startswith("{")]
+            要求(len(消息) == 1, "宿主未返回申请结果")
+            receipt = json.loads(消息[0])
+            view = 管理(op="view", inviteId=invite["inviteId"])
+            要求(receipt.get("status") == "pending" and all(receipt[k] == view[k]
+               for k in ("clientId", "comparison", "confirmBy", "status")), "模型与管理端的申请不一致")
+            return receipt
+
+        def 参数(tid, invite):
+            return dict(threadId=tid, server="waybill", tool="waybill_apply",
+                        arguments=dict(inviteId=invite["inviteId"]))
+
+        def 核对(tid):
+            r = call("mcpServer/tool/call", 参数(tid, 邀请))
+            return json.loads(r["content"][0]["text"])
+
+        def 交错核对():
+            顺序 = [b, a, a, b, a, b]
+            replies = call.批量核对([参数(tid, 邀请 if tid == a else 乙邀请) for tid in 顺序])
+            for tid, reply in zip(顺序, replies, strict=True):
+                结果 = json.loads(reply["content"][0]["text"])
+                要求(结果 == (首单 if tid == a else 乙单), "同名对话核对异常")
+
         线程.start()
         try:
             with 服务(codex, work, env) as call:
@@ -197,18 +230,23 @@ def 验证(codex, node, root):
                 else:
                     raise RuntimeError("未登录时误识别账号")
                 a, b = [call("thread/start", params)["thread"]["id"] for _ in range(2)]
-                call("turn/start", dict(threadId=a, input=[dict(type="text", text=邀请["instruction"])]))
-                要求(model.count == 2 and isinstance(model.output, list), "未收到模拟模型的工具回执")
-                消息 = [x["text"] for x in model.output if x.get("text", "").startswith("{")]
-                要求(len(消息) == 1, "宿主未返回申请结果")
-                首单 = json.loads(消息[0])
-                要求(首单.get("status") == "pending", "未取得 A 的待确认回执")
-                def 核对(tid):
-                    r = call("mcpServer/tool/call", dict(threadId=tid, server="waybill", tool="waybill_apply",
-                                                        arguments=dict(inviteId=邀请["inviteId"])))
-                    return json.loads(r["content"][0]["text"])
+                print("同目录两条对话的前八位" + ("相同" if a[:8] == b[:8] else "不同") + "，仅用完整编号比对")
+                首单 = 模型申请(a, 邀请)
+                乙邀请 = 管理(op="issue", target="fixture-b")
+                乙单 = 模型申请(b, 乙邀请)
+                要求(a != b and 首单["clientId"] != 乙单["clientId"], "A、B 档案冲突")
                 要求(核对(b) == dict(status="unavailable"), "对话 B 取得了其他对话的申请")
                 要求(核对(a) == 首单, "对话 A 无法核对原申请")
+                for tid in (a, b):
+                    call("thread/name/set", dict(threadId=tid, name="same title"))
+                    info = call("thread/read", dict(threadId=tid, includeTurns=False))["thread"]
+                    要求(info["id"] == tid and info["name"] == "same title", "未确认同名对话")
+                交错核对()
+                model.invite = None
+                call("thread/compact/start", dict(threadId=a))
+                要求(模型申请(a, 邀请) == 首单, "压缩后的真实工具调用换档")
+                交错核对()
+                print("通过：同目录同名 A、B 交错核对，实际压缩完成后原回执仍只属于 A")
             原申请 = 管理(op="view", inviteId=邀请["inviteId"])
             重开服务()
             要求(原申请.get("status") == "pending" and 管理(op="view", inviteId=邀请["inviteId"]) == 原申请,
@@ -217,20 +255,30 @@ def 验证(codex, node, root):
             with 服务(codex, work, env) as call:
                 重开 = call("thread/resume", dict(params, threadId=a))["thread"]["id"]
                 要求(重开 == a and 核对(重开) == 首单, "重启后核对原号失败")
+                要求(call("thread/resume", dict(params, threadId=b))["thread"]["id"] == b, "B 重启后换号")
+                交错核对()
                 分叉 = call("thread/fork", dict(params, threadId=a))["thread"]["id"]
-                要求(分叉 != a and 核对(分叉) == dict(status="unavailable"), "分叉继承了申请")
+                分叉邀请 = 管理(op="issue", target="fixture-fork")
+                分叉单 = 模型申请(分叉, 分叉邀请)
+                要求(分叉 not in (a, b) and 核对(分叉) == dict(status="unavailable"), "分叉继承了申请")
             详情 = 管理(op="view", inviteId=邀请["inviteId"])
             db = sqlite3.connect(夹具 / "requests.sqlite")
             try:
                 档案 = dict(db.execute("SELECT thread,client FROM profiles"))
-                要求(set(档案) == {a, b, 分叉} and 档案[a] == 首单["clientId"],
+                要求(档案 == {a: 首单["clientId"], b: 乙单["clientId"], 分叉: 分叉单["clientId"]}
+                   and len(set(档案.values())) == 3,
                    "持有证明、档案或来源数量异常")
+                for tid, invite in [(a, 邀请), (b, 乙邀请), (分叉, 分叉邀请)]:
+                    req = db.execute("SELECT client, request FROM requests WHERE program=? AND thread=? AND invite=?",
+                                     ("codex", tid, invite["inviteId"])).fetchall()
+                    view = 管理(op="view", inviteId=invite["inviteId"])
+                    要求(req == [(档案[tid], view["requestId"])], "本机请求号与管理端不一致")
             finally:
                 db.close()
             要求(all(首单.get(k) == 详情.get(k) for k in ("clientId", "comparison", "confirmBy", "status")),
                "管理侧和原对话记录不一致")
-            要求(model.count == 2, "核对额外触发了模型")
-            print("通过：程序配对一次，三条对话自动分档，A 重启重查与管理侧一致，B 和分叉均无法取得")
+            要求(model.count == 9, "核对额外触发了模型或未执行压缩")
+            print("通过：程序配对一次，三条对话各自认回一份申请，18 次交错核对无串档，B 和分叉拿不到 A 的回执")
         finally:
             model.shutdown()
             线程.join(3)

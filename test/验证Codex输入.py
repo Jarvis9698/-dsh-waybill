@@ -72,7 +72,7 @@ def 服务(codex, work, env):
     序 = 0
     事件 = []
 
-    def 调用(method, params, 通知=False):
+    def 发送(method, params, 通知=False):
         nonlocal 序
         序 += 1
         请求 = dict(method=method, params=params)
@@ -80,8 +80,29 @@ def 服务(codex, work, env):
             请求["id"] = 序
         子.stdin.write(json.dumps(请求).encode("ascii") + b"\n")
         子.stdin.flush()
+        return 序
+
+    def 批量核对(params):
+        # 同一宿主先发出多条调用，按请求号收集，不能假设回复顺序。
+        要求(1 <= len(params) <= 8, "核对数量越界")
+        请求号 = [发送("mcpServer/tool/call", p) for p in params]
+        结果 = {}
+        截止 = time.monotonic() + 15
+        while len(结果) < len(请求号):
+            消息 = 信箱.get(timeout=max(0, 截止 - time.monotonic()))
+            要求(消息 is not None and time.monotonic() <= 截止, "批量核对超时")
+            if "id" in 消息:
+                i = 消息["id"]
+                要求(i in 请求号 and i not in 结果 and "result" in 消息, "批量核对响应异常")
+                结果[i] = 消息["result"]
+        return [结果[i] for i in 请求号]
+
+    def 调用(method, params, 通知=False):
+        发送(method, params, 通知)
         if 通知:
             return
+        压缩 = method == "thread/compact/start"
+        已压缩 = False
         截止 = time.monotonic() + 12
         while True:
             消息 = 信箱.get(timeout=max(0, 截止 - time.monotonic()))
@@ -89,14 +110,22 @@ def 服务(codex, work, env):
             if 消息.get("id") == 序:
                 要求("result" in 消息, "宿主拒绝 " + method)
                 结果 = 消息["result"]
-                if method != "turn/start":
+                if method != "turn/start" and not 压缩:
                     return 结果
             elif 消息.get("method") == "hook/completed":
                 事件.append(消息["params"])
-            elif 消息.get("method") == "turn/completed" and method == "turn/start":
+            elif 压缩 and 消息.get("method") == "item/completed":
+                p = 消息["params"]
+                if p["threadId"] == params["threadId"] and p["item"]["type"] == "contextCompaction":
+                    已压缩 = True
+            elif 消息.get("method") == "turn/completed" and (method == "turn/start" or 压缩):
                 要求(消息["params"]["threadId"] == params["threadId"], "轮次归属异常")
+                if 压缩:
+                    要求(已压缩 and 消息["params"]["turn"]["status"] == "completed", "未确认压缩完成")
+                    return
                 return 事件.pop() if len(事件) == 1 else None
 
+    调用.批量核对 = 批量核对
     try:
         调用("initialize", dict(clientInfo=dict(name="waybill_test", version="0.1"),
                                capabilities=dict(experimentalApi=True)))

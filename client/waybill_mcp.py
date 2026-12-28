@@ -29,9 +29,21 @@ def _来源(meta):
     if not isinstance(meta, dict):
         return None
     tid = meta.get("threadId")
-    if (not isinstance(tid, str) or not _对话.fullmatch(tid) or meta.get("sessionId", tid) != tid
-            or any(k in meta for k in ("agentId", "agentType", "agent_id", "agent_type"))):
+    if not isinstance(tid, str) or not _对话.fullmatch(tid):
         return None
+    # 宿主直调可以只有 threadId。实际模型轮次还带一组元数据，不能在两处冲突时任选一处。
+    turn = meta.get("x-codex-turn-metadata", {})
+    if not isinstance(turn, dict) or ("x-codex-turn-metadata" in meta and "thread_id" not in turn):
+        return None
+    for fields in (meta, turn):
+        if (any(fields[k] != tid for k in ("threadId", "thread_id", "sessionId", "session_id") if k in fields)
+                or any(k in fields for k in ("agentId", "agentType", "agent_id", "agent_type"))):
+            return None
+        # 父对话号只标识来源关系。分叉必须取得不同的独立编号。
+        if "forked_from_thread_id" in fields:
+            parent = fields["forked_from_thread_id"]
+            if not isinstance(parent, str) or not _对话.fullmatch(parent) or parent == tid:
+                return None
     return "codex", tid
 
 

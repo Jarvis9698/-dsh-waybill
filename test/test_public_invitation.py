@@ -49,6 +49,31 @@ class 公开申请(unittest.TestCase):
             self.assertEqual(收到(mcp.申请(请求(), self.store, None))["reason"], "not_paired")
             self.assertEqual(self.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0], 0)
 
+    def test_轮次标识冲突及分叉沿用父号时不选档(self):
+        key = "x-codex-turn-metadata"
+        for turn in (None, "", {}, dict(thread_id=乙), dict(thread_id=甲, session_id=乙),
+                     dict(thread_id=甲, agent_id="other"), dict(thread_id=甲, forked_from_thread_id=甲),
+                     dict(thread_id=甲, forked_from_thread_id="")):
+            params = 请求()
+            params["_meta"][key] = turn
+            已取 = []
+            result = 收到(mcp.申请(params, self.store, 已取.append))
+            self.assertEqual(result, dict(status="not_submitted", reason="source_unavailable"))
+            self.assertEqual(已取, [])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM requests").fetchone()[0], 0)
+
+    def test_相同前缀的完整编号独立且不随窗口轮次或标题变化(self):
+        a, b = ("018fffff-1234-7abc-89ab-00000000000" + i for i in "12")
+        for tid in (a, b, a):
+            meta = dict(threadId=tid, sessionId=tid, windowId=str(uuid.uuid4()), title="同名")
+            turn = dict(thread_id=tid, session_id=tid, turn_id=str(uuid.uuid4()))
+            if tid == b:
+                turn["forked_from_thread_id"] = a
+            meta["x-codex-turn-metadata"] = turn
+            self.assertEqual(mcp._来源(meta), ("codex", tid))
+        self.assertIsNone(mcp._来源(dict(threadId=a, thread_id=b)))
+        self.assertIsNone(mcp._来源(dict(sessionId=a)))
+
     def test_断线后跨进程只查原号并过滤内部字段(self):
         已发 = []
         def 发送(x):

@@ -11,7 +11,7 @@ const owner = {};
 const 选项 = {
   parent: realpathSync.native("."), storeId: cfg.storeId,
   允许配对: x => x === owner, 核对管理: x => x === owner,
-  核对目标: x => x.sessionId === "fixture" && x.createdAt === 1 && x.revision === 1
+  核对目标: x => ["fixture", "fixture-b", "fixture-fork"].includes(x.sessionId) && x.createdAt === 1 && x.revision === 1
 };
 const api = await (process.argv[2] === "create" ? 首次创建服务身份(选项) : 打开服务身份(选项, cfg.pin));
 const server = createServer(async (req, res) => {
@@ -37,7 +37,7 @@ try {
     const msg = JSON.parse(line);
     let out;
     if (msg.op === "pair") out = api.配对(owner, msg.record);
-    else if (msg.op === "issue") out = api.生成(owner, { sessionId: "fixture", createdAt: 1, revision: 1 });
+    else if (msg.op === "issue") out = api.生成(owner, { sessionId: msg.target ?? "fixture", createdAt: 1, revision: 1 });
     else if (msg.op === "view") out = api.管理(owner, msg.inviteId);
     else throw new Error("未知夹具操作");
     console.log(JSON.stringify(out));
