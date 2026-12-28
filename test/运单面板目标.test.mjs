@@ -9695,6 +9695,82 @@ test("RC6-C 对话直连发送等待后关闭写端，原申请续等只执行�
   assert.deepEqual(await 发({ op: "logout" }), { state: "closed" });
 });
 
+test("身份01 受信程序区分同名对话，重开沿用原登记，分叉及其他程序无权", { timeout: 30000 }, async t => {
+  const { origin, agents, 次数, 管理 } = await 对话回环管理(t);
+  // 仅模拟调用方宿主，不把自报名称或进程环境当成凭据。回环、登记、授权和任务走实际实现。
+  const 来源 = new WeakMap(), 程序表 = new WeakMap();
+  let 登记次数 = 0;
+  function 打开(程序, 对话, 标题 = "同名") {
+    const 通道 = Object.freeze({ 标题, 目录: "同目录" });
+    来源.set(通道, { 程序, 对话 });
+    return 通道;
+  }
+  async function 接入(通道) {
+    const { 程序, 对话 } = 来源.get(通道) || {};
+    if (!程序 || !对话) return null;
+    if (!程序表.has(程序)) 程序表.set(程序, new Map());
+    const 表 = 程序表.get(程序);
+    if (!表.has(对话)) {
+      登记次数++;
+      表.set(对话, 登记客户(t, origin));
+    }
+    const 身份 = await 表.get(对话);
+    if (!身份) return null;
+    return { 编号: 身份.clientId, 发: 命令 => 分次调用(t, origin, 身份, 命令) };
+  }
+  const A = {}, B = {}, 通道甲 = 打开(A, "1");
+  assert.equal(await 接入({ ...通道甲, 程序: A, 对话: "1" }), null);
+  assert.equal(await 接入(打开(A, null)), null);
+  assert.equal(登记次数, 0);
+  const [甲, 乙, 甲重开] = await Promise.all([接入(通道甲), 接入(打开(A, "2")), 接入(打开(A, "1", "改名"))]);
+  assert.equal(登记次数, 2);
+  assert.equal(甲.编号, 甲重开.编号);
+  assert.notEqual(甲.编号, 乙.编号);
+  async function 批准(外部, sessionShort) {
+    const { choiceId } = (await 管理("sessions/list")).items.find(x => x.sessionShort === sessionShort);
+    const { selectionId } = await 管理("sessions/preview", { choiceId });
+    const { code } = await 管理("invitations/issue", { selectionId });
+    const { requestId, state } = await 外部.发({ op: "apply", code });
+    assert.equal(state, "pending");
+    const { reviewChoiceId } = (await 管理("invitations/list")).items.find(x => x.sessionShort === sessionShort);
+    const { clientId, reviewId } = await 管理("invitations/review", { reviewChoiceId });
+    assert.equal(clientId, 外部.编号);
+    assert.ok((await 管理("invitations/decide", { reviewId, decision: "approve" })).approved);
+    return { requestId, taskId: randomUUID() };
+  }
+  const 一 = await 批准(甲, "bbbbbbbb"), 二 = await 批准(乙, "cccccccc");
+  const 无 = { state: "unavailable" };
+  const 状态 = { op: "status", requestId: 一.requestId };
+  const 任务 = { op: "dispatch", body: "YQ", ...一 };
+  const 读取 = { op: "reply", ...一, limit: 2048, offset: 0 };
+  assert.deepEqual(await 乙.发(状态), 无);
+  assert.deepEqual(await 乙.发(任务), 无);
+  const a = agents.get("session-bbbbbbbb-1"), b = agents.get("session-cccccccc-1");
+  const 均已投 = Promise.all([a.已投.promise, b.已投.promise]);
+  assert.equal((await 甲.发(任务)).state, "accepted");
+  assert.equal((await 乙.发({ ...任务, ...二 })).state, "accepted");
+  await 均已投;
+  a.完成("甲的答复");
+  b.完成("乙的答复");
+  for (const [调用方, 单] of [[甲重开, 一], [乙, 二]]) {
+    assert.equal((await 调用方.发({ ...单, op: "wait", waitSeconds: 5 })).state, "completed");
+  }
+  const 甲新进程 = await 接入(打开(A, "1", "压缩后"));
+  assert.equal(甲新进程.编号, 甲.编号);
+  assert.equal(Buffer.from((await 甲新进程.发(读取)).body, "base64url").toString(), "甲的答复");
+  for (const x of [乙, await 接入(打开(A, "分叉")), await 接入(打开(B, "1"))]) {
+    assert.notEqual(x.编号, 甲.编号);
+    assert.deepEqual(await x.发(读取), 无);
+    assert.deepEqual(await x.发({ op: "task", ...一 }), 无);
+  }
+  const { actionId } = (await 管理("grants/overview")).bound.find(x => x.sessionShort === "bbbbbbbb");
+  assert.ok((await 管理("grants/revoke", { actionId })).ok);
+  assert.deepEqual(await 甲重开.发(读取), 无);
+  assert.equal(Buffer.from((await 乙.发({ ...读取, ...二 })).body, "base64url").toString(), "乙的答复");
+  assert.equal(登记次数, 4);
+  assert.equal(次数(), 2);
+});
+
 test("RC6 无目录对话两次派单，短回执与按原任务读取独立，撤权阻断在途答复", { timeout: 20000 }, async t => {
   const e = await 直接任务站(t);
   const { m, owner, 受限 } = e;
