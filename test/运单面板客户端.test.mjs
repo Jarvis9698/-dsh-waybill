@@ -266,7 +266,7 @@ const 服务器 = createServer(async (req, res) => {
       else 响应 = d.respond(op);
       const [status, data, delay] = 响应;
       if (!status) { res.destroy(); return; }
-      if (status === "cut") { 发截断响应(res, 200); return; }
+      if (status === "cut") { if (delay) await 睡(delay); 发截断响应(res, 200); return; }
       const text = JSON.stringify(data);
       if (delay) await 睡(delay);
       if (!res.destroyed) res.writeHead(status, { "Content-Type": "application/json" }).end(text);
@@ -1084,6 +1084,10 @@ function 直选样本() {
       return [200, 模拟新码(d.selection, "SESSION")];
     if (op === "reissue" && d.actionId && body.actionId === d.actionId)
       return [200, 模拟新码(d.表.pending[0], "REISSUE")];
+    if (op === "cancel" && d.actionId && body.actionId === d.actionId) {
+      d.表.pending = [];
+      return [200, { ok: true }];
+    }
     const r = 原邀请(op, body);
     if (op === "list") d.actionId = r[1].items[0]?.actionId;
     return r;
@@ -1195,6 +1199,113 @@ test("面板01 外点不批准项目、不发码、不撤码、不拒绝申请�
   }
   assert.ok(!g.calls.some(([op]) => op === "revoke" || op === "rebind"));
   assert.deepEqual(异常们, []);
+});
+
+async function 检查后台(结果, 方式 = "外点") {
+  await 等待条件("!!document.querySelector('dialog[open] .wb-close:not(:disabled)')");
+  if (方式 === "外点") await 外点关闭();
+  else if (方式 === "Esc") {
+    for (const type of ["keyDown", "keyUp"]) await 发("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }, sid);
+  } else await 点按钮("关闭");
+  await 等待条件("!document.querySelector('dialog') && document.body.innerText.includes('正在核实上次操作')", 1800, "提交转到列表");
+  assert.ok(await 求值("[...document.querySelectorAll('.wb-title-btn,.wb-empty .wb-primary,.wb-header .wb-primary')].every(b=>b.disabled)"));
+  await 等待条件("document.body.innerText.includes(" + JSON.stringify(结果) + ") && !document.body.innerText.includes('正在核实上次操作')", 3000, 结果);
+  assert.equal(await 求值("!!document.querySelector('dialog')"), false, "迟到结果不能重开");
+  assert.deepEqual(异常们, []);
+}
+
+test("面板01.2 首次确认、旧项目授权退回列表后只复核原请求，不自动打开下一页", async () => {
+  const s = 首次样本("离开");
+  await 首次入口(s);
+  await 读准备说明();
+  await 点按钮("准备并继续");
+  await 检查后台("本机准备已完成");
+  assert.equal(s.准备.calls.filter(([op]) => op === "confirm").length, 1);
+  assert.ok(!s.d.calls.some(([op]) => op === "list"));
+  await 等待条件("document.querySelector('.wb-empty .wb-primary:not(:disabled)')");
+  const d = 项目样本(), 原 = d.projects;
+  d.projects = (op, b) => {
+    const x = 原(op, b);
+    if (op === "decide") x[2] = 450;
+    return x;
+  };
+  await 核对项目(d);
+  await 点按钮("确认项目范围");
+  await 检查后台("项目范围已确认", "Esc");
+  assert.equal(d.请求().filter(([op]) => op === "decide").length, 1);
+});
+
+test("面板01.2 发码、重发、取消及换绑提交后可收起，新码不回显，仍能按原记录再打开", async () => {
+  const d = 直选样本(), 原 = d.invitations;
+  d.invitations = (op, b) => {
+    const x = 原(op, b);
+    if (["issue", "reissue", "cancel"].includes(op)) x[2] = 450;
+    return x;
+  };
+  await 打开直选(d);
+  await 点对话(1);
+  await 等待条件("!!window.__h.找弹窗('绑定预览')");
+  await 点按钮("生成绑定码");
+  await 检查后台("新码已生成");
+  assert.ok(!(await 求值("document.body.innerHTML")).includes(d.code));
+  await 码详情();
+  await 点按钮("重新生成");
+  await 等待条件("!!window.__h.找弹窗('重新生成绑定码？')");
+  await 点按钮("确认重新生成");
+  await 检查后台("新码已生成", "关闭");
+  assert.ok(!(await 求值("document.body.innerHTML")).includes(d.code));
+  await 码详情();
+  await 点按钮("取消绑定码");
+  await 等待条件("!!window.__h.找弹窗('取消绑定码？')");
+  await 点按钮("确认取消绑定码");
+  await 检查后台("已取消绑定码", "Esc");
+  for (const op of ["issue", "reissue", "cancel"]) assert.equal(d.请求().filter(([x]) => x === "invitations/" + op).length, 1);
+  const g = 换绑样本("隐藏");
+  await 打开动态页(g);
+  await 进入绑定操作("换绑");
+  await 点按钮("撤销并尝试生成新码");
+  await 检查后台("新码已生成");
+  assert.ok(!(await 求值("document.body.innerHTML")).includes(g.code));
+  assert.equal(g.calls.filter(([op]) => op === "rebind").length, 1);
+});
+
+test("面板01.2 审批关窗不重提，成功、拒绝、丢回执及失权分别处理", async () => {
+  for (const [状态码, 提示] of [[200, "已确认绑定"], [409, "请刷新后重新核对"], ["cut", "未能确认审批结果"], [403, "权限不足"]]) {
+    const d = 审批样本(), 原 = d.invitations;
+    let 次数 = 0;
+    d.invitations = (op, b) => {
+      if (op !== "decide") return 原(op, b);
+      次数++;
+      return [状态码, 状态码 === 200 ? 原(op, b)[1] : {}, 450];
+    };
+    await 打开动态页(d);
+    await 打开审批(d);
+    await 点按钮("确认绑定");
+    await 检查后台(提示);
+    assert.equal(次数, 1);
+    if (状态码 !== 200) assert.doesNotMatch(await 页面文本(), /已确认绑定/);
+  }
+});
+
+test("面板01.2 移除旧配置提交后收起不打断原结果核对", async () => {
+  const d = 动态样本();
+  let 次数 = 0;
+  d.legacy = (op, x) => {
+    if (op === "preview") return [200, { ok: true, ...x, reviewId: crypto.randomUUID() }];
+    次数++;
+    return [200, { ok: true, removed: true, reviewId: x.reviewId }, 500];
+  };
+  await 打开页({ 动态: d, 条目们: [条目("old-id", 甲配置, { disabled: true })] });
+  await 等待列表();
+  await 点行标题("old-id");
+  await 等待详情按钮("移除旧配置");
+  await 点按钮("移除旧配置");
+  await 等待条件("!!document.querySelector('dialog input[type=checkbox]')");
+  await 求值("document.querySelector('dialog input').click()");
+  await 等待条件("!document.querySelector('dialog .wb-danger').disabled");
+  await 求值("document.querySelector('dialog .wb-danger').click()");
+  await 检查后台("已移除旧配置");
+  assert.equal(次数, 1);
 });
 
 test("派单02 旧任务核查按需展开，取消、响应错位、明确确认与失联互不混淆", async () => {
