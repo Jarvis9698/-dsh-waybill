@@ -295,7 +295,7 @@ async function 压缩旧轮(t) {
   const 消息 = { role: "tool", id: randomUUID(), toolCallId: "历史工具", source: { kind: "tool", callId: "历史工具" } };
   const 原 = { type: "tool/result", surfaceOp: "append", data: { turn: 0, step: 3, message: 消息 } };
   const 裁 = { type: "compaction/prune", data: { shadowedRange: { start: 0, end: 0 }, shadowedSeqs: [0] } };
-  const 替 = { type: "tool/result", surfaceOp: { op: "replace", startSeq: 0, endSeq: 0 }, data: structuredClone(原.data) };
+  const 替 = { type: "tool/result", sourceEventSeqs: [0], surfaceOp: { op: "replace", startSeq: 0, endSeq: 0 }, data: structuredClone(原.data) };
   const 补 = n => Array.from({ length: n }, () => ({ type: "request/header", data: {} }));
   // 原件在更早的页，裁剪和替换恰好被倒序分页隔开。
   e.events.unshift(原, ...补(64));
@@ -329,6 +329,9 @@ for (const [名, 改] of Object.entries({
   裁剪范围错位: e => { e.裁.data.shadowedRange.end++; },
   裁剪多条: e => { e.裁.data.shadowedSeqs.push(1); },
   替换多条: e => { e.替.surfaceOp.endSeq++; },
+  替换缺来源: e => { delete e.替.sourceEventSeqs; },
+  替换多来源: e => { e.替.sourceEventSeqs.push(1); },
+  来源指向别处: e => { e.替.sourceEventSeqs[0]++; },
   非相邻裁剪: e => { e.events.splice(e.替.seq, 0, ...e.补(1)); },
   非工具原件: e => { e.原.type = "user/message"; },
   替换叠加: e => { e.原.surfaceOp = { op: "replace" }; },
@@ -339,7 +342,7 @@ for (const [名, 改] of Object.entries({
   继承原件: e => { e.live.inheritedEventCount = 1; },
   超出回读窗口: e => { e.events.splice(1, 0, ...e.补(4096)); },
   原件属于本轮: e => {
-    e.替.surfaceOp.startSeq = e.替.surfaceOp.endSeq = e.裁.data.shadowedSeqs[0] =
+    e.替.surfaceOp.startSeq = e.替.surfaceOp.endSeq = e.替.sourceEventSeqs[0] = e.裁.data.shadowedSeqs[0] =
       e.裁.data.shadowedRange.start = e.裁.data.shadowedRange.end = 76;
   },
   重复引用: e => { e.events.splice(e.替.seq + 1, 0, structuredClone(e.裁), structuredClone(e.替)); },

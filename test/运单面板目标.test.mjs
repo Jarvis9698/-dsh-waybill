@@ -9425,6 +9425,38 @@ async function 直接任务站(t, 启用回环 = false, taskTimeoutMs) {
   return { m, owner, 绑定, 客户, 受限, 目录, 重载, 次数: () => 次数 };
 }
 
+test("派单02.2 会话存储跨轮裁剪后重载，按原件预览，明确确认后才释放", async t => {
+  const e = await 直接任务站(t), { owner } = e;
+  const { 发, 派, agent } = await e.绑定(0);
+  const live = agent.session;
+  const message = { role: "tool", source: { kind: "tool", callId: "prior" }, id: randomUUID(),
+    toolCallId: "prior", content: [{ type: "text", text: "前轮内容" }] };
+  live.append("turn/start", { turn: 0 });
+  const seq = live.seq;
+  live.append("tool/result", { turn: 0, step: 2, message }, { surfaceOp: "append" });
+  live.append("turn/end", { turn: 0, reason: { kind: "completed" } });
+  agent.仅文本 = true;
+  const 单 = await 派("旧单");
+  for (let i = 0; i < 70; i++) live.append("request/header", { header: {} });
+  live.append("compaction/prune", { shadowedRange: { start: seq, end: seq }, shadowedSeqs: [seq], shadowedTokenCount: 1 });
+  live.append("tool/result", { turn: 0, step: 2, message: { ...message, content: [{ type: "text", text: "已裁剪" }] } },
+    { sourceEventSeqs: [seq], surfaceOp: { op: "replace", startSeq: seq, endSeq: seq } });
+  agent.whenIdle = async () => { throw new Error("模拟旧版收尾中断"); };
+  agent.完成("回复", true);
+  assert.equal((await 发(单.等)).state, "needs_review");
+  agent.whenIdle = async () => {};
+  const m = await e.重载();
+  const [行] = m.列出核查(owner, () => true).items;
+  const p = await m.预览核查(owner, 行.choiceId, () => true);
+  assert.equal(p.turn, 1);
+  assert.doesNotMatch(JSON.stringify(p), /前轮内容|已裁剪|旧单|回复/);
+  assert.ok(e.受限(0));
+  assert.equal((await m.确认核查(owner, p.reviewId, () => true)).released, true);
+  assert.equal(e.受限(0), undefined);
+  assert.equal(e.次数(), 1);
+  assert.deepEqual((await e.重载()).列出核查(owner, () => true).items, []);
+});
+
 test("派单02 重载后仍保留原占位，核查绑定原登录和原轮次，失效确认不清理", async t => {
   const e = await 直接任务站(t), { owner, 受限 } = e;
   const { 发, 派, agent } = await e.绑定(0);
