@@ -9711,7 +9711,7 @@ test("派单02 管理通道显式核查旧单，空闲复核失败保留占位�
     assert.equal(items[0].sessionShort, "aaaaaaaa");
     return { choiceId: items[0].choiceId };
   };
-  await 管理("cleanup/preview", await 选(), 409);
+  assert.deepEqual(JSON.parse(await 管理("cleanup/preview", await 选(), 409)), { ok: false, reason: "review_service" });
   agent.whenIdle = async () => {};
   const 预览 = async () => {
     const item = await 选();
@@ -9723,9 +9723,9 @@ test("派单02 管理通道显式核查旧单，空闲复核失败保留占位�
   };
   const 失效 = await 预览();
   agent.inbox.nextStep.push({ role: "user" });
-  await 管理("cleanup/confirm", 失效, 409);
+  assert.deepEqual(JSON.parse(await 管理("cleanup/confirm", 失效, 409)), { ok: false, reason: "review_busy" });
   agent.inbox.nextStep.length = 0;
-  await 管理("cleanup/confirm", 失效, 409);
+  assert.deepEqual(JSON.parse(await 管理("cleanup/confirm", 失效, 409)), { ok: false, reason: "review_stale" });
   const 凭据 = await 预览();
   assert.deepEqual(await 管理("cleanup/confirm", 凭据), { ok: true, released: true });
   await 管理("cleanup/confirm", 凭据, 409);

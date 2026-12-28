@@ -1313,14 +1313,45 @@ test("面板01.2 移除旧配置提交后收起不打断原结果核对", async 
   assert.equal(次数, 1);
 });
 
+test("派单02.2 待核查默认一行，窄屏可换行，错误只显示已知原因且可取消", async () => {
+  const d = 直选样本(), choiceId = crypto.randomUUID();
+  d.待核查 = true;
+  let reason = "review_prune";
+  d.cleanup = op => op === "list" ? [200, { ok: true, items: [{ choiceId, title: "测试对话", sessionShort: "aaaaaaaa" }] }] :
+    [409, { ok: false, reason, message: "原始错误不得回显" }];
+  await 打开页({ 动态: d, 条目们: [] });
+  const 等字 = s => 等待条件("document.querySelector('.wb-cleanup')?.innerText.includes(" + JSON.stringify(s) + ")");
+  await 等字("核查旧任务");
+  assert.equal(await 求值("document.querySelector('.wb-cleanup').offsetHeight <= 42"), true);
+  assert.deepEqual(d.请求(), []);
+  try {
+    await 发("Emulation.setDeviceMetricsOverride", { width: 360, height: 800, deviceScaleFactor: 1, mobile: false }, sid);
+    for (const [码, 提示] of [["review_prune", "压缩前的工具记录"], ["review_busy", "仍在处理消息"],
+      ["review_stale", "核查已失效"], ["未知私有错误", "暂时无法核实"]]) {
+      reason = 码;
+      await 点按钮("核查旧任务");
+      await 等字("测试对话 · aaaaaaaa");
+      await 点按钮("测试对话 · aaaaaaaa");
+      await 等字(提示);
+      assert.doesNotMatch(await 页面文本(), /原始错误不得回显|未知私有错误|确认释放占位/);
+      assert.equal(await 求值("document.querySelector('.wb-cleanup').scrollWidth <= document.querySelector('.wb-cleanup').clientWidth + 1"), true);
+      await 点按钮("取消核查");
+      await 等字("仍有对话待核查");
+    }
+    assert.equal(d.请求().some(([op]) => op === "cleanup/confirm"), false);
+    assert.deepEqual(异常们, []);
+  } finally { await 发("Emulation.clearDeviceMetricsOverride", {}, sid); }
+});
+
 test("派单02 旧任务核查按需展开，取消、响应错位、明确确认与失联互不混淆", async () => {
   const d = 直选样本(), choiceId = crypto.randomUUID(), reviewId = crypto.randomUUID();
   const 摘要 = { title: "旧单会话", sessionShort: "aaaaaaaa" };
-  let 错位 = true, 失联 = false;
+  let 错位 = true, 失联 = false, 过期 = false;
   d.待核查 = true;
   d.cleanup = op => {
     if (op === "list") return [200, { ok: true, items: [{ choiceId, ...摘要 }] }];
     if (op === "preview") return [200, { ok: true, reviewId, ...摘要, turn: 12, ...(错位 && { sessionShort: "bbbbbbbb" }) }];
+    if (过期) return [409, { ok: false, reason: "review_stale" }];
     if (失联) return ["cut"];
     d.待核查 = false;
     return [200, { ok: true, released: true }];
@@ -1347,12 +1378,18 @@ test("派单02 旧任务核查按需展开，取消、响应错位、明确确�
   await 点按钮("确认释放占位");
   await 等字("未能确认释放结果");
   失联 = false;
+  过期 = true;
+  await 预览();
+  await 点按钮("确认释放占位");
+  await 等字("未能确认释放结果");
+  await 等字("核查旧任务");
+  过期 = false;
   await 预览();
   await 点按钮("确认释放占位");
   await 等字("旧占位已释放");
   await 等待条件("!document.querySelector('.wb-cleanup')");
   assert.deepEqual(d.请求().filter(([op]) => op === "cleanup/confirm"),
-    Array(2).fill(["cleanup/confirm", { reviewId, confirmed: true }]));
+    Array(3).fill(["cleanup/confirm", { reviewId, confirmed: true }]));
   assert.deepEqual(异常们, []);
 });
 
