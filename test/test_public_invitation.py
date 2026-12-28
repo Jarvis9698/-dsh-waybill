@@ -1,0 +1,127 @@
+"""公开邀请 MCP 的隔离状态测试。不连接宿主或执行模型。"""
+from concurrent.futures import ThreadPoolExecutor
+import io
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+import uuid
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "client"))
+import waybill_mcp as mcp
+
+
+甲, 乙, 档案, 另档 = [str(uuid.uuid4()) for _ in range(4)]
+邀请 = "WB-" + "f" * 32
+
+
+def 请求(tid=甲):
+    return dict(name="waybill_apply", arguments=dict(inviteId=邀请), _meta=dict(threadId=tid, sessionId=tid))
+
+
+def 收到(result):
+    return json.loads(result["content"][0]["text"])
+
+
+class 公开申请(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "requests.sqlite"
+        self.db = sqlite3.connect(self.path)
+        self.addCleanup(self.db.close)
+        self.store = mcp.原申请(self.db)
+
+    def test_模型不可指定来源或传旧码(self):
+        with patch.dict("os.environ", CODEX_THREAD_ID=甲):
+            for args in (dict(inviteId=邀请, threadId=甲), dict(inviteId=邀请, profile=甲),
+                         dict(inviteId="a"*22+"."+"b"*32), dict(inviteId=邀请+"\n"), {}):
+                self.assertEqual(收到(mcp.申请(dict(请求(), arguments=args), self.store, None))["reason"],
+                                 "invalid_invitation")
+            for meta in ({}, None, dict(threadId=甲, sessionId=乙), dict(threadId=甲, agentId=乙),
+                         dict(threadId="session-"+甲), dict(threadId="")):
+                self.assertEqual(收到(mcp.申请(dict(请求(), _meta=meta), self.store, None))["reason"],
+                                 "source_unavailable")
+            self.assertEqual(收到(mcp.申请(请求(), self.store, None))["reason"], "not_paired")
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0], 0)
+
+    def test_断线后跨进程只查原号并过滤内部字段(self):
+        已发 = []
+        def 发送(x):
+            已发.append(x)
+            if len(已发) == 1:
+                raise TimeoutError("private-exception")
+            return dict(status="pending", clientId=档案, comparison="001234", confirmBy=123, private="ignored")
+
+        def 通道(source):
+            self.assertEqual(source, ("codex", 甲))
+            return 档案, 发送
+
+        self.assertEqual(收到(mcp.申请(请求(), self.store, 通道)), dict(status="unknown", next="check_original"))
+        self.db.close()
+        db = sqlite3.connect(self.path)
+        self.addCleanup(db.close)
+        store = mcp.原申请(db)
+        self.assertEqual(收到(mcp.申请(请求(), store, 通道)),
+                         dict(status="pending", clientId=档案, comparison="001234", confirmBy=123))
+        self.assertEqual([x["op"] for x in 已发], ["apply", "check"])
+        self.assertEqual(已发[0]["requestId"], 已发[1]["requestId"])
+        self.assertEqual(收到(mcp.申请(请求(), store, lambda _: (另档, 发送)))["reason"], "profile_unavailable")
+        self.assertEqual(len(已发), 2)
+
+    def test_申请号并发首次只产生一次提交(self):
+        起点 = threading.Barrier(4)
+        def 并发(_):
+            db = sqlite3.connect(self.path)
+            try:
+                store = mcp.原申请(db)
+                起点.wait(5)
+                return store.取得(("codex", 甲), 邀请, 档案)
+            finally:
+                db.close()
+        with ThreadPoolExecutor(4) as pool:
+            批 = list(pool.map(并发, range(4)))
+        self.assertEqual(sum(r["op"] == "apply" for r in 批), 1)
+        self.assertEqual(len({r["requestId"] for r in 批}), 1)
+        b = self.store.取得(("codex", 乙), 邀请, 另档)
+        self.assertNotEqual(批[0]["requestId"], b["requestId"])
+
+    def test_写盘失败不提交未确认结果不重投(self):
+        已发 = []
+        def 发送(x):
+            已发.append(x["op"])
+            return dict(status="pending", clientId=另档, comparison="001234", confirmBy=123)
+        def 调用():
+            return 收到(mcp.申请(请求(), self.store, lambda _: (档案, 发送)))["status"]
+        self.db.execute("PRAGMA query_only=ON")
+        self.assertEqual(调用(), "not_submitted")
+        self.assertEqual(已发, [])
+        self.db.execute("PRAGMA query_only=OFF")
+        self.assertEqual([调用(), 调用()], ["unknown", "unknown"])
+        self.assertEqual(已发, ["apply", "check"])
+
+    def test_标准输入只提供申请拒绝未初始化和重复键(self):
+        def rpc(method, n, params=None):
+            r = dict(jsonrpc="2.0", method=method, params=params or {})
+            if n is not None:
+                r["id"] = n
+            return json.dumps(r).encode() + b"\n"
+        调用 = rpc("tools/call", 7, 请求())
+        输入 = b"".join([调用, rpc("initialize", 1, dict(protocolVersion="2025-06-18")),
+                        rpc("notifications/initialized", None), rpc("tools/list", 2),
+                        rpc("tools/call", 3, dict(name="approve")),
+                        调用.replace(b'"threadId":', b'"threadId":"duplicate","threadId":'), 调用])
+        输出 = io.BytesIO()
+        mcp.运行(输入=io.BytesIO(输入), 输出=输出)
+        self.assertNotIn(甲.encode(), 输出.getvalue())
+        self.assertNotIn(邀请.encode(), 输出.getvalue())
+        responses = [json.loads(line) for line in 输出.getvalue().splitlines()]
+        self.assertEqual(len(responses), 6)
+        for i in (0, 3, 4):
+            self.assertIn("error", responses[i])
+        self.assertEqual([x["name"] for x in responses[2]["result"]["tools"]], ["waybill_apply"])
+        self.assertEqual(收到(responses[-1]["result"])["reason"], "not_paired")

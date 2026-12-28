@@ -1,0 +1,114 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { 创建公开邀请服务, 公开邀请指令 } from "../lib/public-invitations.js";
+
+function 场景(t) {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const owner = {}, 甲 = {}, 乙 = {}, 登记 = new Map([[甲, randomUUID()], [乙, randomUUID()]]);
+  const target = { sessionId: "fixture-dialog", createdAt: 1, revision: 2 };
+  const 状态 = { now: 1000, 可用: true };
+  const 打开 = () => 创建公开邀请服务({
+    db, 时钟: () => 状态.now,
+    核对管理: 人 => 人 === owner,
+    核对目标: x => 状态.可用 && x.sessionId === target.sessionId &&
+      x.createdAt === target.createdAt && x.revision === target.revision,
+    验证申请方: peer => 登记.get(peer)
+  });
+  const s = 打开();
+  const 签发 = () => s.生成(owner, target);
+  const 新单 = inviteId => ({ op: "apply", inviteId, requestId: randomUUID() });
+  return { s, db, owner, 甲, 乙, 登记, target, 状态, 打开, 签发, 新单 };
+}
+
+test("公开编号不含目标，冒用登记字段、旧码和非管理端均不能消费", t => {
+  const { s, target, 甲, 登记, 签发, 新单, owner } = 场景(t);
+  assert.equal(s.生成(甲, target), null);
+  const { inviteId, instruction } = 签发();
+  assert.equal(签发(), null);
+  assert.equal(instruction, 公开邀请指令(inviteId));
+  assert.ok(instruction.includes(inviteId) && !instruction.includes(target.sessionId));
+  assert.throws(() => 公开邀请指令("x".repeat(22) + "." + "y".repeat(32)));
+  const req = 新单(inviteId);
+  for (const bad of [null, {}, 登记.get(甲), { clientId: 登记.get(甲) }]) {
+    assert.deepEqual(s.处理(bad, req), { status: "unavailable" });
+    assert.equal(s.管理(bad, inviteId), null);
+  }
+  for (const bad of [{ clientId: 登记.get(甲) }, { op: "approve" }, { op: "check" }, { requestId: 1 }]) {
+    assert.deepEqual(s.处理(甲, { ...req, ...bad }), { status: "unavailable" });
+  }
+  assert.equal(s.管理(owner, inviteId).status, "open");
+});
+
+test("一份邀请最多一份申请，重开核对两端一致，其他档案无权查看", t => {
+  const { s, db, 甲, 乙, 登记, 签发, 新单, owner, 打开 } = 场景(t);
+  const { inviteId } = 签发();
+  const req = 新单(inviteId);
+  const a = s.处理(甲, req);
+  assert.equal(a.status, "pending");
+  assert.equal(a.clientId, 登记.get(甲));
+  assert.match(a.comparison, /^\d{6}$/);
+  const view = s.管理(owner, inviteId);
+  assert.equal(view.comparison, a.comparison);
+  assert.equal(view.requestId, req.requestId);
+  const s2 = 打开();
+  for (const op of ["apply", "check"]) {
+    assert.deepEqual(s2.处理(甲, { ...req, op }), a);
+    assert.deepEqual(s2.处理(乙, { ...req, op }), { status: "unavailable" });
+  }
+  assert.equal(s2.处理(乙, 新单(inviteId)).status, "unavailable");
+  assert.equal(s2.处理(甲, 新单(inviteId)).status, "unavailable");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM public_invites WHERE state='pending'").get().n, 1);
+  assert.equal(s2.管理(owner, inviteId, "approve", req.requestId), null);
+  assert.equal(s2.管理(owner, inviteId, "reject", randomUUID()), null);
+  assert.equal(s2.管理(owner, inviteId, "cancel"), null);
+  assert.equal(签发(), null);
+  assert.equal(s2.管理(owner, inviteId, "reject", req.requestId).status, "rejected");
+  assert.equal(s.处理(甲, req).status, "rejected");
+  const 新 = 签发();
+  assert.notEqual(新.inviteId, inviteId);
+  assert.equal(s.处理(甲, { ...req, inviteId: 新.inviteId }).status, "unavailable");
+  assert.equal(s.管理(owner, 新.inviteId, "cancel").status, "cancelled");
+  assert.equal(s.处理(乙, 新单(新.inviteId)).status, "unavailable");
+});
+
+test("邀请与审批独立计时，到点即失效，目标变化不继续", t => {
+  const { s, 状态, 甲, 签发, 新单, owner } = 场景(t);
+  const old = 签发();
+  状态.now = old.deadline;
+  assert.equal(s.处理(甲, 新单(old.inviteId)).status, "unavailable");
+  const 新 = 签发(), req = 新单(新.inviteId);
+  状态.now = 新.deadline - 1;
+  状态.可用 = false;
+  assert.equal(s.处理(甲, req).status, "unavailable");
+  状态.可用 = true;
+  const a = s.处理(甲, req);
+  assert.equal(a.confirmBy, 状态.now + 300000);
+  状态.可用 = false;
+  assert.equal(s.管理(owner, 新.inviteId), null);
+  assert.equal(s.处理(甲, req).status, "unavailable");
+  状态.now = a.confirmBy;
+  状态.可用 = true;
+  assert.equal(s.处理(甲, req).status, "expired");
+  assert.ok(签发());
+});
+
+test("限频按档案跨服务重开，另一档案不受影响", t => {
+  const { s, 打开, 甲, 乙, 新单, 签发 } = 场景(t);
+  for (let i = 0; i < 5; i++) s.处理(甲, 新单("WB-" + "a".repeat(32)));
+  const req = 新单(签发().inviteId);
+  assert.equal(打开().处理(甲, req).status, "unavailable");
+  assert.equal(s.处理(乙, req).status, "pending");
+});
+
+test("落盘失败不返回成功也不占用邀请", t => {
+  const { s, db, owner, 甲, 签发, 新单 } = 场景(t);
+  const req = 新单(签发().inviteId);
+  db.exec("CREATE TRIGGER fail BEFORE UPDATE ON public_invites BEGIN SELECT RAISE(ABORT,'test'); END");
+  assert.throws(() => s.处理(甲, req));
+  db.exec("DROP TRIGGER fail");
+  assert.equal(s.管理(owner, req.inviteId).status, "open");
+  assert.equal(s.处理(甲, { ...req, op: "check" }).status, "unavailable");
+});
