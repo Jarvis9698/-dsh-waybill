@@ -9,6 +9,7 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { createInterface } from "node:readline";
 import { setTimeout as 等待 } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { 取宿主登记表, 取管理站摘要, 服务身份 } from "../lib/panel-host.js";
@@ -61,7 +62,7 @@ async function 启动服务() {
 
 async function 启动替身() {
   const 重叠 = 场景 === "B-同项目路径";
-  const 示例 = 浏览器演练 || 重叠;
+  const 示例 = 浏览器演练 || 重叠 || 场景 === "B-程序安装";
   const header = { id: "session-" + randomUUID(), createdAt: Date.now(), ...(重叠 && { cwd: home }) };
   const live = { id: header.id, header };
   ctx.provide("systemPrompt", { tools() {}, section() {}, getSectionOrder: () => 0 });
@@ -77,7 +78,7 @@ async function 启动替身() {
     get: () => assert.fail("不应查询项目"),
     list: () => assert.fail("不应列举项目") });
   await 服务("tools");
-  return { 撤回代理 };
+  return { 撤回代理, live };
 }
 
 async function 启动网服(样本) {
@@ -505,6 +506,93 @@ async function 演练() {
     await 复核(config, [...原, { id, name: 包名, config }]);
     assert.deepEqual(await 设置("status", { reviewId }), { status: 200, ok: true,
       state: 场景 === "B-通道冲突" ? "limited" : "ready" });
+    if (场景 === "B-程序安装") {
+      const { 安装Codex接入 } = await import(pathToFileURL(join(包, "lib/index.js")).href);
+      const pin = join(fixed, "identity-pin.json");
+      const lines = createInterface({ input: process.stdin });
+      const input = lines[Symbol.asyncIterator]();
+      const send = data => console.log("WB:" + JSON.stringify(data));
+      const receive = async () => JSON.parse((await input.next()).value);
+      try {
+        const 预检 = { 库号: config.storeId, 核对许可: () => false, 交付: () => assert.fail("未授权安装") };
+        await assert.rejects(安装Codex接入(ctx, 预检));
+        await assert.rejects(安装Codex接入(ctx, { ...预检, 库号: randomUUID(), 核对许可: () => true }));
+        assert.equal(existsSync(pin), false);
+        assert.equal(existsSync(join(fixed, "identity-v1")), false);
+        const 选中 = async (post = 请求) => {
+          const { items } = await (await post("sessions/list", "POST")).json();
+          assert.equal(items.length, 1);
+          const page = await (await post("sessions/preview", "POST", { choiceId: items[0].choiceId })).json();
+          assert.ok(page.selectionId);
+          return { selectionId: page.selectionId };
+        };
+        assert.equal((await 请求("sessions/invite", "POST", await 选中())).status, 409);
+        await 安装Codex接入(ctx, { 库号: config.storeId, 核对许可: () => true, async 交付(描述, 提交) {
+          await assert.rejects(安装Codex接入(ctx, { ...预检, 核对许可: () => true }));
+          send(描述);
+          const record = await receive();
+          assert.equal(提交(record), true);
+          assert.equal(提交(record), false);
+          send(true);
+        } });
+        assert.ok(existsSync(pin));
+        const 另一登录 = (path, method, body = {}) => fetch(origin + "/api/waybill/v1/" + path, {
+          method, headers: { Origin: origin, "Sec-Fetch-Site": "same-origin", "X-Waybill-Panel": "1",
+            "X-Test": otherKey, "Content-Type": "application/json" },
+          body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(5000)
+        });
+        // 两个登录页同时选中同一对话，旧入口先发码时，公开邀请也必须让位。
+        const reserved = await 选中();
+        const legacy = await 另一登录("invitations/issue", "POST", await 选中(另一登录));
+        assert.equal(legacy.status, 200);
+        await legacy.body.cancel();
+        assert.equal((await 请求("sessions/invite", "POST", reserved)).status, 409);
+        const old = await (await 另一登录("invitations/list", "POST")).json();
+        assert.equal(old.items.length, 1);
+        const cancel = await 另一登录("invitations/cancel", "POST", { actionId: old.items[0].actionId });
+        assert.equal((await cancel.json()).ok, true);
+        assert.equal((await 请求("sessions/invite", "POST", reserved)).status, 409);
+        const stale = await 选中(), chosen = await 选中(), concurrent = await 选中(另一登录);
+        assert.equal((await 另一登录("sessions/invite", "POST", chosen)).status, 409);
+        assert.equal((await 请求("sessions/invite", "POST", stale)).status, 409);
+        assert.equal((await 请求("sessions/invite", "POST", { ...chosen, sessionId: 样本.live.id })).status, 400);
+        const result = await (await 请求("sessions/invite", "POST", chosen)).json();
+        assert.ok(result.ok);
+        assert.equal((await 另一登录("invitations/issue", "POST", concurrent)).status, 409);
+        assert.equal((await 请求("sessions/invite", "POST", chosen)).status, 409);
+        const list = await (await 请求("sessions/list", "POST")).json();
+        assert.equal(list.items[0].blocked, "pending");
+        assert.ok(!list.items[0].choiceId);
+        const inspect = () => 请求("sessions/inspect", "POST", { inviteId: result.inviteId });
+        assert.equal((await (await inspect()).json()).status, "open");
+        send(result);
+        const receipt = await receive();
+        const view = await (await inspect()).json();
+        assert.equal(view.title, "临时示例对话");
+        assert.equal(view.status, "pending");
+        for (const k of ["status", "clientId", "comparison", "confirmBy"]) assert.equal(view[k], receipt[k]);
+        for (const k of ["sessionId", "requestId", "runtime", "serverKey", "programKey"]) assert.ok(!(k in view));
+        // 在同一隔离宿主卸载和重新装配普通模式，无需安装者再次交付。
+        const before = readFileSync(pin);
+        await ce.edit(条目(), () => 声明.config);
+        await 复核(声明.config, 原);
+        assert.equal(表.安装Codex, undefined);
+        await ce.edit(条目(), () => config);
+        await 复核(config, [...原, { id, name: 包名, config }]);
+        let restored;
+        for (let i = 0; i < 150; i++) {
+          const r = await inspect();
+          if (r.ok) { restored = await r.json(); break; }
+          await 等待(20);
+        }
+        assert.deepEqual(restored, view);
+        assert.ok(readFileSync(pin).equals(before));
+        样本.live.header.createdAt++;
+        assert.equal((await inspect()).status, 409);
+        send({ verified: true });
+      } finally { lines.close(); }
+      return;
+    }
     if (场景 === "B-同项目路径") {
       assert.equal((await 请求("projects/list", "POST")).status, 400);
       const { items } = await (await 请求("sessions/list", "POST")).json();

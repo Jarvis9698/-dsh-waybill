@@ -95,6 +95,31 @@ test("邀请与审批独立计时，到点即失效，目标变化不继续", t 
   assert.ok(签发());
 });
 
+test("旧入口与公开邀请互斥到各自截止时刻，读取占用不写库", t => {
+  const { s, db, owner, 甲, target, 状态, 签发, 新单 } = 场景(t);
+  const check = busy => {
+    const count = () => db.prepare("SELECT total_changes() AS n").get().n;
+    const before = count();
+    assert.deepEqual(s.占用(), new Set(busy ? [target.sessionId] : []));
+    assert.equal(count(), before);
+  };
+  check(false);
+  const first = 签发();
+  check(true);
+  状态.now = first.deadline;
+  check(false);
+  const second = 签发();
+  状态.now = second.deadline - 1;
+  const reply = s.处理(甲, 新单(second.inviteId));
+  状态.now = second.deadline;
+  check(true);
+  状态.now = reply.confirmBy;
+  check(false);
+  const third = 签发();
+  assert.equal(s.管理(owner, third.inviteId, "cancel").status, "cancelled");
+  check(false);
+});
+
 test("限频按档案跨服务重开，另一档案不受影响", t => {
   const { s, 打开, 甲, 乙, 新单, 签发 } = 场景(t);
   for (let i = 0; i < 5; i++) s.处理(甲, 新单("WB-" + "a".repeat(32)));

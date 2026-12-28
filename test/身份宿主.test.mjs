@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as 等待 } from "node:timers/promises";
@@ -14,6 +15,31 @@ const 读取 = file => JSON.parse(readFileSync(file, "utf8"));
 const 路径 = "/waybill/identity";
 const hello = { action: "hello", nonce: "a".repeat(64) };
 const target = { sessionId: "fixture", createdAt: 1, revision: 1 };
+
+test("没有 SQLite 时仍可加载管理组件，拒绝准备且不留下半成品", 平台, t => {
+  const parent = realpathSync.native(mkdtempSync(join(tmpdir(), "wb-no-sqlite-")));
+  t.after(() => rmSync(parent, { recursive: true, maxRetries: 3 }));
+  const url = new URL("../lib/identity-host.js", import.meta.url).href;
+  execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { registerHooks } from "node:module";
+    import assert from "node:assert/strict";
+    let count = 0;
+    registerHooks({ resolve(id, ctx, next) {
+      if (id === "node:sqlite") { count++; throw new Error("不支持"); }
+      return next(id, ctx);
+    } });
+    const api = await import(process.argv[1]);
+    assert.equal(count, 0);
+    const check = () => true;
+    await assert.rejects(api.首次准备身份服务({
+      parent: process.cwd(), storeId: process.argv[2], 允许配对: check,
+      核对安装: check, 核对管理: check, 核对目标: check
+    }, {}));
+    assert.equal(count, 1);
+  `, url, randomUUID()], { cwd: parent, windowsHide: true, timeout: 5000 });
+  assert.equal(existsSync(join(parent, "identity-v1")), false);
+  assert.equal(existsSync(join(parent, "identity-pin.json")), false);
+});
 function 请求(port, msg = hello, headers = {}) {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify(msg);
@@ -77,6 +103,8 @@ test("隔离 DSH 网服热重载，旧安装通道失效，程序不换档，申
   const service = 描述.service.service;
   const pub = () => generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "der" }).toString("hex");
   const record = { program: "codex", installation: randomUUID(), service, programKey: pub() };
+  assert.equal(a.api.已配对(), false);
+  assert.equal(a.api.生成(owner, target), null);
   assert.deepEqual(读取(描述.runtime), { service, port: web.port });
   assert.equal(读取(pin).service, service);
   const reply = await 请求(web.port);
@@ -87,6 +115,8 @@ test("隔离 DSH 网服热重载，旧安装通道失效，程序不换档，申
   assert.equal((await 请求(web.port, { action: "pair", record: { ...record, programKey: pub() } })).status, 400);
   assert.equal((await 请求(web.port, { data: "x".repeat(4100) })).status, 400);
   assert.equal(提交(record), true);
+  assert.equal(a.api.已配对(), true);
+  assert.equal(a.api.生成(installer, target), null);
   assert.equal(提交(record), false);
   const abandoned = a.api.开始安装(installer);
   const invite = a.api.生成(owner, target);
