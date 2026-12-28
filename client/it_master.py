@@ -462,9 +462,11 @@ def _公开帮助对象(topic):
         "version": __version__,
         "offline": True,
         "usage": "python client/it_master.py help [handshake|tips] [--json]",
-        "commands": ["help", "help handshake", "help tips", "handshake", "check", *_旧版本机命令],
+        "commands": ["help", "help handshake", "help tips", "handshake", "check", "apply", *_旧版本机命令],
         "handshakeUsage": "handshake --json",
         "checkAvailable": True,
+        "applyAvailable": True,
+        "applyUsage": "apply --json CLIENT_ID",
         "checkUsage": "check --json [--client-id ID]",
         "publicHelpCommands": ["help", "help handshake", "help tips"],
         "legacyCommands": list(_旧版本机命令),
@@ -1224,11 +1226,86 @@ def _读绑定身份(文件, 编号, 端口):
     return x
 
 
+def _绑定传输(端口, 模式, 目录=None, 身份=None, 命令=None, 文件=None, 发送前=None):
+    """单次命令只返回通过协议核对的对象，让调用方按操作阶段生成回执。"""
+    登记, 单次 = 模式 == "binding-open", 模式 == "binding-call"
+    协议 = "waybill-open-v1" if 登记 else "waybill-call-v1" if 单次 else "waybill-client-v1"
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        读取器 = _握手读取器(s, time.monotonic() + 5)
+        s.settimeout(5)
+        s.connect(("127.0.0.1", int(端口)))
+        s.sendall((f"GET /api/waybill/client HTTP/1.1\r\nHost: 127.0.0.1:{端口}\r\n"
+                   f"Connection: Upgrade\r\nUpgrade: {协议}\r\n\r\n").encode("ascii"))
+        if 读取器.读行(128) != b"HTTP/1.1 101 Switching Protocols":
+            raise ValueError()
+        for header in (b"Connection: Upgrade", b"Upgrade: " + 协议.encode(), b"Cache-Control: no-store", b""):
+            if 读取器.读行(128) != header:
+                raise ValueError()
+
+        def 接收(上限=513):
+            # 升级后的协议逐行分隔，与 HTTP 头的 CRLF 分开。
+            while b"\n" not in 读取器.缓冲:
+                if not 读取器._读(上限 - len(读取器.缓冲)):
+                    raise ValueError()
+            raw, _, 剩余 = 读取器.缓冲.partition(b"\n")
+            if len(raw) + 1 > 上限 or 剩余:
+                raise ValueError()
+            读取器.缓冲.clear()
+            return json.loads(raw.decode("ascii"), object_pairs_hook=_握手读无重复对象)
+
+        if 单次:
+            if 接收() != {"instanceId": 身份["instanceId"]}:
+                raise ValueError()
+        else:
+            身份 = 接收()
+            _检查绑定身份(身份, 登记)
+
+        def 请求(命令):
+            # 只给有界等待增加接收预算，发送、握手和旧命令仍用原时限。
+            等待秒 = 命令["waitSeconds"] if 命令.get("op") == "wait" else 0
+            读取器.截止 = time.monotonic() + 5 + 等待秒
+            s.settimeout(5)
+            数据 = json.dumps({**命令, "credential": 身份["credential"]}, separators=(",", ":"))
+            包 = 数据.encode("ascii") + b"\n"
+            if 发送前 is not None:
+                发送前()
+            s.sendall(包)
+            return 接收(_交付帧.get(命令["op"], 513))
+
+        if 单次:
+            结果 = _绑定结果(命令, 请求({**命令, "clientId": 身份["clientId"]}))
+            if 命令["op"] == "logout":
+                文件.unlink(missing_ok=True)
+            return 结果
+        if 登记:
+            if 身份["expiresAt"] <= time.time() * 1000:
+                raise ValueError()
+            data = _保护绑定数据(json.dumps({**身份, "port": 端口}).encode("ascii"))
+            文件 = 目录 / (身份["clientId"] + ".dpapi")
+            with 文件.open("xb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+        if 请求({"op": "ready"}) != {"state": "ready"}:
+            raise ValueError()
+        _绑定输出(state="ready", clientId=身份["clientId"], expiresAt=身份["expiresAt"])
+        if 登记:
+            return 0
+        while True:
+            raw = sys.stdin.buffer.readline(131073)
+            if not raw:
+                return 0
+            命令 = _绑定命令(raw)
+            结果 = _绑定结果(命令, 请求(命令))
+            _绑定输出(**结果)
+            if 命令["op"] == "logout":
+                return 0
+
+
 def _绑定会话入口(args, 模式="binding-session"):
     """临时长连接与分次命令使用不同协议，均不自动重连或补投。"""
     端口 = os.environ.get(_握手端口变量, "")
     登记, 单次 = 模式 == "binding-open", 模式 == "binding-call"
-    协议 = "waybill-open-v1" if 登记 else "waybill-call-v1" if 单次 else "waybill-client-v1"
     if (args[:1] != ["--json"] or len(args) != (2 if 单次 else 1) or (单次 and not _绑定编号.fullmatch(args[1]))
             or sys.stdin.isatty() or not re.fullmatch(r"[1-9][0-9]{0,4}", 端口) or int(端口) > 65535):
         _绑定输出(state="invalid_config")
@@ -1240,83 +1317,78 @@ def _绑定会话入口(args, 模式="binding-session"):
             文件 = 目录 / (args[1] + ".dpapi")
             身份 = _读绑定身份(文件, args[1], 端口)
             命令 = _绑定命令(sys.stdin.buffer.readline(131073))
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            读取器 = _握手读取器(s, time.monotonic() + 5)
-            s.settimeout(5)
-            s.connect(("127.0.0.1", int(端口)))
-            s.sendall((f"GET /api/waybill/client HTTP/1.1\r\nHost: 127.0.0.1:{端口}\r\n"
-                       f"Connection: Upgrade\r\nUpgrade: {协议}\r\n\r\n").encode("ascii"))
-            if 读取器.读行(128) != b"HTTP/1.1 101 Switching Protocols":
-                raise ValueError()
-            for header in (b"Connection: Upgrade", b"Upgrade: " + 协议.encode(), b"Cache-Control: no-store", b""):
-                if 读取器.读行(128) != header:
-                    raise ValueError()
-
-            def 接收(上限=513):
-                # 升级后的协议逐行分隔，与 HTTP 头的 CRLF 分开。
-                while b"\n" not in 读取器.缓冲:
-                    if not 读取器._读(上限 - len(读取器.缓冲)):
-                        raise ValueError()
-                raw, _, 剩余 = 读取器.缓冲.partition(b"\n")
-                if len(raw) + 1 > 上限 or 剩余:
-                    raise ValueError()
-                读取器.缓冲.clear()
-                return json.loads(raw.decode("ascii"), object_pairs_hook=_握手读无重复对象)
-
-            if 单次:
-                if 接收() != {"instanceId": 身份["instanceId"]}:
-                    raise ValueError()
-            else:
-                身份 = 接收()
-                _检查绑定身份(身份, 登记)
-
-            def 请求(命令):
-                # 只给有界等待增加接收预算，发送、握手和旧命令仍用原时限。
-                等待秒 = 命令["waitSeconds"] if 命令.get("op") == "wait" else 0
-                读取器.截止 = time.monotonic() + 5 + 等待秒
-                s.settimeout(5)
-                数据 = json.dumps({**命令, "credential": 身份["credential"]}, separators=(",", ":"))
-                s.sendall(数据.encode("ascii") + b"\n")
-                return 接收(_交付帧.get(命令["op"], 513))
-
-            if 单次:
-                结果 = _绑定结果(命令, 请求({**命令, "clientId": 身份["clientId"]}))
-                if 命令["op"] == "logout":
-                    文件.unlink(missing_ok=True)
-                _绑定输出(**结果)
-                return 0
-            if 登记:
-                if 身份["expiresAt"] <= time.time() * 1000:
-                    raise ValueError()
-                data = _保护绑定数据(json.dumps({**身份, "port": 端口}).encode("ascii"))
-                文件 = 目录 / (身份["clientId"] + ".dpapi")
-                with 文件.open("xb") as f:
-                    f.write(data)
-                    f.flush()
-                    os.fsync(f.fileno())
-            if 请求({"op": "ready"}) != {"state": "ready"}:
-                raise ValueError()
-            _绑定输出(state="ready", clientId=身份["clientId"], expiresAt=身份["expiresAt"])
-            if 登记:
-                return 0
-            while True:
-                raw = sys.stdin.buffer.readline(131073)
-                if not raw:
-                    return 0
-                命令 = _绑定命令(raw)
-                结果 = _绑定结果(命令, 请求(命令))
-                _绑定输出(**结果)
-                if 命令["op"] == "logout":
-                    return 0
+            结果 = _绑定传输(端口, 模式, 身份=身份, 命令=命令, 文件=文件)
+            _绑定输出(**结果)
+            return 0
+        return _绑定传输(端口, 模式, 目录=目录 if 登记 else None)
     except (OSError, ValueError, TypeError, RuntimeError, ImportError, _握手超时, _握手响应无效):
         _绑定输出(state="failed")
         return 1
+
+
+_申请开头 = "请只申请 Waybill 对话绑定。仅用已核准、已配置的本机客户端，经受控标准输入提交下面一行 JSON。没有安全输入通道就停止，不搜索或修改配置。"
+_申请结尾 = "不要把原码写入命令行、环境变量、文件或日志，不要回显或转发。只报告申请状态和客户端编号，等待我在面板确认。不要派单。"
+
+
+def _申请输入(raw):
+    """只接收整段标准指令或单条申请，禁止从一段聊天记录中搜索绑定码。"""
+    if len(raw) > 2048:
+        raise ValueError()
+    行 = raw.decode("utf-8").replace("\r\n", "\n").removesuffix("\n").split("\n")
+    if len(行) == 3 and 行[0] == _申请开头 and 行[2] == _申请结尾:
+        行 = 行[1:2]
+    if len(行) != 1 or "\r" in 行[0]:
+        raise ValueError()
+    命令 = _绑定命令(行[0].encode("utf-8") + b"\n")
+    if 命令["op"] != "apply":
+        raise ValueError()
+    return 命令
+
+
+def _准备分次(args):
+    端口 = os.environ.get(_握手端口变量, "")
+    if (len(args) != 2 or args[0] != "--json" or not _绑定编号.fullmatch(args[1])
+            or _核对当前脚本() != "matched" or _管道输入() is not True
+            or not re.fullmatch(r"[1-9][0-9]{0,4}", 端口) or int(端口) > 65535):
+        raise ValueError()
+    目录 = _绑定目录()
+    身份 = _读绑定身份(目录 / (args[1] + ".dpapi"), args[1], 端口)
+    return 端口, 身份, 目录
+
+
+_分次异常 = (OSError, ValueError, TypeError, RuntimeError, ImportError, _握手超时, _握手响应无效)
+
+
+def _申请入口(args):
+    已尝试 = False
+
+    def 发送前():
+        nonlocal 已尝试
+        已尝试 = True
+
+    try:
+        端口, 身份, _ = _准备分次(args)
+        命令 = _申请输入(sys.stdin.buffer.read(2049))
+        结果 = _绑定传输(端口, "binding-call", 身份=身份, 命令=命令, 发送前=发送前)
+    except _分次异常:
+        if 已尝试:
+            _绑定输出(state="unknown", clientId=身份["clientId"], next="先在面板核对申请，勿重发。")
+            return 1
+        _绑定输出(state="not_submitted", next="请核对本机接入、登记和输入。未提交申请。")
+        return 2
+    if 结果["state"] == "pending":
+        _绑定输出(**结果, clientId=身份["clientId"], next="请用户在面板核对编号并确认。")
+        return 0
+    _绑定输出(**结果, clientId=身份["clientId"], next="未得到待确认回执。先核对面板，不要重复提交。")
+    return 1
 
 
 def main() -> int:
     argv = sys.argv[1:]
     if argv and argv[0] == "help":
         return _公开帮助入口(argv[1:])
+    if argv and argv[0] == "apply":
+        return _申请入口(argv[1:])
     if argv and argv[0] == "check":
         return _接入检查(argv[1:])
     if argv and argv[0] == "handshake":

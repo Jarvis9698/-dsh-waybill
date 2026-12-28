@@ -63,7 +63,7 @@ export function 客户端(t, origin, 目录) {
   const 脚本 = fileURLToPath(包内("client/it_master.py"));
   // 与本轮独立核对过的配套单文件对应。脚本更新时需复审来源和摘要。
   assert.equal(createHash("sha256").update(readFileSync(脚本)).digest("hex"),
-    "95444d72eec6278f7a945963fb673e30b31892d4395813d1c7c63a18c3be2ac0");
+    "e19d82d8e85c7c80e310b1ba10dd12db87a6e7bc1909013f78a68d3a86035b66");
   const env = { ...process.env, DSH_WAYBILL_CLIENT: 脚本, DSH_WAYBILL_PORT: new URL(origin).port, DSH_WAYBILL_PROFILE: 目录 };
   function 运行(op, args = []) {
     const p = spawn("python", ["-I", "-B", env.DSH_WAYBILL_CLIENT, op, "--json", ...args], {

@@ -1140,6 +1140,11 @@ class D21分次客户端测试(unittest.TestCase):
                 return
             x = json.loads(raw)
             服务.请求们.append(x)
+            if not 登记 and hasattr(self, "返回"):
+                回执 = self.返回(x) if callable(self.返回) else self.返回
+                if 回执 is not None:
+                    conn.sendall(json.dumps(回执).encode() + b"\n")
+                return
             if x["op"] == "status":
                 return  # 模拟回执丢失
             conn.sendall(b'{"state":"ready"}\n' if 登记 else b'{"state":"closed"}\n')
@@ -1155,6 +1160,74 @@ class D21分次客户端测试(unittest.TestCase):
         self.assertNotIn(b"credential", r.stdout)
         self.assertNotIn(str(self.目录).encode(), r.stdout)
         return r.returncode, json.loads(r.stdout)["state"]
+
+    def 新入口(self, 参数, 输入=b"", 退出=0, **替换):
+        env = dict(os.environ, DSH_WAYBILL_PORT=str(self.服务.端口), DSH_WAYBILL_PROFILE=str(self.目录),
+                   DSH_WAYBILL_CLIENT=str(Path(it_master.__file__).resolve()))
+        env.update(替换)
+        r = subprocess.run([sys.executable, "-I", "-B", it_master.__file__, *参数], env=env,
+                           input=输入, capture_output=True, timeout=12)
+        self.assertEqual(r.returncode, 退出)
+        self.assertEqual(r.stderr, b"")
+        for 词 in (self.密钥, self.样本码, "credential", "SECRET", str(self.目录)):
+            self.assertNotIn(词.encode(), r.stdout)
+        return json.loads(r.stdout)
+
+    样本码 = "b" * 22 + "." + "Z" * 32
+
+    def 申请(self, 输入, 退出=0, **替换):
+        return self.新入口(["apply", "--json", self.客户], 输入, 退出, **替换)
+
+    def test_接入02_整段标准指令和单行提交必须核实本人(self):
+        self.assertTrue(it_master._公开帮助对象(None)["applyAvailable"])
+        self.assertEqual(self.运行(), (0, "ready"))
+        原件 = self.文件.read_bytes()
+        脚本 = Path(it_master.__file__).parents[1] / "lib" / "client.js"
+        if 脚本.exists():
+            面板 = 脚本.read_text(encoding="utf8")
+            self.assertIn(it_master._申请开头 + "\\n", 面板)
+            self.assertIn("\\n" + it_master._申请结尾, 面板)
+        self.返回 = dict(state="pending", requestId=self.其他, confirmBy=4102444800000)
+        中 = json.dumps(dict(op="apply", code=self.样本码))
+        整 = "\r\n".join([it_master._申请开头, 中, it_master._申请结尾, ""])
+        d = self.申请(整.encode())
+        self.assertEqual((d["state"], d["clientId"], d["requestId"]), ("pending", self.客户, self.其他))
+        self.assertEqual(self.服务.请求们[-1], dict(op="apply", code=self.样本码, credential=self.密钥, clientId=self.客户))
+        self.返回 = dict(state="unavailable")
+        self.assertEqual(self.申请(中.encode(), 1)["state"], "unavailable")
+        self.assertEqual(self.服务.连接数, 3)
+        self.assertEqual(self.文件.read_bytes(), 原件)
+
+    def test_接入02_不从夹杂内容提取_错入口或非管道未提交(self):
+        一行 = json.dumps(dict(op="apply", code=self.样本码)).encode()
+        self.assertEqual(self.申请(一行, 2)["state"], "not_submitted")
+        self.assertEqual(self.运行(), (0, "ready"))
+        for x in (b"", b"SECRET\n" + 一行, 一行 + b"\n" + 一行, b'{"op":"logout"}', b"\xff",
+                  一行.replace(b".", b"\\."), b" " * 2048 + 一行, 一行 + b"\nSECRET",
+                  b'{"op":"logout","op":"apply","code":"' + self.样本码.encode() + b'"}'):
+            self.assertEqual(self.申请(x, 2)["state"], "not_submitted")
+        self.assertEqual(self.申请(一行, 2, DSH_WAYBILL_CLIENT="SECRET")["state"], "not_submitted")
+        with mock.patch.object(it_master, "_管道输入", return_value=False), \
+                mock.patch.object(it_master, "_核对当前脚本", return_value="matched"), \
+                mock.patch.object(it_master, "_读绑定身份", side_effect=AssertionError), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(it_master._申请入口(["--json", self.客户]), 2)
+        self.assertEqual(self.服务.连接数, 1)
+
+    def test_接入02_区分发送前后断线_无自动重试(self):
+        self.assertEqual(self.运行(), (0, "ready"))
+        一行 = json.dumps(dict(op="apply", code=self.样本码)).encode()
+        self.代次 = self.客户
+        self.assertEqual(self.申请(一行, 2)["state"], "not_submitted")
+        self.assertEqual(len(self.服务.请求们), 1)
+        self.代次 = self.其他
+        for 回执 in (None, {"state": "pending", "code": self.样本码}, {"state": "closed"}):
+            self.返回 = 回执
+            d = self.申请(一行, 1)
+            self.assertEqual((d["state"], d["clientId"]), ("unknown", self.客户))
+            self.assertNotIn("requestId", d)
+        self.assertEqual([x["op"] for x in self.服务.请求们], ["ready", "apply", "apply", "apply"])
+        self.assertEqual(self.服务.异常, [])
 
     def test_D21_跨进程登记与注销_凭据无明文且不可覆盖(self):
         self.assertEqual(self.运行(), (0, "ready"))

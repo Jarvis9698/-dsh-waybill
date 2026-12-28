@@ -312,8 +312,11 @@ test("解包联调：默认入口、普通模式直选、双客户端等待和�
     if (消息.taskId === a.taskId) 同号操作.push(消息.op);
     return 单次("binding-call", B.clientId, 消息);
   };
-  const 乙 = await 调用({ op: "apply", code: 换绑.invitation.code });
+  // 接入02 通过管道只提交一次，回执待核实前不给任何任务权限。
+  const 乙 = await 单次("apply", B.clientId, { op: "apply", code: 换绑.invitation.code });
   assert.equal(乙.state, "pending");
+  assert.equal(乙.clientId, B.clientId);
+  assert.equal(投递, 2);
   const b = { requestId: 乙.requestId, taskId: randomUUID() };
   const 新单 = { ...b, op: "dispatch", text: "测试 B" };
   assert.equal((await 调用(新单)).state, "unavailable");
