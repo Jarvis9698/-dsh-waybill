@@ -329,7 +329,7 @@ class 公开帮助测试(unittest.TestCase):
         self.assertEqual(人读.stderr, "")
         for 词 in ["客户端版本：" + self.客户端版本, "用法：", "实际可用命令", "help handshake",
                    "help tips", "主题：handshake / tips", "下一步", self.可选建议,
-                   "handshake --json", "不读取目标别名、队列、授权、会话或凭据"]:
+                   "handshake --json", "check --json", "apply --json CLIENT_ID", "work --json CLIENT_ID", "不读取目标别名、队列、授权、会话或凭据"]:
             self.assertIn(词, 人读.stdout)
         self.assertNotIn("Traceback", 人读.stdout + 人读.stderr)
 
@@ -347,6 +347,10 @@ class 公开帮助测试(unittest.TestCase):
         self.assertIn("help handshake", 数据["commands"])
         self.assertIn("help tips", 数据["commands"])
         self.assertIn("handshake", 数据["commands"])
+        for op in ("check", "apply", "work"):
+            self.assertIn(op, 数据["commands"])
+            self.assertTrue(数据[op + "Available"])
+        self.assertIn("op=resume", 数据["workInput"])
         self.assertEqual(数据["topics"], ["handshake", "tips"])
         self.assertEqual(数据["optionalTip"], self.可选建议)
         self.assertIn("下一步", json结果.stdout)
@@ -1263,6 +1267,42 @@ class D21分次客户端测试(unittest.TestCase):
         明文 = json.loads(it_master._保护绑定数据(文件.read_bytes(), True))
         self.assertEqual(set(明文), {"version", "clientId", "instanceId", "ref", "taskId", "requestId"})
         self.assertEqual(明文["taskId"], d["taskId"])
+
+    def test_派单01_等待进程被终止后原短号续等不重复投递(self):
+        到达 = threading.Event()
+        释放 = threading.Event()
+
+        def 首次等待(x):
+            到达.set()
+            释放.wait(timeout=8)
+            return None
+
+        发 = self.工作站(wait=首次等待)
+        env = dict(os.environ, DSH_WAYBILL_PORT=str(self.服务.端口), DSH_WAYBILL_PROFILE=str(self.目录),
+                   DSH_WAYBILL_CLIENT=str(Path(it_master.__file__).resolve()))
+        with subprocess.Popen([sys.executable, "-I", "-B", it_master.__file__, "work", "--json", self.客户],
+                              env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              creationflags=subprocess.CREATE_NO_WINDOW) as p:
+            try:
+                p.stdin.write(json.dumps(发).encode())
+                p.stdin.close()
+                self.assertTrue(到达.wait(timeout=6))
+                self.assertIsNone(p.poll())
+                原号 = self.服务.请求们[-1]["taskId"]
+            finally:
+                try:
+                    if p.poll() is None:
+                        p.kill()  # 只终止本用例启动且仍持有句柄的独立 Python 进程
+                    p.wait(timeout=5)
+                finally:
+                    释放.set()
+            self.assertEqual(p.stdout.read(), b"")
+            self.assertEqual(p.stderr.read(), b"")
+        self.返回 = dict(state="completed", taskId=原号)
+        self.assertEqual(self.工作(dict(op="resume", ref="t01")), self.返回)
+        self.assertEqual([x["op"] for x in self.服务.请求们], ["ready", "status", "dispatch", "wait", "wait"])
+        self.assertEqual({x["taskId"] for x in self.服务.请求们[2:]}, {原号})
+        self.assertEqual(self.服务.异常, [])
 
     def test_派单01_并发同号只投一次(self):
         from concurrent.futures import ThreadPoolExecutor
