@@ -1,4 +1,4 @@
-"""Windows 隔离专项。真实 Codex、MCP、双端档案和公开邀请。固定模型响应、模拟账号和管理登录。"""
+"""Windows 隔离专项。真实 Codex、MCP、双端档案和公开邀请。固定模型响应、模拟管理登录。"""
 import json
 from contextlib import contextmanager, ExitStack
 from concurrent.futures import ThreadPoolExecutor
@@ -19,12 +19,6 @@ def 节点(node, root, **操作):
     return json.loads(r.stdout)
 
 
-def 模拟账号(method, params):
-    if method != "account/read" or params != {"refreshToken": False}:
-        raise ValueError()
-    return dict(account=dict(type="chatgpt"), userId="fixture-user", workspaceRouting=dict(chatgptAccountId="fixture-scope"))
-
-
 def 停机登记数(目录):
     uri = (目录 / "identity-v1" / "service.sqlite").as_uri() + "?mode=ro"
     db = sqlite3.connect(uri, uri=True)
@@ -43,7 +37,7 @@ def 工具():
     cfg = json.loads((root / "fixture.json").read_bytes())
     db = sqlite3.connect(root / "requests.sqlite")
     try:
-        waybill_mcp.运行已配对(db, cfg["service"], 模拟账号, cfg["port"])
+        waybill_mcp.运行已配对(db, cfg["service"], cfg["port"])
     finally:
         db.close()
 
@@ -79,7 +73,6 @@ def 启动(node, 目录, mode):
 def 安装(node, 目录):
     sys.path.insert(0, str(目录))
     from waybill_identity import 准备程序
-    from codex_account import Codex账号
     记录 = dict(storeId=str(uuid.uuid4()))
     宿主文件 = 目录 / "fixture-host.json"
     宿主文件.write_text(json.dumps(记录), encoding="ascii")
@@ -89,7 +82,7 @@ def 安装(node, 目录):
         宿主文件.write_text(json.dumps(记录), encoding="ascii")
         db = sqlite3.connect(目录 / "requests.sqlite")
         try:
-            record = 准备程序(db, cfg["service"], "codex", Codex账号(模拟账号, cfg["service"]["service"]))
+            record = 准备程序(db, cfg["service"], "codex")
             if not 操作(op="pair", record=record):
                 raise RuntimeError("隔离配对失败")
         finally:
@@ -169,7 +162,6 @@ def 验证(codex, node, root):
     for src, dst in [("lib/public-invitations.js", root / "lib/public-invitations.js"),
                      ("lib/client-identity.js", root / "lib/client-identity.js"),
                      ("lib/service-identity.js", root / "lib/service-identity.js"),
-                     ("client/codex_account.py", 夹具 / "codex_account.py"),
                      ("test/身份服务夹具.mjs", 夹具 / "identity.mjs"),
                      ("client/it_master.py", 夹具 / "it_master.py"),
                      ("client/waybill_identity.py", 夹具 / "waybill_identity.py"),
@@ -220,15 +212,6 @@ def 验证(codex, node, root):
         线程.start()
         try:
             with 服务(codex, work, env) as call:
-                account = call("account/read", {"refreshToken": False})
-                要求(account.get("account") is None and account.get("userId") is None, "专项必须使用无登录的隔离宿主")
-                from codex_account import Codex账号, 账号不可用
-                try:
-                    Codex账号(call, "test-service")()
-                except 账号不可用:
-                    print("通过：隔离 App Server 无登录时拒绝恢复，正向联调使用模拟账号")
-                else:
-                    raise RuntimeError("未登录时误识别账号")
                 a, b = [call("thread/start", params)["thread"]["id"] for _ in range(2)]
                 print("同目录两条对话的前八位" + ("相同" if a[:8] == b[:8] else "不同") + "，仅用完整编号比对")
                 首单 = 模型申请(a, 邀请)

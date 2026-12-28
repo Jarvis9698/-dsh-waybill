@@ -6,7 +6,7 @@ import { 创建身份入口 } from "../lib/client-identity.js";
 
 const 密钥 = () => generateKeyPairSync("ed25519");
 const 导出 = pair => pair.publicKey.export({ format: "der", type: "spki" }).toString("hex");
-const 签名 = (pair, ...values) => sign(null, Buffer.from(JSON.stringify(["waybill-id-v1", ...values])), pair.privateKey).toString("hex");
+const 签名 = (pair, ...values) => sign(null, Buffer.from(JSON.stringify(["waybill-id-v2", ...values])), pair.privateKey).toString("hex");
 
 function 场景(t) {
   const db = new DatabaseSync(":memory:");
@@ -16,8 +16,7 @@ function 场景(t) {
   const config = { db, service, 服务私钥: 密钥().privateKey, 时钟: () => 时间.now,
     允许配对: x => x === owner, 核对管理: x => x === owner, 核对目标: () => true };
   const api = 创建身份入口(config);
-  const record = { service, installation: randomUUID(), program: "codex",
-    scope: randomBytes(32).toString("hex"), programKey: 导出(program) };
+  const record = { service, installation: randomUUID(), program: "codex", programKey: 导出(program) };
   const { inviteId } = api.生成(owner, { sessionId: "fixture", createdAt: 1, revision: 1 });
   const header = [service, record.installation, randomBytes(32).toString("hex"), randomUUID(),
     导出(profile), "apply", inviteId, randomUUID(), randomBytes(16).toString("hex")];
@@ -30,19 +29,31 @@ function 场景(t) {
   return { api, owner, 时间, config, record, header, 开始, 证明, db, view: () => api.管理(owner, inviteId) };
 }
 
-test("只有管理端能配对，同一分区不覆盖原安装，不接受另一服务", t => {
+test("只有管理端能配对，同一程序不覆盖原安装，不接受另一服务", t => {
   const { api, owner, config, record, 开始, db } = 场景(t);
   assert.equal(api.配对({}, record), false);
+  assert.equal(api.配对(owner, { ...record, scope: randomBytes(32).toString("hex") }), false);
+  assert.equal(api.配对(owner, { ...record, account: "ignored" }), false);
   assert.equal(开始(), null);
   assert.equal(api.配对(owner, record), true);
   assert.equal(api.配对(owner, record), true);
   assert.equal(api.配对(owner, { ...record, programKey: 导出(密钥()), installation: randomUUID() }), false);
+  assert.equal(api.配对(owner, { ...record, program: "other", programKey: 导出(密钥()), installation: randomUUID() }), true);
+  assert.equal(db.prepare("SELECT count(*) n FROM paired_programs").get().n, 2);
   assert.equal(开始(undefined, 密钥()), null);
   assert.equal(db.prepare("SELECT COUNT(*) n FROM verified_profiles").get().n, 0);
   assert.throws(() => 创建身份入口({ ...config, service: randomUUID() }));
   assert.throws(() => 创建身份入口({ ...config, 服务私钥: 密钥().privateKey }));
   db.exec("DELETE FROM identity_service");
   assert.throws(() => 创建身份入口(config));
+});
+
+test("旧开发库不自动合并程序登记", t => {
+  const { api, owner, record, config, db } = 场景(t);
+  assert.ok(api.配对(owner, record));
+  db.exec("ALTER TABLE paired_programs ADD COLUMN scope TEXT");
+  assert.throws(() => 创建身份入口(config), /程序配对库版本不符/);
+  assert.equal(db.prepare("SELECT id FROM paired_programs").get().id, record.installation);
 });
 
 test("服务核对一次性且有时限，确认前复核原程序和对话", t => {

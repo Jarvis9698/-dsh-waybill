@@ -1,4 +1,4 @@
-"""Windows 本机档案。每个服务、程序与账号分区独立一库，路径只由安装组件选择。"""
+"""Windows 本机档案。安装组件选择已配对的服务和程序库，对话只按程序和完整原生编号认回。"""
 import hashlib
 import json
 import re
@@ -14,7 +14,7 @@ from it_master import _保护绑定数据
 
 
 def _编码(用途, *字段):
-    return json.dumps(["waybill-id-v1", 用途, *字段], ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return json.dumps(["waybill-id-v2", 用途, *字段], ensure_ascii=True, separators=(",", ":")).encode("ascii")
 
 
 def _公钥(key):
@@ -26,14 +26,6 @@ def _取公钥(hexkey):
     if not isinstance(key, Ed25519PublicKey) or key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo).hex() != hexkey:
         raise ValueError("服务公钥无效")
     return key
-
-
-def _分区(当前账号):
-    # 只接受宿主提供的稳定不透明分区标识，不从消息、项目目录或线程号猜账号。
-    scope = 当前账号()
-    if not isinstance(scope, str) or not re.fullmatch("[0-9a-f]{64}", scope):
-        raise ValueError("账号分区不可用")
-    return scope
 
 
 def _新密钥(上下文):
@@ -63,9 +55,16 @@ def _事务(db):
         raise
 
 
-def 准备程序(db, 服务, 程序, 当前账号):
+def _安装记录(db):
+    # 拒绝旧开发库，不能把按已废弃字段拆开的多份登记自动合并。
+    columns = tuple(r[1] for r in db.execute("PRAGMA table_info(installation)"))
+    if columns != ("singleton", "service", "server_key", "program", "installation", "public", "sealed"):
+        raise ValueError("程序配对库版本不符")
+    return db.execute("SELECT service,server_key,program,installation,public,sealed FROM installation WHERE singleton=1").fetchone()
+
+
+def 准备程序(db, 服务, 程序):
     """仅安装时调用。服务描述来自受信管理通道。回传的登记材料不含私钥。"""
-    scope = _分区(当前账号)
     sid, server = 服务["service"], 服务["serverKey"]
     if not re.fullmatch("[a-z][a-z0-9-]{0,31}", 程序) or str(uuid.UUID(sid)) != sid:
         raise ValueError()
@@ -73,42 +72,41 @@ def 准备程序(db, 服务, 程序, 当前账号):
     with _事务(db):
         db.execute("""CREATE TABLE IF NOT EXISTS installation (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), service TEXT NOT NULL, server_key TEXT NOT NULL,
-            program TEXT NOT NULL, scope TEXT NOT NULL, installation TEXT NOT NULL,
+            program TEXT NOT NULL, installation TEXT NOT NULL,
             public TEXT NOT NULL, sealed BLOB NOT NULL) STRICT""")
         db.execute("""CREATE TABLE IF NOT EXISTS profiles (
             program TEXT NOT NULL, thread TEXT NOT NULL, client TEXT NOT NULL UNIQUE,
             public TEXT NOT NULL UNIQUE, sealed BLOB NOT NULL, PRIMARY KEY (program,thread)) STRICT""")
-        row = db.execute("SELECT * FROM installation WHERE singleton=1").fetchone()
+        row = _安装记录(db)
         if not row:
             if db.execute("SELECT 1 FROM profiles LIMIT 1").fetchone():
                 raise ValueError("缺少原程序配对")
             iid = str(uuid.uuid4())
-            pub, sealed = _新密钥(_编码("program", sid, server, 程序, scope, iid))
-            db.execute("INSERT INTO installation VALUES(1,?,?,?,?,?,?,?)", (sid, server, 程序, scope, iid, pub, sealed))
+            pub, sealed = _新密钥(_编码("program", sid, server, 程序, iid))
+            db.execute("INSERT INTO installation VALUES(1,?,?,?,?,?,?)", (sid, server, 程序, iid, pub, sealed))
         else:
-            if tuple(row[1:5]) != (sid, server, 程序, scope):
+            if tuple(row[:3]) != (sid, server, 程序):
                 raise ValueError("已有其他配对")
-            iid, pub, sealed = row[5:]
-            _打开(_编码("program", sid, server, 程序, scope, iid), pub, sealed)
-    return dict(service=sid, installation=iid, program=程序, scope=scope, programKey=pub)
+            iid, pub, sealed = row[3:]
+            _打开(_编码("program", sid, server, 程序, iid), pub, sealed)
+    return dict(service=sid, installation=iid, program=程序, programKey=pub)
 
 
 class 本机档案:
-    def __init__(self, db, 服务, 程序, 当前账号, 交换):
-        self.db, self.账号, self.交换 = db, 当前账号, 交换
+    def __init__(self, db, 服务, 程序, 交换):
+        self.db, self.交换 = db, 交换
         self.sid, self.server, self.program = 服务["service"], 服务["serverKey"], 程序
         self.验证服务 = _取公钥(self.server)
-        self.scope = _分区(当前账号)
         self.安装 = self._读取安装()
 
     def _读取安装(self):
-        row = self.db.execute("SELECT * FROM installation WHERE singleton=1").fetchone()
-        if not row or tuple(row[1:5]) != (self.sid, self.server, self.program, self.scope):
+        row = _安装记录(self.db)
+        if not row or tuple(row[:3]) != (self.sid, self.server, self.program):
             raise ValueError("未配对")
-        return tuple(row[5:])
+        return tuple(row[3:])
 
     def _复核(self):
-        if _分区(self.账号) != self.scope or self.安装 != self._读取安装():
+        if self.安装 != self._读取安装():
             raise ValueError("身份环境变化")
 
     def 取通道(self, 来源):
@@ -119,8 +117,8 @@ class 本机档案:
         iid, pub, sealed = self.安装
         with _事务(self.db):
             self._复核()
-            安装钥 = _打开(_编码("program", self.sid, self.server, program, self.scope, iid), pub, sealed)
-            source = hashlib.sha256(_编码("source", self.sid, program, self.scope, thread)).hexdigest()
+            安装钥 = _打开(_编码("program", self.sid, self.server, program, iid), pub, sealed)
+            source = hashlib.sha256(_编码("source", self.sid, program, thread)).hexdigest()
             row = self.db.execute("SELECT client,public,sealed FROM profiles WHERE program=? AND thread=?", 来源).fetchone()
             if not row:
                 if (self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='requests'").fetchone()
