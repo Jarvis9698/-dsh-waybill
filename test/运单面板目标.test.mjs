@@ -9275,7 +9275,7 @@ for (const 场景 of ["登记代理消失", "工作树换主", "分支变化", "
 }
 
 // 低层用例装配受信入口，回环用例加载真实普通模式插件。目录内没有 Git 仓库或项目规则。
-async function 直接任务站(t, 启用回环 = false) {
+async function 直接任务站(t, 启用回环 = false, taskTimeoutMs) {
   const 根 = realpathSync.native(mkdtempSync(join(tmpdir(), "wb-session-")));
   const 目录 = join(根, "db"), 协调目录 = join(根, "coord");
   mkdirSync(协调目录);
@@ -9354,7 +9354,7 @@ async function 直接任务站(t, 启用回环 = false) {
   }
   const 库 = { 目录, 库号: await 初始化占位库(目录) };
   const 启动 = () => 内核.启动对话执行宿主(ctx, 库, {
-    协调目录, 当前管理入口: o => o === owner ? 路由.signal : null,
+    协调目录, taskTimeoutMs, 当前管理入口: o => o === owner ? 路由.signal : null,
     connection: { createPeer(opts) {
       const c = new AbortController();
       return { ...opts, signal: c.signal, dispose: () => c.abort() };
@@ -9463,8 +9463,8 @@ test("派单02 重载后仍保留原占位，核查绑定原登录和原轮次�
 
 // 用单调时钟驱动任务和等待的独立截止，授权时刻单独调整。测试不做真实长等待。
 for (const 场景 of ["续等", "执行截止", "中断来源不符", "授权截止", "客户端先截止"]) {
-  test("派单02.3 对话直连十五分钟等待、二十分钟执行与授权独立：" + 场景, { timeout: 15000 }, async t => {
-    const e = await 直接任务站(t);
+  test("派单02.3 对话直连十五分钟等待、显式二十分钟执行与授权独立：" + 场景, { timeout: 15000 }, async t => {
+    const e = await 直接任务站(t, false, 1200000);
     const { 发, 派, agent } = await e.绑定(0, 场景 === "授权截止");
     const expiresAt = e.m.绑定总表(e.owner).bound[0].expiresAt;
     assert.ok(Number.isSafeInteger(expiresAt));
@@ -9562,6 +9562,122 @@ async function 对话回环管理(t) {
   }
   return { origin, agents, 次数, api, headers, 管理 };
 }
+
+test("派单03 总览按版本改时限，覆盖待绑定、重发、待确认、绑定、换绑", async t => {
+  const { 管理, origin, headers } = await 对话回环管理(t);
+  const { choiceId } = (await 管理("sessions/list")).items.find(x => x.sessionShort === "aaaaaaaa");
+  const { selectionId, timeoutMinutes } = await 管理("sessions/preview", { choiceId });
+  assert.equal(timeoutMinutes, null);
+  for (const v of [0, -1, "10", 1.5, 35792, false])
+    await 管理("invitations/issue", { selectionId, timeoutMinutes: v }, 400);
+  await 管理("invitations/issue", { selectionId, timeoutMinutes: 60 });
+  const 查看 = async () => {
+    const { bound, pending } = await 管理("grants/overview");
+    return [...bound, ...pending][0];
+  };
+  const 修改 = (行, 分钟, 状态 = 200) => 管理("grants/timeout", { timeoutId: 行.timeoutId, timeoutMinutes: 分钟 }, 状态);
+  const 初 = await 查看();
+  assert.equal(初.timeoutMinutes, 60);
+  assert.equal((await 查看()).timeoutId, 初.timeoutId);
+  await 管理("grants/timeout", { timeoutId: 初.timeoutId, timeoutMinutes: 1 }, 403,
+    { ...headers, Origin: "https://example.invalid" });
+  await 修改(初, 0, 400);
+  await 修改(初, 35792, 400);
+  await 修改({ timeoutId: 初.inviteView }, 2, 409);
+  assert.equal((await 查看()).timeoutMinutes, 60);
+  assert.deepEqual(await 修改(初, 90), { ok: true, timeoutMinutes: 90 });
+  await 修改(初, null, 409);
+  const 旧 = await 查看();
+  const { actionId } = (await 管理("invitations/list")).items[0];
+  const { code } = await 管理("invitations/reissue", { actionId });
+  await 修改(旧, null, 409);
+  const 新 = await 查看();
+  assert.equal(新.timeoutMinutes, 90);
+  const client = await 客户连接(t, origin);
+  await client.申请(code);
+  await 修改(新, null, 409);
+  const 待 = await 查看();
+  assert.equal(待.hasApplication, true);
+  const 旧选择 = (await 管理("invitations/list")).items[0].reviewChoiceId;
+  const 旧审批 = await 管理("invitations/review", { reviewChoiceId: 旧选择 });
+  assert.equal(旧审批.timeoutMinutes, 90);
+  await 修改(待, 35791);
+  await 管理("invitations/decide", { reviewId: 旧审批.reviewId, decision: "approve" }, 409);
+  const 申请 = await 查看();
+  const { reviewChoiceId } = (await 管理("invitations/list")).items[0];
+  const { reviewId } = await 管理("invitations/review", { reviewChoiceId });
+  await 管理("invitations/decide", { reviewId, decision: "approve" });
+  await 修改(申请, null, 409);
+  const 原 = await 查看();
+  assert.equal(原.timeoutMinutes, 35791);
+  await 修改(原, null);
+  const 无 = await 查看();
+  assert.equal(无.timeoutMinutes, null);
+  await 修改(无, 2);
+  const 当前 = await 查看();
+  const 回 = await 管理("grants/rebind", { actionId: 当前.actionId, rowId: 当前.rowId });
+  assert.ok(回.invitation);
+  assert.equal((await 查看()).timeoutMinutes, null);
+  await 修改(当前, 4, 409);
+});
+
+test("派单03 默认不限时跨三次等待、压缩与改期，原编号只执行一次，下一单按新值", async t => {
+  const e = await 直接任务站(t);
+  const { 发, 派, agent } = await e.绑定(0);
+  await e.绑定(1);
+  const 取 = () => e.m.绑定总表(e.owner).bound;
+  const 改 = 分钟 => {
+    const 行 = 取().find(x => x.sessionShort === "aaaaaaaa");
+    assert.ok(e.m.修改时限(e.owner, 行.timeoutId, 分钟, () => true).ok);
+    assert.equal(取().find(x => x.sessionShort === "bbbbbbbb").timeoutMinutes, null);
+  };
+  const 起点 = Math.ceil(performance.now());
+  let 时间 = 起点;
+  const 时钟 = t.mock.method(performance, "now", () => 时间);
+  const 定时们 = [], 原 = globalThis.setTimeout;
+  const 计时 = t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    const timer = 原(fn, ms, ...args);
+    if (ms >= 60000) 定时们.push({ fn, ms, timer });
+    return timer;
+  });
+  const 取消 = agent.cancel = t.mock.fn(原因 => {
+    agent.session.append("turn/end", { turn: 2, reason: { kind: "aborted", reason: 原因 } });
+    agent.status = "idle";
+  });
+  const 过 = async ms => {
+    await new Promise(r => setImmediate(r));
+    const 定时 = 定时们.findLast(x => x.ms === ms);
+    assert.ok(定时);
+    时间 += ms;
+    定时.fn();
+  };
+  try {
+    const 单 = await 派("不限时");
+    改(1);
+    for (let i = 0; i < 3; i++) {
+      const p = 发({ ...单.等, waitSeconds: 900 });
+      await 过(900000);
+      assert.equal((await p).state, "wait_elapsed");
+      assert.equal((await 发(单.任务)).state, "running");
+    }
+    assert.ok(!定时们.some(x => x.ms === 1200000));
+    时间 += 60000;
+    agent.完成("超过四十五分钟", true);
+    assert.equal((await 发(单.等)).state, "completed");
+    assert.equal(Buffer.from((await 发(单.取)).body, "base64url").toString(), "超过四十五分钟");
+    assert.equal(取消.mock.callCount(), 0);
+    const 第二 = await 派("仅一分钟");
+    改(null);
+    await 过(60000);
+    assert.equal((await 发(第二.等)).state, "timeout");
+    assert.equal(取消.mock.callCount(), 1);
+    assert.equal(e.次数(), 2);
+  } finally {
+    计时.mock.restore();
+    时钟.mock.restore();
+    for (const { timer } of 定时们) clearTimeout(timer);
+  }
+});
 
 test("派单02 管理通道显式核查旧单，空闲复核失败保留占位，确认只释放原会话", { timeout: 30000 }, async t => {
   const { origin, agents, 次数, headers, 管理 } = await 对话回环管理(t);

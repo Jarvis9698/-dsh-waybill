@@ -1421,6 +1421,88 @@ test("RC6-B 直接选择同名对话，按标题和短号筛选，不可选原�
   } finally { await 发("Emulation.clearDeviceMetricsOverride", {}, sid); }
 });
 
+test("派单03 直选默认不限时，预览设限，详情与审批改期独立，失败不重发", async () => {
+  const d = 直选样本(), 原选 = d.sessions, 原码 = d.invitations, 原回 = d.respond;
+  d.sessions = (op, body) => {
+    const r = 原选(op, body);
+    if (op === "preview") r[1].timeoutMinutes = null;
+    return r;
+  };
+  d.invitations = (op, body) => {
+    const r = 原码(op, body);
+    if (op === "review") r[1].timeoutMinutes = d.申请.timeoutMinutes;
+    if (op === "decide" && r[1].approved) Object.assign(d.新绑定,
+      { timeoutMinutes: d.申请.timeoutMinutes, timeoutId: crypto.randomUUID() });
+    if (op === "issue") Object.assign(d.表.pending[0], { timeoutId: crypto.randomUUID(), timeoutMinutes: body.timeoutMinutes });
+    return r;
+  };
+  let 失败 = false;
+  d.respond = op => {
+    if (op !== "timeout") return 原回(op);
+    const x = JSON.parse(d.calls.at(-1)[1]);
+    const 行 = [...d.表.pending, ...d.表.bound].find(i => i.timeoutId === x.timeoutId);
+    if (!行 || 失败) return [0];
+    Object.assign(行, { timeoutId: crypto.randomUUID(), timeoutMinutes: x.timeoutMinutes });
+    return [200, { ok: true, timeoutMinutes: x.timeoutMinutes }];
+  };
+  async function 切换(v) {
+    await 求值("(()=>{const s=document.querySelector('.wb-timeout select'); s.value='" + v + "';s.dispatchEvent(new Event('change',{bubbles:true}))})()");
+  }
+  async function 填写(v) {
+    await 等待条件("document.querySelector('.wb-timeout input')");
+    await 求值("(()=>{const x=document.querySelector('.wb-timeout input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(x,'" + v + "');x.dispatchEvent(new Event('input',{bubbles:true}))})()");
+  }
+  // 响应前断开时，浏览器网络层可能重试同一请求。记录页面发起的 fetch，服务端另测旧请求失效。
+  await 打开直选(d);
+  await 求值("window.时限提交=0;const 发出=window.fetch;window.fetch=(url,...args)=>{if(url.endsWith('/grants/timeout'))window.时限提交++;return 发出(url,...args)};true");
+  await 点对话(1);
+  await 等待条件("document.querySelector('.wb-timeout select')?.value==='none'");
+  await 切换("limit");
+  await 填写("0");
+  await 等待条件("document.querySelector('.wb-timeout [aria-invalid=true]') && document.querySelector('dialog .wb-footer .wb-primary').disabled");
+  await 填写("45");
+  await 点按钮("生成绑定码");
+  await 等待条件("document.querySelector('.wb-ticket')?.textContent.length===55");
+  assert.equal(d.表.pending[0].timeoutMinutes, 45);
+  await 点按钮("关闭");
+  await 码详情();
+  assert.equal(await 求值("document.querySelector('.wb-timeout input').value"), "45");
+  await 切换("none");
+  await 点按钮("关闭", "window.__h.找弹窗('待绑定详情')");
+  await 等待条件("!document.querySelector('dialog')");
+  assert.equal(await 求值("window.时限提交"), 0);
+  await 码详情();
+  await 切换("none");
+  await 点按钮("保存时限");
+  await 等待条件("document.body.innerText.includes('时限已保存')");
+  assert.equal(d.表.pending[0].timeoutMinutes, null);
+  d.表.pending = [Object.assign(d.申请, { timeoutMinutes: null, timeoutId: crypto.randomUUID() })];
+  await 点按钮("刷新");
+  await 等待条件("document.body.innerText.includes('待核对申请')");
+  await 打开审批(d);
+  await 切换("limit");
+  await 填写("88");
+  await 等待条件("document.querySelector('dialog .wb-footer .wb-primary').disabled");
+  await 点按钮("保存时限");
+  await 等待条件("document.body.innerText.includes('请重新打开申请核对绑定')");
+  assert.equal(d.状态.decideCalls, 0);
+  assert.equal(d.申请.timeoutMinutes, 88);
+  await 打开审批(d);
+  await 点按钮("确认绑定", "window.__h.找弹窗('核对绑定申请')");
+  await 等待条件("document.querySelector('tr[data-binding-status=bound]')");
+  assert.equal(d.新绑定.timeoutMinutes, 88);
+  await 求值("document.querySelector('tr[data-binding-status=bound] td:nth-child(3)').click()");
+  await 等待条件("document.querySelector('.wb-timeout input')?.value==='88'");
+  失败 = true;
+  await 填写("30");
+  await 点按钮("保存时限");
+  await 等待条件("document.body.innerText.includes('未能确认时限是否保存')");
+  assert.equal(d.表.bound[0].timeoutMinutes, 88);
+  assert.equal(await 求值("window.时限提交"), 3);
+  assert.equal(new Set(d.请求().filter(([op]) => op === "timeout").map(([,x]) => x.timeoutId)).size, 3);
+  assert.deepEqual(异常们, []);
+});
+
 test("RC6-B 无项目字段也可发码、核对申请、整行打开权限及确认解绑", async () => {
   const d = 直选样本();
   await 发("Emulation.setDeviceMetricsOverride", { width: 714, height: 900, deviceScaleFactor: 1, mobile: false }, sid);

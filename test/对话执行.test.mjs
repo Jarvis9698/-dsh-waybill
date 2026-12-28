@@ -393,6 +393,65 @@ test("RC6-A 撤权后只核实原任务收尾，不向已撤权方交出迟到�
   assert.deepEqual(e.进度, { 已领取: true, 终态: "已完成" });
 });
 
+for (const 情形 of ["未领取", "领取同时到期", "已领取后卸载", "收尾失联", "人工中断", "失权后结束"]) {
+  test("派单03 不限时仍核实投递与收尾：" + 情形, async t => {
+    const e = 模拟(t, null);
+    const 取消 = e.代理.cancel = t.mock.fn();
+    let 现在 = 0, 原件;
+    t.mock.method(performance, "now", () => 现在);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const 走 = async () => new Promise(r => setImmediate(r));
+    e.代理.followup = m => {
+      原件 = m;
+      if (情形 === "未领取" || 情形 === "领取同时到期") e.inbox.nextTurn.push(m);
+      else e.开始(m);
+    };
+    const 执行 = e.运行();
+    await 走();
+    if (情形 === "未领取") {
+      现在 = 30000;
+      t.mock.timers.tick(现在);
+      await 执行;
+      assert.equal(e.进度.终态, "未开始");
+      assert.equal(e.inbox.nextTurn.length, 0);
+    } else if (情形 === "领取同时到期") {
+      现在 = 30000;
+      e.inbox.nextTurn.length = 0;
+      e.开始(原件);
+      t.mock.timers.tick(现在);
+      await assert.rejects(执行);
+      assert.equal(e.进度.已领取, true);
+    } else {
+      现在 = 7200000;
+      t.mock.timers.tick(现在);
+      await 走();
+      assert.equal(e.进度.终态, undefined);
+      if (情形 === "已领取后卸载") {
+        e.关闭.abort();
+        await assert.rejects(执行);
+      } else if (情形 === "收尾失联") {
+        e.代理.whenIdle = () => new Promise(() => {});
+        e.结束();
+        await 走();
+        现在 += 30000;
+        t.mock.timers.tick(30000);
+        await assert.rejects(执行);
+      } else if (情形 === "人工中断") {
+        e.结束("aborted", { kind: "user" });
+        await 执行;
+        assert.equal(e.进度.终态, "已中断");
+      } else {
+        e.条件.有效 = false;
+        e.答([文字("不可回传")]);
+        e.结束();
+        await 执行;
+        assert.equal(e.进度.答复, undefined);
+      }
+    }
+    assert.equal(取消.mock.callCount(), 0);
+  });
+}
+
 test("RC6-A 已领取到期只取消本轮，等待中断、空闲和持久化", async t => {
   const e = 模拟(t, 400);
   e.代理.followup = m => { e.开始(m); e.答([文字("中间说明")]); };
