@@ -9308,7 +9308,7 @@ async function 直接任务站(t, 启用回环 = false) {
         发("user/message", { role: "user", source: { kind: "runtime-context", form: "snapshot" }, id: randomUUID() });
         发("user/message", 消息);
         发("user/message", { role: "user", source: { kind: "time-context", form: "snapshot" }, id: randomUUID() });
-        回(1, [{ type: "text", text: "中间步骤" }, { type: "tool-call", id: "first" }]);
+        if (!this.仅文本) 回(1, [{ type: "text", text: "中间步骤" }, { type: "tool-call", id: "first" }]);
         发("step/end", { turn, step: 1 });
         this.完成 = (text, 补入量身上下文 = false) => {
           发("step/start", { turn, step: 2 });
@@ -9328,6 +9328,7 @@ async function 直接任务站(t, 启用回环 = false) {
     agents.set(session.id, agent);
   }
   ctx.provide("agents", agents);
+  ctx.provide("jobs", { list(id) { assert.ok(agents.has(id)); return []; } });
   ctx.on("session/flush", session => assert.equal(agents.get(session.id)?.session, session));
   ctx.provide("sessionController", { resolveAgent: async id => ({ agent: agents.get(id) }) });
   const 路由 = new AbortController();
@@ -9352,13 +9353,19 @@ async function 直接任务站(t, 启用回环 = false) {
     return { ...登录, agents, origin: ctx.get("webServer").getOrigin(), 次数: () => 次数 };
   }
   const 库 = { 目录, 库号: await 初始化占位库(目录) };
-  const 端 = await 内核.启动对话执行宿主(ctx, 库, {
+  const 启动 = () => 内核.启动对话执行宿主(ctx, 库, {
     协调目录, 当前管理入口: o => o === owner ? 路由.signal : null,
     connection: { createPeer(opts) {
       const c = new AbortController();
       return { ...opts, signal: c.signal, dispose: () => c.abort() };
     } },
   });
+  let 端 = await 启动();
+  async function 重载() {
+    await 端.宿主.关闭();
+    端 = await 启动();
+    return 端.管理;
+  }
   t.after(async () => {
     await 端.宿主.关闭();
     rmSync(根, { recursive: true, force: true });
@@ -9377,8 +9384,8 @@ async function 直接任务站(t, 启用回环 = false) {
     }
     return { 先取, 发: async x => (await 先取(x))() };
   }
-  async function 绑定(i) {
-    const { 先取, 发 } = 客户();
+  async function 绑定(i, 发码后登记 = false) {
+    const 初始 = 发码后登记 ? null : 客户();
     const id = rows[i].header.id, sessionShort = id.split("-")[1];
     const 列 = await m.列出对话(owner);
     assert.ok(列.ok, 列.reason);
@@ -9389,6 +9396,8 @@ async function 直接任务站(t, 启用回环 = false) {
     assert.deepEqual(选.actions, actions);
     const 码 = await m.签发绑定码(owner, 选.selectionId);
     assert.ok(码.ok, 码.reason);
+    if (发码后登记) await 等待(20);
+    const { 先取, 发 } = 初始 || 客户();
     const { requestId, state } = await 发({ op: "apply", code: 码.code });
     assert.equal(state, "pending");
     const 待 = m.列出待绑定(owner).items.find(x => x.sessionShort === sessionShort);
@@ -9413,7 +9422,118 @@ async function 直接任务站(t, 启用回环 = false) {
     }
     return { 先取, 发, 派, agent, requestId };
   }
-  return { m, owner, 绑定, 客户, 受限, 目录, 次数: () => 次数 };
+  return { m, owner, 绑定, 客户, 受限, 目录, 重载, 次数: () => 次数 };
+}
+
+test("派单02 重载后仍保留原占位，核查绑定原登录和原轮次，失效确认不清理", async t => {
+  const e = await 直接任务站(t), { owner, 受限 } = e;
+  const { 发, 派, agent } = await e.绑定(0);
+  agent.仅文本 = true;
+  const 单 = await 派("任务原文");
+  agent.whenIdle = async () => { throw new Error("原执行器收尾中断"); };
+  agent.完成("答复原文");
+  assert.equal((await 发(单.等)).state, "needs_review");
+  agent.whenIdle = async () => {};
+  const m = await e.重载();
+  const 预览 = async m => {
+    const 列 = m.列出核查(owner, () => true);
+    assert.equal(列.items.length, 1);
+    const p = await m.预览核查(owner, 列.items[0].choiceId, () => true);
+    assert.equal(p.ok, true);
+    return p.reviewId;
+  };
+  const 旧 = await 预览(m);
+  assert.ok(受限(0));
+  assert.equal((await m.确认核查({ ...owner }, 旧, () => true)).ok, false);
+  const 新 = await e.重载();
+  assert.equal((await 新.确认核查(owner, 旧, () => true)).ok, false);
+  const 失效 = await 预览(新);
+  assert.equal((await 新.确认核查(owner, 失效, () => false)).ok, false);
+  assert.equal((await 新.确认核查(owner, 失效, () => true)).ok, false);
+  assert.ok(受限(0));
+  const 核实 = await 预览(新);
+  const 两次 = await Promise.all([1, 2].map(() => 新.确认核查(owner, 核实, () => true)));
+  assert.equal(两次.filter(x => x.released).length, 1);
+  assert.equal(受限(0), undefined);
+  assert.equal(受限(1), undefined);
+  assert.equal(e.次数(), 1);
+  assert.equal(readdirSync(e.目录, { recursive: true }).filter(x => x.endsWith("stop.json")).length, 0);
+  assert.deepEqual((await e.重载()).列出核查(owner, () => true).items, []);
+});
+
+// 用单调时钟驱动任务和等待的独立截止，授权时刻单独调整。测试不做真实长等待。
+for (const 场景 of ["续等", "执行截止", "中断来源不符", "授权截止", "客户端先截止"]) {
+  test("派单02.3 对话直连十五分钟等待、二十分钟执行与授权独立：" + 场景, { timeout: 15000 }, async t => {
+    const e = await 直接任务站(t);
+    const { 发, 派, agent } = await e.绑定(0, 场景 === "授权截止");
+    const expiresAt = e.m.绑定总表(e.owner).bound[0].expiresAt;
+    assert.ok(Number.isSafeInteger(expiresAt));
+    const 起点 = Math.ceil(performance.now());
+    let 现在 = 起点, 取消次数 = 0;
+    const 时钟 = t.mock.method(performance, "now", () => 现在);
+    const 原定时 = globalThis.setTimeout, 定时们 = new Map();
+    const 计时 = t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+      const 定时 = 原定时(fn, ms, ...args);
+      if ([900000, 1200000].includes(ms)) 定时们.set(ms, { fn, 定时 });
+      return 定时;
+    });
+    const 前进 = async ms => {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(定时们.has(ms), "缺少独立定时 " + ms);
+      现在 = 起点 + ms;
+      定时们.get(ms).fn();
+    };
+    agent.cancel = (原因, 选项) => {
+      取消次数++;
+      assert.deepEqual(选项, { keepInbox: true });
+      assert.match(原因.reason, /^任务超时：/);
+      agent.session.append("turn/end", { turn: 1, reason: { kind: "aborted",
+        reason: 场景 === "中断来源不符" ? { kind: "user" } : 原因 } });
+      agent.status = "idle";
+    };
+    try {
+      const 单 = await 派("独立截止验证");
+      const 等待项 = 发({ ...单.等, waitSeconds: 900 });
+      await 前进(900000);
+      assert.deepEqual(await 等待项, { taskId: 单.taskId, state: "wait_elapsed", progress: "running", canResume: true });
+      assert.equal(取消次数, 0);
+      assert.equal((await 发(单.任务)).state, "running");
+      const 续等 = 发({ ...单.等, waitSeconds: 600 });
+      await new Promise(resolve => setImmediate(resolve));
+      if (场景 === "续等") {
+        现在 = 起点 + 1199000;
+        agent.完成("按需读取");
+        assert.deepEqual(await 续等, { taskId: 单.taskId, state: "completed" });
+        assert.equal(Buffer.from((await 发(单.取)).body, "base64url").toString(), "按需读取");
+        assert.equal(取消次数, 0);
+      } else if (场景.endsWith("截止") && 场景 !== "执行截止") {
+        const 失效 = 场景 === "授权截止" ? { state: "unavailable" } : null;
+        const 墙钟 = t.mock.method(Date, "now", () => expiresAt);
+        try {
+          assert.deepEqual(await 发(单.任务), 失效);
+          assert.deepEqual(await 续等, 失效);
+          await 前进(1200000);
+          await new Promise(resolve => setImmediate(resolve));
+          assert.equal(取消次数, 0);
+          assert.ok(e.受限(0));
+          agent.完成("迟到答复不回传");
+        } finally { 墙钟.mock.restore(); }
+        assert.deepEqual(await 发(单.取), 失效);
+      } else {
+        await 前进(1200000);
+        const state = 场景 === "执行截止" ? "timeout" : "needs_review";
+        assert.deepEqual(await 续等, { taskId: 单.taskId, state });
+        assert.equal(取消次数, 1);
+        assert.deepEqual(await 发(单.取), { state: "unavailable" });
+        assert.equal((await 发(单.任务)).state, state);
+      }
+      assert.equal(e.次数(), 1);
+    } finally {
+      时钟.mock.restore();
+      计时.mock.restore();
+      for (const { 定时 } of 定时们.values()) clearTimeout(定时);
+    }
+  });
 }
 
 test("RC6 旧项目的交付权限不授予对话直选和读取答复", async t => {
@@ -9442,6 +9562,62 @@ async function 对话回环管理(t) {
   }
   return { origin, agents, 次数, api, headers, 管理 };
 }
+
+test("派单02 管理通道显式核查旧单，空闲复核失败保留占位，确认只释放原会话", { timeout: 30000 }, async t => {
+  const { origin, agents, 次数, headers, 管理 } = await 对话回环管理(t);
+  await 管理("cleanup/list", { sessionId: "session-aaaaaaaa-1" }, 400);
+  await 管理("cleanup/list", {}, 403, { ...headers, Origin: "https://example.invalid" });
+  await 管理("cleanup/confirm", { reviewId: randomUUID() }, 400);
+  const { choiceId } = (await 管理("sessions/list")).items.find(x => x.sessionShort === "aaaaaaaa");
+  const { selectionId } = await 管理("sessions/preview", { choiceId });
+  const { code } = await 管理("invitations/issue", { selectionId });
+  const client = await 客户连接(t, origin);
+  const { requestId } = await client.申请(code);
+  const { reviewChoiceId } = (await 管理("invitations/list")).items[0];
+  const { reviewId } = await 管理("invitations/review", { reviewChoiceId });
+  await 管理("invitations/decide", { reviewId, decision: "approve" });
+  const taskId = randomUUID(), agent = agents.get("session-aaaaaaaa-1");
+  const 已投 = agent.已投.promise;
+  agent.仅文本 = true;
+  agent.whenIdle = async () => { throw new Error("模拟停止记录缺失"); };
+  assert.equal((await client.发({ requestId, taskId, op: "dispatch", body: "YQ" })).state, "accepted");
+  await 已投;
+  agent.完成("原任务内容不得回传", true);
+  const 等 = { requestId, taskId, op: "wait", waitSeconds: 5 };
+  assert.equal((await client.发(等)).state, "needs_review");
+  assert.deepEqual(await 管理("cleanup/list"), { ok: true, items: [] });
+  const { actionId } = (await 管理("grants/overview")).bound[0];
+  await 管理("grants/revoke", { actionId });
+  const 选 = async () => {
+    const { items } = await 管理("cleanup/list");
+    assert.equal(items.length, 1);
+    assert.deepEqual(Object.keys(items[0]).sort(), ["choiceId", "sessionShort", "title"]);
+    assert.equal(items[0].sessionShort, "aaaaaaaa");
+    return { choiceId: items[0].choiceId };
+  };
+  await 管理("cleanup/preview", await 选(), 409);
+  agent.whenIdle = async () => {};
+  const 预览 = async () => {
+    const item = await 选();
+    const p = await 管理("cleanup/preview", item);
+    assert.deepEqual(Object.keys(p).sort(), ["ok", "reviewId", "sessionShort", "title", "turn"]);
+    assert.equal(p.turn, 1);
+    assert.doesNotMatch(JSON.stringify(p), /session-aaaaaaaa|原任务内容|隐藏思考/);
+    return { reviewId: p.reviewId, confirmed: true };
+  };
+  const 失效 = await 预览();
+  agent.inbox.nextStep.push({ role: "user" });
+  await 管理("cleanup/confirm", 失效, 409);
+  agent.inbox.nextStep.length = 0;
+  await 管理("cleanup/confirm", 失效, 409);
+  const 凭据 = await 预览();
+  assert.deepEqual(await 管理("cleanup/confirm", 凭据), { ok: true, released: true });
+  await 管理("cleanup/confirm", 凭据, 409);
+  assert.deepEqual(await 管理("cleanup/list"), { ok: true, items: [] });
+  assert.ok((await 管理("sessions/list")).items.some(x => x.sessionShort === "aaaaaaaa" && x.choiceId));
+  assert.equal((await client.发(等)).state, "unavailable");
+  assert.equal(次数(), 1);
+});
 
 test("RC6 普通模式真实插件与回环客户端仅向原申请人提供本轮答复", { timeout: 30000 }, async t => {
   const { origin, agents, 次数, api, headers, 管理 } = await 对话回环管理(t);

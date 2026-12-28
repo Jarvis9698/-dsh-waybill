@@ -248,20 +248,20 @@ const 服务器 = createServer(async (req, res) => {
     if (u.pathname.indexOf("/dsh-ui-react/") === 0) { res.setHeader("content-type", "text/javascript; charset=utf-8"); res.end(readFileSync(join(uiReact目录, u.pathname.slice("/dsh-ui-react/".length)), "utf8")); return; }
     if (u.pathname.indexOf("/theme/") === 0) { res.setHeader("content-type", "text/css; charset=utf-8"); res.end(readFileSync(join(主题目录, u.pathname.slice("/theme/".length)), "utf8")); return; }
     const setup = 状态.准备 && u.pathname.startsWith("/api/waybill/v1/setup/");
-    if (setup || (状态.动态 && /^\/api\/waybill\/v1\/(grants|projects|targets|sessions|invitations|legacy)\//.test(u.pathname))) {
+    if (setup || (状态.动态 && /^\/api\/waybill\/v1\/(grants|projects|targets|sessions|invitations|legacy|cleanup)\//.test(u.pathname))) {
       const d = setup ? 状态.准备 : 状态.动态;
       let body = "";
       for await (const b of req) body += b;
       const op = u.pathname.split("/").at(-1);
       const 区 = u.pathname.split("/").at(-2);
-      d.calls.push([["targets", "sessions", "invitations"].includes(区) ? 区 + "/" + op : op, body]);
+      d.calls.push([["targets", "sessions", "invitations", "cleanup"].includes(区) ? 区 + "/" + op : op, body]);
       if (req.method !== "POST" || req.headers.origin !== 起源 || req.headers["sec-fetch-site"] !== "same-origin" ||
           req.headers["x-waybill-panel"] !== "1" || req.headers["content-type"] !== "application/json") {
         res.writeHead(403).end();
         return;
       }
       let 响应;
-      if (["projects", "targets", "sessions", "invitations", "legacy", "setup"].includes(区)) 响应 = d[区](op, JSON.parse(body));
+      if (["projects", "targets", "sessions", "invitations", "legacy", "setup", "cleanup"].includes(区)) 响应 = d[区](op, JSON.parse(body));
       else if (op === "indicators" && typeof d.indicators === "function") 响应 = d.indicators(JSON.parse(body), d);
       else 响应 = d.respond(op);
       const [status, data, delay] = 响应;
@@ -1112,6 +1112,49 @@ async function 核对直选弹窗(...词) {
   assert.doesNotMatch(文本, /选择项目|项目目录|工作树|允许分支|项目授权|重选项目|undefined/);
   assert.ok(await 求值("[...document.querySelectorAll('dialog[open],.wb-targets,.wb-targets button,.wb-preview dd')].every(e=>e.scrollWidth<=e.clientWidth+1)"));
 }
+
+test("派单02 旧任务核查按需展开，取消、响应错位、明确确认与失联互不混淆", async () => {
+  const d = 直选样本(), choiceId = crypto.randomUUID(), reviewId = crypto.randomUUID();
+  const 摘要 = { title: "旧单会话", sessionShort: "aaaaaaaa" };
+  let 错位 = true, 失联 = false;
+  d.待核查 = true;
+  d.cleanup = op => {
+    if (op === "list") return [200, { ok: true, items: [{ choiceId, ...摘要 }] }];
+    if (op === "preview") return [200, { ok: true, reviewId, ...摘要, turn: 12, ...(错位 && { sessionShort: "bbbbbbbb" }) }];
+    if (失联) return ["cut"];
+    d.待核查 = false;
+    return [200, { ok: true, released: true }];
+  };
+  await 打开页({ 动态: d, 条目们: [] });
+  const 等字 = s => 等待条件("document.querySelector('.wb-root')?.innerText.includes(" + JSON.stringify(s) + ")");
+  await 等字("核查旧任务");
+  assert.deepEqual(d.请求(), []);
+  async function 预览() {
+    await 点按钮("核查旧任务");
+    await 等字("旧单会话 · aaaaaaaa");
+    await 点按钮("旧单会话 · aaaaaaaa");
+    await 等字(错位 ? "暂时无法核实" : "第 12 轮已结束");
+  }
+  await 预览();
+  assert.doesNotMatch(await 页面文本(), /确认释放占位|bbbbbbbb/);
+  错位 = false;
+  await 预览();
+  await 点按钮("取消核查");
+  await 等字("核查旧任务");
+  assert.deepEqual(d.请求(), Array(2).fill([["cleanup/list", {}], ["cleanup/preview", { choiceId }]]).flat());
+  失联 = true;
+  await 预览();
+  await 点按钮("确认释放占位");
+  await 等字("未能确认释放结果");
+  失联 = false;
+  await 预览();
+  await 点按钮("确认释放占位");
+  await 等字("旧占位已释放");
+  await 等待条件("!document.querySelector('.wb-cleanup')");
+  assert.deepEqual(d.请求().filter(([op]) => op === "cleanup/confirm"),
+    Array(2).fill(["cleanup/confirm", { reviewId, confirmed: true }]));
+  assert.deepEqual(异常们, []);
+});
 
 test("RC6-B 使用说明区分短码和授权，普通模式无已加载对话时可以重新读取", async () => {
   const d = 直选样本(), 原 = d.sessions;

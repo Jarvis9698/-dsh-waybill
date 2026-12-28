@@ -197,6 +197,116 @@ test("派单02.1 只允许已确认的量身上下文形状，不把其他输入
   }
 });
 
+async function 遗留(t) {
+  const e = 模拟(t);
+  const live = e.代理.session, jobs = [], events = [];
+  e.服务.jobs = { list(id) { assert.equal(id, live.id); return jobs; } };
+  e.代理.followup = m => {
+    e.开始(m);
+    e.发("user/message", { id: "冲突", role: "user", source: { kind: "未知" } });
+    e.结束();
+    const add = (type, data, surfaceOp) => events.push({ type, data, seq: events.length, surfaceOp });
+    const step = { turn: 1, step: 2 };
+    const job = { owner: live.id, jobId: "作业", startedAt: 1 };
+    const 子 = { rootCallId: "工具", subCallId: "子工具" };
+    add("turn/start", { turn: 1 });
+    add("agent/inbox/spliced", { inserted: [] });
+    add("user/message", { ...m, content: [文字("【Waybill 外部派单 " + e.范围.executionId + "】私有任务")] }, "append");
+    add("step/start", step);
+    add("assistant/message", { ...step, message: { role: "assistant", content: [{ type: "tool-call", id: "工具" }] } }, "append");
+    add("tool/call", { ...step, callId: "工具" });
+    add("tool/ptc-dispatch-start", 子);
+    add("job/registered", job);
+    add("job/settled", { ...job, finishedAt: 2, status: "completed", producerReported: true });
+    add("tool/ptc-dispatch", 子);
+    add("tool/result", { ...step, message: { toolCallId: "工具" } }, "append");
+    add("user/message", { role: "user", id: "checkpoint", source: { kind: "compact-checkpoint" } }, { op: "replace" });
+    add("user/message", { role: "user", id: randomUUID(), source: { kind: "liangshen-tool-catalog" }, content: [文字("秘密目录")] }, "append");
+    for (let i = 0; i < 66; i++) add("request/header", {});
+    add("turn/end", { turn: 1, reason: { kind: "completed" } });
+  };
+  await assert.rejects(e.运行());
+  e.操作.length = 0;
+  Object.assign(live, { inheritedEventCount: 0, seq: events.length, isOwnSeq: n => n >= live.inheritedEventCount,
+    async readEvents(a, b) {
+      assert.ok(b - a <= 64 && b > a && a >= 0);
+      return events.slice(a, b);
+    },
+  });
+  const 核 = (p, 有效 = () => true) => e.创建().核对遗留(e.范围, 有效, p);
+  return { ...e, live, jobs, events, 核 };
+}
+
+test("派单02 旧单多页只读核查，重验原件并等持久化，不伪造结单或答复", async t => {
+  const e = await 遗留(t);
+  const 文件 = () => readdirSync(e.路径).sort().map(f => [f, readFileSync(join(e.路径, f), "utf8")]);
+  const 原 = 文件();
+  assert.deepEqual(原.map(x => x[0]), ["claim.json", "intent.json"]);
+  let 在位 = true;
+  const p = await e.核(undefined, () => 在位);
+  assert.deepEqual(e.操作, ["空闲"]);
+  assert.equal(p.turn, 1);
+  assert.equal(p.收妥(), true);
+  在位 = false;
+  assert.equal(p.收妥(), false);
+  const q = await e.核(p);
+  assert.deepEqual(e.操作, ["空闲", "空闲", "刷新"]);
+  assert.equal(q.收妥(), true);
+  assert.deepEqual(文件(), 原);
+  assert.equal(e.内核.复核(e.范围), null);
+  assert.doesNotMatch(JSON.stringify(q), /秘密目录|私有任务/);
+});
+
+for (const [名, 改] of Object.entries({
+  人工插话: e => { e.events[30] = { ...e.events[2], seq: 30, data: { ...e.events[2].data, id: "另一条" } }; },
+  再投: e => { e.events[1].data.inserted.push(e.events[2].data); },
+  原件不符: e => { e.events[2].data.id = randomUUID(); },
+  错单: e => { e.events[2].data.content = [文字("【Waybill 外部派单 " + randomUUID() + "】")]; },
+  轮次不符: e => { e.events[0].data.turn++; },
+  非正常结束: e => { e.events.at(-1).data.reason.kind = "aborted"; },
+  序号不连续: e => { e.events[8].seq++; },
+  继承历史: e => { e.live.inheritedEventCount = 1; },
+  新轮: e => { e.events.push({ seq: e.live.seq++, type: "turn/start", data: { turn: 2 } }); },
+  未知事件: e => { e.events[25].type = "unknown"; },
+  工具缺结果: e => { e.events[10].type = "request/header"; },
+  工具错步: e => { e.events[10].data.step++; },
+  调用编号冲突: e => { e.events[4].data.message.content[0].id = "另一工具"; },
+  子工具缺结果: e => { e.events[9].type = "request/header"; },
+  作业未决: e => { e.events[8].data.status = "stopping"; },
+  作业非本人: e => { e.events[8].data.owner = "other"; },
+  作业异常终止: e => { e.events[8].data.producerReported = false; },
+  作业仍运行: e => { e.jobs.push({ owner: e.live.id, status: "running" }); },
+  缺作业服务: e => { delete e.服务.jobs; },
+  已有停止文件: e => { writeFileSync(join(e.路径, "stop.json"), "{}"); },
+  收件箱非空: e => { e.inbox.nextTurn.push({}); },
+  正在公布事件: e => { e.live.currentBatchPublication = {}; },
+  代理运行: e => { e.代理.status = "running"; },
+  同名不同会话: e => { e.live.header.createdAt++; },
+  读期间换服务: e => { e.live.readEvents = async (a, b) => { e.服务.jobs = { ...e.服务.jobs }; return e.events.slice(a, b); }; },
+})) test("派单02 旧单拒绝" + 名, async t => {
+  const e = await 遗留(t);
+  改(e);
+  await assert.rejects(e.核());
+  assert.ok(!e.操作.includes("刷新"));
+});
+
+test("派单02 确认前换实例、确认时失权、落盘不明或新事件均不给放行", async t => {
+  const e = await 遗留(t);
+  const p = await e.核();
+  const 旧 = e.服务.jobs;
+  e.服务.jobs = { ...旧 };
+  await assert.rejects(e.核(p));
+  e.服务.jobs = 旧;
+  e.服务.sessions.flush = async () => false;
+  await assert.rejects(e.核(p));
+  let 仍有效 = true;
+  e.服务.sessions.flush = async () => { 仍有效 = false; return true; };
+  await assert.rejects(e.核(p, () => 仍有效));
+  e.服务.sessions.flush = async () => { e.live.seq++; return true; };
+  await assert.rejects(e.核(p));
+  assert.equal(p.仍相同(), false);
+});
+
 test("RC6-A 仅接受已定位步骤且来源为模型的 append 助手输出", async t => {
   const 模型 = { kind: "model" };
   for (const [step, 标记, source] of [[1, null, 模型], [1, { op: "replace", startSeq: 1, endSeq: 3 }, 模型],
