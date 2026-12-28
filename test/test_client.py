@@ -1512,7 +1512,8 @@ class 接入01离线检查(unittest.TestCase):
         self.环境["DSH_WAYBILL_CLIENT"] = str(Path(it_master.__file__))
         self.文件.write_bytes(b"SECRET")
         with contextlib.ExitStack() as 栈:
-            栈.enter_context(mock.patch.dict(os.environ, self.环境, clear=True))
+            # 只替换 Python 看到的映射。清空再恢复 Windows 进程环境会改变后续 Git 子进程的输入。
+            栈.enter_context(mock.patch.object(os, "environ", self.环境.copy()))
             for obj, k in [(socket, "socket"), (Path, "open"), (Path, "iterdir"),
                            (it_master, "_保护绑定数据"), (it_master, "_绑定会话入口"),
                            (it_master, "探测本机握手")]:
