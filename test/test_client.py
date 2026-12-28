@@ -1229,6 +1229,130 @@ class D21分次客户端测试(unittest.TestCase):
         self.assertEqual([x["op"] for x in self.服务.请求们], ["ready", "apply", "apply", "apply"])
         self.assertEqual(self.服务.异常, [])
 
+    def 工作(self, 消息, 退出=0):
+        return self.新入口(["work", "--json", self.客户], json.dumps(消息).encode(), 退出)
+
+    def 工作站(self, **行为):
+        self.assertTrue(it_master._公开帮助对象(None)["workAvailable"])
+        self.assertEqual(self.运行(), (0, "ready"))
+
+        def 回(x):
+            if x["op"] in 行为:
+                return 行为[x["op"]](x)
+            if x["op"] == "status":
+                return dict(state="approved", actions=["dispatch", "status", "reply"], expiresAt=4102444800000)
+            return dict(state="accepted" if x["op"] == "dispatch" else "completed", taskId=x["taskId"])
+        self.返回 = 回
+        return dict(op="send", requestId=self.其他, text="SECRET", ref="t01")
+
+    def test_派单01_先留号_默认等待_续等不代读(self):
+        def 等(x):
+            if x["waitSeconds"] == 900:
+                return dict(state="wait_elapsed", taskId=x["taskId"], progress="running", canResume=True)
+            return dict(state="completed", taskId=x["taskId"])
+        发 = self.工作站(wait=等)
+        d = self.工作(发)
+        self.assertEqual(d["state"], "wait_elapsed")
+        self.assertNotIn("text", d)
+        self.assertEqual(self.工作(dict(发, text="另一条"), 1)["state"], "already_recorded")
+        self.assertEqual(self.工作(dict(op="resume", ref="t01", waitSeconds=7)),
+                         dict(state="completed", taskId=d["taskId"]))
+        self.assertEqual([x["op"] for x in self.服务.请求们], ["ready", "status", "dispatch", "wait", "wait"])
+        self.assertEqual({x["taskId"] for x in self.服务.请求们[2:]}, {d["taskId"]})
+        文件, = self.目录.glob("work-*.wb")
+        明文 = json.loads(it_master._保护绑定数据(文件.read_bytes(), True))
+        self.assertEqual(set(明文), {"version", "clientId", "instanceId", "ref", "taskId", "requestId"})
+        self.assertEqual(明文["taskId"], d["taskId"])
+
+    def test_派单01_并发同号只投一次(self):
+        from concurrent.futures import ThreadPoolExecutor
+        发 = self.工作站()
+        env = dict(os.environ, DSH_WAYBILL_PORT=str(self.服务.端口), DSH_WAYBILL_PROFILE=str(self.目录),
+                   DSH_WAYBILL_CLIENT=str(Path(it_master.__file__).resolve()))
+        def 启动(_):
+            r = subprocess.run([sys.executable, "-I", "-B", it_master.__file__, "work", "--json", self.客户],
+                               env=env, input=json.dumps(发).encode(), capture_output=True, timeout=12)
+            self.assertFalse(r.stderr)
+            return r.returncode, json.loads(r.stdout)["state"]
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            结果 = list(pool.map(启动, range(3)))
+        self.assertEqual(sorted(结果), [(0, "completed"), (1, "already_recorded"), (1, "already_recorded")])
+        self.assertEqual([x["op"] for x in self.服务.请求们], ["ready", "status", "dispatch", "wait"])
+
+    def test_派单01_写盘失败或复核前中断不发单(self):
+        发 = self.工作站()
+        身份 = dict(clientId=self.客户, instanceId=self.其他, expiresAt=4102444800000)
+        with mock.patch.object(it_master, "_准备分次", return_value=("1", 身份, self.目录)), \
+                mock.patch.object(it_master, "_绑定传输", side_effect=AssertionError), \
+                mock.patch.object(sys, "stdin", buffer=io.BytesIO(json.dumps(发).encode())), \
+                mock.patch.object(os, "fsync", side_effect=OSError), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(it_master._工作入口(["--json", self.客户]), 2)
+            self.assertEqual(json.loads(out.getvalue())["state"], "not_submitted")
+        self.assertEqual(self.工作(发, 1)["state"], "already_recorded")
+        self.assertEqual(self.服务.连接数, 1)
+
+    def test_派单01_发送后断线与错回执均不补投(self):
+        发 = self.工作站(dispatch=lambda x: None)
+        self.assertEqual(self.工作(发, 1)["state"], "unknown")
+        原号 = self.服务.请求们[-1]["taskId"]
+        self.assertEqual(self.工作(dict(op="resume", ref="t01"))["taskId"], 原号)
+        self.返回 = dict(state="completed", taskId=self.其他)
+        self.assertEqual(self.工作(dict(op="resume", ref="t01"), 1)["state"], "unknown")
+        self.assertEqual(self.工作(发, 1)["state"], "already_recorded")
+        self.assertEqual(sum(x["op"] == "dispatch" for x in self.服务.请求们), 1)
+
+    def test_派单01_登记错位或记录异常不联网(self):
+        发 = self.工作站()
+        self.工作(发)
+        文件, = self.目录.glob("work-*.wb")
+        已有 = self.服务.连接数
+        续 = dict(op="resume", ref="t01")
+        self.assertEqual(self.工作(dict(续, ref="t02"), 1)["state"], "unknown")
+        os.link(文件, self.目录 / "副本")
+        self.assertEqual(self.工作(续, 1)["state"], "unknown")
+        (self.目录 / "副本").unlink()
+        原 = json.loads(it_master._保护绑定数据(文件.read_bytes(), True))
+        for k in ("ref", "clientId", "instanceId", "taskId", "version"):
+            文件.write_bytes(it_master._保护绑定数据(json.dumps({**原, k: "other"}).encode()))
+            self.assertEqual(self.工作(续, 1)["state"], "unknown")
+        文件.write_bytes(b"")
+        self.assertEqual(self.工作(续, 1)["state"], "unknown")
+        self.assertEqual(self.工作(发, 1)["state"], "already_recorded")
+        self.assertEqual(self.服务.连接数, 已有)
+
+    def test_派单01_拒绝无效参数及旧项目权限(self):
+        发 = self.工作站()
+        for 变 in [dict(ref="../"), dict(ref="X"), dict(ref="x:y"), dict(ref="a"*33), dict(text=""),
+                  dict(taskId=self.客户), dict(requestId="bad"), dict(waitSeconds=True), dict(waitSeconds=28801),
+                  dict(op="read"), dict(op="resume"), dict(op="logout")]:
+            self.assertEqual(self.工作(dict(发, **变), 2)["state"], "not_submitted")
+        self.assertEqual(self.服务.连接数, 1)
+        self.assertEqual(list(self.目录.glob("work-*.wb")), [])
+        for i, d in enumerate([dict(state="approved", actions=["dispatch","status"], expiresAt=4102444800000),
+                               dict(state="approved", actions=["dispatch","status","reply"], expiresAt=1),
+                               dict(state="inactive")]):
+            self.返回 = d
+            self.assertEqual(self.工作(dict(发, ref=str(i)), 2)["state"], "not_submitted")
+        self.assertEqual([x["op"] for x in self.服务.请求们], ["ready", "status", "status", "status"])
+
+    def test_派单01_分页失权不展示半页_截断保留(self):
+        发 = self.工作站()
+        d = self.工作(发)
+        def 页(x):
+            if not x["offset"]:
+                return dict(state="completed", taskId=x["taskId"], body="YQ", offset=0, nextOffset=1,
+                            more=True, truncated=True)
+            return dict(state="unavailable")
+        self.返回 = 页
+        读 = dict(op="read", ref="t01", limit=8193)
+        self.assertEqual(self.工作(读), dict(state="unavailable"))
+        self.返回 = lambda x: 页(x) if not x["offset"] else dict(state="completed", taskId=x["taskId"], body="Yg",
+                                                              offset=1, nextOffset=2, more=False, truncated=False)
+        self.assertEqual(self.工作(读, 1)["state"], "unknown")
+        self.assertEqual(self.工作(dict(读, limit=4)), dict(state="completed", taskId=d["taskId"], text="a",
+                                                        offset=0, nextOffset=1, more=True, truncated=True))
+
     def test_D21_跨进程登记与注销_凭据无明文且不可覆盖(self):
         self.assertEqual(self.运行(), (0, "ready"))
         data = self.文件.read_bytes()

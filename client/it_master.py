@@ -42,6 +42,7 @@ import stat
 import string
 import sys
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -462,9 +463,11 @@ def _公开帮助对象(topic):
         "version": __version__,
         "offline": True,
         "usage": "python client/it_master.py help [handshake|tips] [--json]",
-        "commands": ["help", "help handshake", "help tips", "handshake", "check", "apply", *_旧版本机命令],
+        "commands": ["help", "help handshake", "help tips", "handshake", "check", "apply", "work", *_旧版本机命令],
         "handshakeUsage": "handshake --json",
         "checkAvailable": True,
+        "workAvailable": True,
+        "workUsage": "work --json CLIENT_ID",
         "applyAvailable": True,
         "applyUsage": "apply --json CLIENT_ID",
         "checkUsage": "check --json [--client-id ID]",
@@ -1383,10 +1386,137 @@ def _申请入口(args):
     return 1
 
 
+def _工作输入(raw):
+    if len(raw) > 131072:
+        raise ValueError()
+    x = json.loads(raw.decode("utf-8"), object_pairs_hook=_握手读无重复对象)
+    if (not isinstance(x, dict) or not isinstance(x.get("ref"), str)
+            or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", x["ref"])):
+        raise ValueError()
+    op = x.get("op")
+    if op == "read":
+        x.setdefault("offset", 0)
+        x.setdefault("limit", 2048)
+        if (set(x) != {"op", "ref", "offset", "limit"} or not _交付整数(x["offset"])
+                or x["offset"] >= 65536 or type(x["limit"]) is not int or not 4 <= x["limit"] <= 65536):
+            raise ValueError()
+    elif op in ("send", "resume"):
+        x.setdefault("waitSeconds", 900)
+        字段 = {"op", "ref", "waitSeconds"}
+        if op == "send":
+            字段.update(("requestId", "text"))
+        if set(x) != 字段 or type(x["waitSeconds"]) is not int or not 0 <= x["waitSeconds"] <= 28800:
+            raise ValueError()
+    else:
+        raise ValueError()
+    return x
+
+
+def _工作记录(目录, 身份, x):
+    # 同一登记下短号只能使用一次。正文、凭据、答复不进记录。独占创建并确认落盘后才允许发单。
+    范围 = dict(version=1, clientId=身份["clientId"], instanceId=身份["instanceId"], ref=x["ref"])
+    名 = hashlib.sha256((身份["clientId"] + "/" + x["ref"]).encode("ascii")).hexdigest()
+    文件 = 目录 / ("work-" + 名 + ".wb")
+    if x["op"] == "send":
+        单 = dict(requestId=x["requestId"], taskId=str(uuid.uuid4()))
+        原文 = json.dumps(dict(op="dispatch", **单, text=x["text"]), ensure_ascii=False).encode("utf-8")
+        命令 = _绑定命令(原文 + b"\n")
+        密文 = _保护绑定数据(json.dumps({**范围, **单}).encode("ascii"))
+        with 文件.open("xb") as f:
+            f.write(密文)
+            f.flush()
+            os.fsync(f.fileno())
+    else:
+        命令 = None
+    现 = 文件.lstat()
+    if (现.st_nlink != 1 or 现.st_file_attributes & 0x400 or not stat.S_ISREG(现.st_mode)
+            or not 0 < 现.st_size <= 4096):
+        raise ValueError()
+    with 文件.open("rb") as f:
+        data = f.read(4097)
+    if len(data) != 现.st_size or (命令 and data != 密文):
+        raise ValueError()
+    d = json.loads(_保护绑定数据(data, True).decode("ascii"), object_pairs_hook=_握手读无重复对象)
+    if (not isinstance(d, dict) or set(d) != set(范围) | {"requestId", "taskId"}
+            or any(d[k] != v for k, v in 范围.items())
+            or not all(isinstance(d[k], str) and _绑定编号.fullmatch(d[k]) for k in ("requestId", "taskId"))):
+        raise ValueError()
+    return dict(requestId=d["requestId"], taskId=d["taskId"]), 命令
+
+
+def _读取工作答复(调, 单, x):
+    # 有界、按字节收取。中途失权或错页时不对外输出已经缓存的部分。
+    块 = []
+    起, 余 = x["offset"], x["limit"]
+    for _ in range(9):
+        页 = 调(dict(op="reply", **单, offset=起, limit=min(余, 8192)))
+        if 页["state"] != "completed":
+            return 页
+        if 块 and 截断 != 页["truncated"]:
+            raise ValueError()
+        截断 = 页["truncated"]
+        块.append(页["text"])
+        余 -= 页["nextOffset"] - 起
+        起 = 页["nextOffset"]
+        if not 页["more"] or 余 < 4:
+            break
+    return {**页, "offset": x["offset"], "text": "".join(块)}
+
+
+def _工作入口(args):
+    已尝试 = False
+    阶段 = "input"
+
+    def 发送前():
+        nonlocal 已尝试
+        已尝试 = True
+
+    try:
+        端口, 身份, 目录 = _准备分次(args)
+        x = _工作输入(sys.stdin.buffer.read(131073))
+        阶段 = "reserve" if x["op"] == "send" else "lookup"
+        单, 命令 = _工作记录(目录, 身份, x)
+
+        def 调(指令):
+            if 身份["expiresAt"] <= time.time() * 1000:
+                raise ValueError()
+            return _绑定传输(端口, "binding-call", 身份=身份, 命令=指令,
+                         发送前=发送前 if 指令["op"] == "dispatch" else None)
+
+        if x["op"] == "read":
+            结果 = _读取工作答复(调, 单, x)
+        else:
+            if 命令:
+                阶段 = "authorize"
+                授权 = 调(dict(op="status", requestId=单["requestId"]))
+                if (授权["state"] != "approved" or 授权["actions"] != ["dispatch", "status", "reply"]
+                        or 授权["expiresAt"] <= time.time() * 1000):
+                    _绑定输出(state="not_submitted", next="未确认原对话授权，未派单。请核对申请和期限。")
+                    return 2
+                阶段 = "dispatch"
+                结果 = 调(命令)
+            if not 命令 or 结果["state"] in ("accepted", "running"):
+                阶段 = "wait"
+                结果 = 调(dict(op="wait", **单, waitSeconds=x["waitSeconds"]))
+    except _分次异常 as e:
+        if 阶段 == "reserve" and isinstance(e, FileExistsError):
+            _绑定输出(state="already_recorded", next="短号已留用。只用原短号续等，不另派。")
+            return 1
+        if 阶段 in ("lookup", "wait") or 已尝试:
+            _绑定输出(state="unknown", next="核对原登记和原短号。不能确认时请人工核查，不要重派。")
+            return 1
+        _绑定输出(state="not_submitted", next="本次未提交。请核对输入、登记及本地记录。")
+        return 2
+    _绑定输出(**结果)
+    return 0
+
+
 def main() -> int:
     argv = sys.argv[1:]
     if argv and argv[0] == "help":
         return _公开帮助入口(argv[1:])
+    if argv and argv[0] == "work":
+        return _工作入口(argv[1:])
     if argv and argv[0] == "apply":
         return _申请入口(argv[1:])
     if argv and argv[0] == "check":

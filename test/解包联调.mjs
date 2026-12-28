@@ -81,7 +81,7 @@ test("解包联调：默认入口、普通模式直选、双客户端等待和�
     status: "idle", inbox: { nextTurn: [], nextStep: [] },
     followup(消息) {
       const turn = ++投递;
-      模拟答复(agent, 消息, turn, turn === 1 ? 样本 : "本轮答复 " + turn);
+      模拟答复(agent, 消息, turn, turn === 1 || turn === 5 ? 样本 : "本轮答复 " + turn);
     },
     whenIdle() { 到达空闲检查.resolve(); return 收尾.promise; },
   };
@@ -354,6 +354,22 @@ test("解包联调：默认入口、普通模式直选、双客户端等待和�
   assert.equal((await 已绑定())[0].callCount, 2);
   assert.equal(投递, 4);
 
+  // 派单01 每次一个独立客户端进程。记录先落盘，重复短号不投递，读取时才合并多页。
+  const 工作 = (消息, 退出 = 0) => 单次("work", B.clientId, { ref: "trial-1", ...消息 }, 退出);
+  const 发送 = { op: "send", requestId: 乙.requestId, text: "仅处理一次", waitSeconds: 30 };
+  const 工作回执 = await 工作(发送);
+  assert.equal(工作回执.state, "completed");
+  assert.deepEqual(Object.keys(工作回执).sort(), ["state", "taskId"]);
+  assert.equal((await 工作(发送, 1)).state, "already_recorded");
+  assert.deepEqual(await 工作({ op: "resume", waitSeconds: 0 }), 工作回执);
+  const 多页 = await 工作({ op: "read", limit: 65536 });
+  assert.equal(多页.text, 样本);
+  assert.equal(多页.taskId, 工作回执.taskId);
+  assert.equal(多页.nextOffset, Buffer.byteLength(样本));
+  assert.equal(多页.more, false);
+  assert.equal(投递, 5);
+  assert.equal((await 已绑定())[0].callCount, 3);
+
   // 真实会话服务缺少落盘监听时，即便模拟代理已发出完成事件，也不能签收或重投。
   停写();
   const c = { requestId: b.requestId, taskId: randomUUID() };
@@ -365,7 +381,7 @@ test("解包联调：默认入口、普通模式直选、双客户端等待和�
   assert.equal(await 异常通知.投递("wait", 待核查), false);
   assert.deepEqual(await 调用({ ...c, op: "reply" }), { state: "unavailable" });
   assert.equal((await 调用(异常单)).state, "needs_review");
-  assert.equal(投递, 5);
+  assert.equal(投递, 6);
   const [行B] = await 已绑定();
   await 请求("grants/revoke", { actionId: 行B.actionId });
   assert.equal(await 标记数(), 0);
@@ -376,7 +392,10 @@ test("解包联调：默认入口、普通模式直选、双客户端等待和�
   t.diagnostic(JSON.stringify({ 接收记录: 两条.length, B仅通知任务显式reply次数: 同号操作.filter(x => x === "reply").length,
     终态JSON重算字节含LF: Buffer.byteLength(JSON.stringify(乙完成)) + 1 }));
   assert.equal((await 调用({ op: "logout" })).state, "closed");
-  assert.deepEqual(readdirSync(身份), []);
+  assert.equal((await 工作({ op: "read" }, 2)).state, "not_submitted");
+  const 剩余 = readdirSync(身份);
+  assert.equal(剩余.length, 1);
+  assert.match(剩余[0], /^work-[\da-f]{64}\.wb$/);
   assert.equal((await 问({ op: "logout" })).state, "closed");
   assert.equal((await 能力()).pendingCleanup, true);
   await 退出(动态);
@@ -388,5 +407,5 @@ test("解包联调：默认入口、普通模式直选、双客户端等待和�
   const [遗留] = await 对话列表();
   assert.equal(遗留.blocked, "unfinished");
   assert.equal(遗留.choiceId, undefined);
-  assert.equal(投递, 5);
+  assert.equal(投递, 6);
 });
