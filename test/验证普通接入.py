@@ -107,29 +107,34 @@ def 核对等待退出(root, tid, other, binding, 提交):
         proc.stdin.close()
 
 
-def 验证(codex, node, tmp, 前版=None):
+def 验证(codex, node, tmp, 前版=None, 同代=None):
     root, home, work = tmp / "Waybill-Codex", tmp / "home", tmp / "empty"
     home.mkdir()
     work.mkdir()
-    data, manifest = 构建()
-    package = tmp / "waybill-codex.pyz"
     页面 = node == "--browser"
-    新版 = manifest["worker"]
-    if 前版:
-        要求(not 页面 and 前版.is_absolute() and 前版.is_file(), "只在独立升级专项使用基线包")
-        (tmp / "update.pyz").write_bytes(data)
-        data = 前版.read_bytes()
-        要求(hashlib.sha256(data).hexdigest() == "051fe9adaa7e31d961de4bc3f3fd2d2db5146154dedb05c223be01e3edb44d89",
-           "须使用 de714c0 核准的隔离组件")
-    package.write_bytes(data)
-    正常握手 = dict(status="ok", protocol=2, sourceAvailable=True)
-    新版握手 = dict(正常握手, build=新版[:12])
-    首次握手 = 正常握手 if 前版 else 新版握手
+    package = tmp / "waybill-codex.pyz"
+    if 同代:
+        # 两次安装均从临时 profile 的实际 tgz 加载，不预置客户端或从源码构建。
+        要求(页面 and not 前版, "同代仅由受保护页面驱动")
+        request = dict(python=str(Path(sys.executable).resolve()), package=str(package))
+    else:
+        data, manifest = 构建()
+        新版 = manifest["worker"]
+        if 前版:
+            要求(not 页面 and 前版.is_absolute() and 前版.is_file(), "只在独立升级专项使用基线包")
+            (tmp / "update.pyz").write_bytes(data)
+            data = 前版.read_bytes()
+            要求(hashlib.sha256(data).hexdigest() == "051fe9adaa7e31d961de4bc3f3fd2d2db5146154dedb05c223be01e3edb44d89",
+               "须使用 de714c0 核准的隔离组件")
+        package.write_bytes(data)
+        正常握手 = dict(status="ok", protocol=2, sourceAvailable=True)
+        新版握手 = dict(正常握手, build=新版[:12])
+        首次握手 = 正常握手 if 前版 else 新版握手
+        request = dict(python=str(Path(sys.executable).resolve()), package=str(package), digest=hashlib.sha256(data).hexdigest())
     with (页面通道() if 页面 else 宿主(node, tmp)) as (读取, 提交), ThreadingHTTPServer(("127.0.0.1", 0), 固定响应) as model:
         env = 隔离环境(home, model.server_port)
         path = home / "config.toml"
         before = path.read_bytes()
-        request = dict(python=str(Path(sys.executable).resolve()), package=str(package), digest=hashlib.sha256(data).hexdigest())
         if 前版:
             request["upgrade"] = True
         def install():
@@ -137,57 +142,57 @@ def 验证(codex, node, tmp, 前版=None):
             要求(提交(dict(installer=request)) == 预期, "自动安装失败")
         thread = threading.Thread(target=model.serve_forever, daemon=True)
         thread.start()
-        if 页面:
-            install()
-        else:
-            with 服务(codex, work, env) as live:
-                old = live("thread/start", dict(cwd=str(work), modelProvider="local-fixture", sandbox="read-only",
-                                                 approvalPolicy="never"))["thread"]["id"]
-                def 已发现():
-                    items = live("mcpServerStatus/list", dict(threadId=old))["data"]
-                    return any(s["name"] == "waybill" and "waybill_check" in s["tools"] for s in items)
-                要求(not 已发现(), "空环境已有客户端")
-                install()
-                listed = 已发现()
-                def 试用():
-                    return live("mcpServer/tool/call", dict(threadId=old, server="waybill", tool="waybill_check", arguments={}))
-                refreshed = False
-                try:
-                    reply = 试用()
-                except RuntimeError as exc:
-                    if str(exc) != "宿主拒绝 mcpServer/tool/call":
-                        raise
-                    # 仅限未绑定的只读清单。业务调用不能用刷新后重试替代原号核对。
-                    live("config/mcpServer/reload", {})
-                    refreshed = True
-                    要求(已发现(), "已启动的 Codex 未识别工具")
-                    reply = 试用()
-                要求(json.loads(reply["content"][0]["text"]) == 首次握手,
-                   "安装前已打开的对话无法调用新入口")
-                # 不使用邀请、不枚举绑定。要用已打开的原对话真实走一轮工具调用，不能只查工具列表。
-                model.count, model.call_id, model.output = 0, None, None
-                model.invite = dict(instruction="Waybill check only", probe=True)
-                live("turn/start", dict(threadId=old, input=[dict(type="text", text=model.invite["instruction"])]))
-                replies = [json.loads(x["text"]) for x in model.output or [] if x.get("text", "").startswith("{")]
-                要求(model.count == 2 and replies == [首次握手],
-                   "刷新后的原对话未收到握手")
-                import sqlite3
-                from contextlib import closing
-                with closing(sqlite3.connect((root / "requests.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
-                    for table in ("profiles", "requests", "tasks"):
-                        要求(db.execute("SELECT count(*) FROM " + table).fetchone() == (0,), "握手不应创建档案或申请")
-                print("通过：已打开的对话，自动列出", listed, "调用前需要刷新", refreshed, flush=True)
-        要求((root / "config.before").read_bytes() == before and path.read_bytes().startswith(before), "未保留配置")
-        if 页面:
-            # 仅接收页面内存剪贴板的全文，宿主不得另外提供邀请号或替换指令。
-            text = 提交({"ready": True})
-            ids = re.findall(r"WB-[0-9a-f]{32}", text)
-            要求(len(ids) == 1, "页面指令应仅包含一张邀请")
-            model.invite = dict(instruction=text, inviteId=ids[0])
-        else:
-            model.invite = 读取()
-        model.count, model.call_id, model.output = 0, None, None
         try:
+            if 页面:
+                install()
+            else:
+                with 服务(codex, work, env) as live:
+                    old = live("thread/start", dict(cwd=str(work), modelProvider="local-fixture", sandbox="read-only",
+                                                     approvalPolicy="never"))["thread"]["id"]
+                    def 已发现():
+                        items = live("mcpServerStatus/list", dict(threadId=old))["data"]
+                        return any(s["name"] == "waybill" and "waybill_check" in s["tools"] for s in items)
+                    要求(not 已发现(), "空环境已有客户端")
+                    install()
+                    listed = 已发现()
+                    def 试用():
+                        return live("mcpServer/tool/call", dict(threadId=old, server="waybill", tool="waybill_check", arguments={}))
+                    refreshed = False
+                    try:
+                        reply = 试用()
+                    except RuntimeError as exc:
+                        if str(exc) != "宿主拒绝 mcpServer/tool/call":
+                            raise
+                        # 仅限未绑定的只读清单。业务调用不能用刷新后重试替代原号核对。
+                        live("config/mcpServer/reload", {})
+                        refreshed = True
+                        要求(已发现(), "已启动的 Codex 未识别工具")
+                        reply = 试用()
+                    要求(json.loads(reply["content"][0]["text"]) == 首次握手,
+                       "安装前已打开的对话无法调用新入口")
+                    # 不使用邀请、不枚举绑定。要用已打开的原对话真实走一轮工具调用，不能只查工具列表。
+                    model.count, model.call_id, model.output = 0, None, None
+                    model.invite = dict(instruction="Waybill check only", probe=True)
+                    live("turn/start", dict(threadId=old, input=[dict(type="text", text=model.invite["instruction"])]))
+                    replies = [json.loads(x["text"]) for x in model.output or [] if x.get("text", "").startswith("{")]
+                    要求(model.count == 2 and replies == [首次握手],
+                       "刷新后的原对话未收到握手")
+                    import sqlite3
+                    from contextlib import closing
+                    with closing(sqlite3.connect((root / "requests.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+                        for table in ("profiles", "requests", "tasks"):
+                            要求(db.execute("SELECT count(*) FROM " + table).fetchone() == (0,), "握手不应创建档案或申请")
+                    print("通过：已打开的对话，自动列出", listed, "调用前需要刷新", refreshed, flush=True)
+            要求((root / "config.before").read_bytes() == before and path.read_bytes().startswith(before), "未保留配置")
+            if 页面:
+                # 仅接收页面内存剪贴板的全文，宿主不得另外提供邀请号或替换指令。
+                text = 提交({"ready": True})
+                ids = re.findall(r"WB-[0-9a-f]{32}", text)
+                要求(len(ids) == 1, "页面指令应仅包含一张邀请")
+                model.invite = dict(instruction=text, inviteId=ids[0])
+            else:
+                model.invite = 读取()
+            model.count, model.call_id, model.output = 0, None, None
             with 服务(codex, work, env) as call:
                 tid = call("thread/start", dict(cwd=str(work), modelProvider="local-fixture", sandbox="read-only",
                                                approvalPolicy="never"))["thread"]["id"]
@@ -240,7 +245,42 @@ def 验证(codex, node, tmp, 前版=None):
                         要求(单次(key=key, text=key) == dict(status="completed", taskKey=key), "未收到精简终态")
                     要求(单次("waybill_reply", key="next")["text"] == "下一轮公开答复", "次单答复错误")
                     要求(单次("waybill_reply", limit=7)["text"] == "汉🧵" and model.count == 2, "首单答复错误")
-                    要求(提交({"tasks": 2}) == "revoked", "界面尚未解绑")
+                    if 同代:
+                        def check():
+                            r = call("mcpServer/tool/call", dict(threadId=tid, server="waybill", tool="waybill_check", arguments={}))
+                            return json.loads(r["content"][0]["text"])
+                        要求(check() == dict(status="ok", protocol=2, sourceAvailable=True), "必须从原包实际调用")
+                        if 同代 == "busy":
+                            要求(单次(key="ongoing", seconds=0)["status"] == "accepted", "未受理在途单")
+                            要求(单次("waybill_status", key="ongoing")["status"] == "running", "未领取在途单")
+                        files = [path] + [root / n for n in ("install.json", "config.before", "waybill.py",
+                                                           "endpoint.json", "requests.sqlite")]
+                        old = [f.read_bytes() for f in files]
+                        要求(提交({"tasks": 2}) == "updated", "宿主和客户端未完成更新")
+                        要求([f.read_bytes() for f in files] == old, "配置或身份原件被改写")
+                        要求(check() == dict(status="ok", protocol=2, sourceAvailable=True, build="95095d61005c"),
+                           "未从同一进程选中新包")
+                        if 同代 == "revoked":
+                            要求(not 列表() and 核对() == {"status": "revoked"}, "已解绑的对话恢复了权限")
+                            要求(单次(key="after")["status"] == "unavailable", "已撤权仍可发送")
+                        elif 同代 == "busy":
+                            # 公开端不越过遗留占位，状态和历史也须由管理侧核查。
+                            要求(列表() == [], "占位期间目标仍列为可用")
+                            # 复查原申请时不可用不能推出申请无效，客户端保留原请求号。
+                            要求(核对() == {"status": "unknown", "next": "check_original"}, "原申请复核不应重新授权或重发")
+                            for tool in ("waybill_wait", "waybill_send", "waybill_status", "waybill_reply"):
+                                r = 单次(tool, key="ongoing", seconds=1 if tool in ("waybill_wait", "waybill_send") else None)
+                                要求(r == dict(status="unavailable", taskKey="ongoing"), "未保护待核查目标 " + tool)
+                            要求(单次("waybill_status")["status"] == "unavailable", "待核查期间可读历史")
+                        else:
+                            要求(列表() == [row] and 核对() == approved, "绑定或来源未恢复")
+                            要求(单次("waybill_status") == dict(status="completed", taskKey="demo-1"), "原终态丢失")
+                            要求(单次("waybill_reply") == dict(status="reply_missing", taskKey="demo-1"), "错误恢复旧正文")
+                            要求(单次(key="after") == dict(status="completed", taskKey="after"), "更新后不能发送")
+                            要求(单次("waybill_reply", key="after")["text"] == "下一轮公开答复", "更新后答复错单")
+                        要求(提交({"checked": True}) == "revoked", "未确认解绑")
+                    else:
+                        要求(提交({"tasks": 2}) == "revoked", "界面尚未解绑")
                     要求(单次("waybill_reply") == dict(status="unavailable", taskKey="demo-1"), "解绑后仍能读取")
                     要求(not 列表() and 核对() == {"status": "revoked"} and model.count == 2, "解除后仍有授权或多调用了模型")
                     return
@@ -351,4 +391,8 @@ if __name__ == "__main__":
         p = Path(value)
         要求(p.is_absolute() and p.is_file() and p.name.lower() == name, "入口无效")
     with tempfile.TemporaryDirectory(prefix="waybill-ordinary-") as tmp:
-        验证(sys.argv[1], sys.argv[2], Path(tmp).resolve(), Path(sys.argv[3]) if len(sys.argv) == 4 else None)
+        mode = sys.argv[3] if len(sys.argv) == 4 else None
+        if mode in ("idle", "busy", "revoked"):
+            验证(sys.argv[1], sys.argv[2], Path(tmp).resolve(), 同代=mode)
+        else:
+            验证(sys.argv[1], sys.argv[2], Path(tmp).resolve(), Path(mode) if mode else None)

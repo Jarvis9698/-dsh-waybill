@@ -20,7 +20,8 @@ import { 初始化个人面板, 核对个人面板 } from "../lib/panel-reservat
 const 场景 = process.argv[2];
 const 跨代 = 场景.startsWith("B-跨代");
 const 双包 = 场景.startsWith("D-") ? await import("./RC4解包复验.mjs") : null;
-const 浏览器演练 = 场景 === "B-浏览器" && !!process.send;
+const 同代 = process.send && ["B-同代空闲", "B-同代在途", "B-同代撤权"].includes(场景) ? await import("./同代解包.mjs") : null;
+const 浏览器演练 = !!同代 || (场景 === "B-浏览器" && !!process.send);
 const 页面请求 = 浏览器演练 && once(process, "message");
 const 依赖 = [process.env.DSH_RUNTIME_NODE_MODULES, process.env.DSH_NODE_MODULES,
   join(dirname(process.execPath), "..", "dsh", "node_modules")].find(p => p && existsSync(join(p, "@deepseek-ai", "cordis")));
@@ -199,7 +200,7 @@ async function 启动替身() {
           发("turn/end", { turn, reason: { kind: "aborted", reason } });
           this.status = "idle";
         };
-      } else if (turn === 3) this.finish = finish;
+      } else if (turn === 3 && 场景 !== "B-同代空闲") this.finish = finish;
       else setTimeout(finish, !浏览器演练 && turn === 1 ? 31500 : 20);
     } };
   ctx.provide("sessionController", { resolveAgent(id) {
@@ -340,7 +341,8 @@ async function 演练() {
     writeFileSync(join(path, "package.json"), JSON.stringify({ name: "@deepseek-ai/" + host, type: "module", main: "index.js" }));
     writeFileSync(join(path, "index.js"), "export * from " + JSON.stringify(地址(host)));
   }
-  if (双包) 双包.装入旧包(包);
+  if (同代) 同代.装入(包, 0);
+  else if (双包) 双包.装入旧包(包);
   else for (const f of ["lib", "cordis.patch.yml", "package.json"]) {
     cpSync(fileURLToPath(new URL("../" + f, import.meta.url)), join(包, f), { recursive: true });
   }
@@ -562,6 +564,10 @@ async function 演练() {
       const [html] = await 页面请求;
       ctx.get("webServer").register({ kind: "prefix", path: "/fixture", auth: "anonymous",
         handler(req, res) {
+          if (同代 && req.url === "/fixture/client.js") {
+            return res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-store" })
+              .end(readFileSync(join(包, "lib/client.js")));
+          }
           if (req.url !== "/fixture/index.html") return res.writeHead(404).end();
           res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(html);
         } });
@@ -569,6 +575,8 @@ async function 演练() {
       const 配对 = once(process, "message");
       process.send(origin);
       const [接入] = await Promise.race([配对, 结束]);
+      if (同代) return 同代.演练({ 安装: 接入.installer, 场景, 样本, 包, 根, home, patchPath,
+        管理器, 条目, 复核, 请求, 设置, 结束 });
       if (接入?.installer) {
         // 只替代临时用户、解释器及 Windows 本人确认，网页点击必须走产品路由。
         const { python, package: 来源 } = 接入.installer;
