@@ -339,7 +339,7 @@ def 配对入口(db, 服务, 端口, *, 断开=None):
     return 本机档案(db, 服务, "codex", _本机交换(端口, 断开))
 
 
-def 握手(params, 服务, 端口, 断开):
+def 握手(params, 服务, 端口, 断开, 构建号):
     # 不打开档案库。只验证安装时固定的服务、协议和宿主随本次调用提供的来源格式。
     from waybill_identity import 核对服务证明, _取公钥
     if set(params) - {"name", "arguments", "_meta"} or params.get("arguments", {}) != {}:
@@ -348,7 +348,7 @@ def 握手(params, 服务, 端口, 断开):
         核对服务证明(服务["service"], _取公钥(服务["serverKey"]), _本机交换(端口, 断开))
     except Exception:
         return _答复("not_submitted", reason="service_unavailable")
-    return _答复("ok", protocol=2, sourceAvailable=bool(_来源(params.get("_meta"))))
+    return _答复("ok", protocol=2, build=构建号, sourceAvailable=bool(_来源(params.get("_meta"))))
 
 
 def 运行已配对(db, 服务, 端口, *, 输入=None, 输出=None):

@@ -834,7 +834,7 @@ async function 页面申请(宿主, env) {
     assert.match(await 页面文本(), /本机入口握手通过/);
     await 点按钮("使用说明");
     await 等待条件("!!window.__h.找弹窗('使用说明')");
-    await 点按钮("检查并修复 Codex 接入");
+    await 点按钮("检查 Codex 接入");
     await 等待条件("document.body.innerText.includes('工具配置完整') && !document.querySelector('dialog')", 18000, "已配对后复核原程序");
     assert.equal(await 求值("window.请求记录.filter(x=>x==='sessions/install').length"), 3);
     assert.deepEqual(await 对话({ configured: true }), { ready: true });

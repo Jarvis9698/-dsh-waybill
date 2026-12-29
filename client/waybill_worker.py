@@ -33,7 +33,7 @@ def 读取端口(cfg):
     return current["port"]
 
 
-def 执行(root, params, 断开=None):
+def 执行(root, params, 断开=None, *, 构建号=None):
     # 只重开原库，避免文件丢失后生成新身份或遗忘旧请求。
     path = root / "requests.sqlite"
     db = None
@@ -41,7 +41,7 @@ def 执行(root, params, 断开=None):
         cfg = json.loads(读取(root / "endpoint.json", 2048).decode("utf-8"), object_pairs_hook=_唯一)
         port = 读取端口(cfg)
         if isinstance(params, dict) and params.get("name") == "waybill_check":
-            return 握手(params, cfg["service"], port, 断开)
+            return 握手(params, cfg["service"], port, 断开, 构建号)
         if 文件检查(path).st_size == 0:
             raise ValueError()
         db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=2)
@@ -83,7 +83,7 @@ def main():
             finally:
                 closed.set()
         threading.Thread(target=看管道, daemon=True).start()
-    result = 执行(root, msg["params"], closed)
+    result = 执行(root, msg["params"], closed, 构建号=digest[:12])
     print(json.dumps(dict(build=digest, protocol=2, result=result), separators=(",", ":")))
 
 

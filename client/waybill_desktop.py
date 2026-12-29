@@ -11,9 +11,14 @@ import sys
 import tempfile
 from zipfile import ZipFile
 
-from waybill_entry import 根目录, 读取, 文件检查, 选择, _唯一
+from waybill_entry import 根目录, 读取, 文件检查, 选择, 包路径, 单次, _唯一
 from waybill_install import _放包, _预检, _替换, 拟配置
 from waybill_runtime import 检查解释器, 启用
+
+
+# 同代只接受逐项复验过的来源。这里登记的是 de714c0 的协议 2 工作包，并非外层安装器。
+# 固定入口和依赖仍须逐字节等于本包，不能通过修改用户配置选择来源。
+_可更新来源 = frozenset({"334d597c42710a0ce5c5620a6cdea613a66d8dbf7c542163eaff5874c5774a98"})
 
 
 def _摘要(data):
@@ -82,6 +87,9 @@ def _确认(预览):
     message.restype = ctypes.c_int
     action = ("核对本机 Codex 接入并补回缺失的 Waybill 工具配置吗？\n不会更换程序身份，也不会恢复其他设置。"
               if 预览.get("repair") else "允许为本机 Codex 安装 Waybill 并与当前 DSH 配对吗？")
+    if 预览.get("update"):
+        action = ("允许更新本机 Waybill 的 Codex 接入组件吗？\n"
+                  "保留程序身份、绑定和任务。若工具配置缺失，将补回 Waybill 工具。")
     text = (action + "\n写入前会备份原配置。不会读取对话、授权绑定或发送任务。\n\n"
             "DSH 库号：" + 预览["store"] + "\n安装目录：" + 预览["root"] + "\n配置：" + 预览["config"])
     return message(None, text, "Waybill · 一次性接入 Codex", 0x104 | 0x20 | 0x10000) == 6
@@ -107,7 +115,14 @@ def 恢复配置(root, path):
     _提交(path, current, original)
 
 
-def _核对入口(root, entry, after):
+def _核对握手(result, digest):
+    if (result["isError"] is not False or len(result["content"]) != 1
+            or json.loads(result["content"][0]["text"], object_pairs_hook=_唯一)
+            != {"status": "ok", "protocol": 2, "build": digest[:12], "sourceAvailable": False}):
+        raise ValueError("工作包握手失败")
+
+
+def _核对入口(root, entry, after, digest):
     # 仅在刚核验过的固定入口上运行空参数握手。不可从用户配置取得执行命令。
     path = root / "waybill.py"
     if 读取(path, 2**20) != entry or 拟配置(path, after.decode("utf-8"), 独立=True).encode() != after:
@@ -123,14 +138,55 @@ def _核对入口(root, entry, after):
     if ([r["id"] for r in replies] != [1, 2, 3] or replies[0]["result"]["serverInfo"]["name"] != "waybill"
             or {t["name"] for t in replies[1]["result"]["tools"]} != {
                 "waybill_apply", "waybill_list", "waybill_send", "waybill_wait", "waybill_reply", "waybill_status",
-                "waybill_check"}
-            or replies[2]["result"]["isError"] is not False
-            or json.loads(replies[2]["result"]["content"][0]["text"], object_pairs_hook=_唯一)
-            != {"status": "ok", "protocol": 2, "sourceAvailable": False}):
+                "waybill_check"}):
         raise ValueError("本机入口握手失败")
+    _核对握手(replies[2]["result"], digest)
 
 
-def _安装(root, path, before, after, cfg, archive, 配对, 首次, 修复=False):
+def _编码(obj):
+    return json.dumps(obj, separators=(",", ":"), sort_keys=True).encode("ascii")
+
+
+def _备妥(path, data):
+    # 先在同目录写完再原子发布。中断后仅接受逐字节相同的版本文件。
+    if _现有(path, 2**20) is None:
+        _提交(path, None, data)
+    if 读取(path, 2**20) != data:
+        raise ValueError("已有同名文件与目标版本不符")
+
+
+def _版本记录(root, info, source):
+    path = root / ("install-" + info["worker"] + ".json")
+    return path, _编码(dict(format=1, protocol=2, previous=source, worker=info["worker"],
+                            entry=info["entry"], runtime=info["runtime"],
+                            install=_摘要(读取(root / "install.json", 4096))))
+
+
+def _当前版本(root, receipt, info, active, 修复):
+    """原始安装记录固定不动。唯一生效点是 active.json，未选中的版本记录不生效。"""
+    target = info["worker"]
+    if active is None:
+        if 修复 or receipt["worker"] != target:
+            raise ValueError("缺少原版本指针")
+        return None  # 首次登记尚未完成，仍须重新预检并由原服务接受。
+    cfg, _ = 选择(root)
+    current = cfg["current"]
+    if current == receipt["worker"]:
+        if cfg["previous"] is not None:
+            raise ValueError("初始版本记录冲突")
+    else:
+        if cfg["previous"] not in _可更新来源 or receipt["worker"] not in _可更新来源:
+            raise ValueError("无法核对当前安装记录")
+        path, expected = _版本记录(root, dict(info, worker=current), cfg["previous"])
+        if 读取(path, 4096) != expected:
+            raise ValueError("当前安装记录不符")
+    if current != target and (not 修复 or current not in _可更新来源):
+        raise ValueError("原版本不在本次升级范围")
+    _核对(root / "active.json", active)
+    return current
+
+
+def _安装(root, path, before, after, cfg, archive, 配对, 首次, 修复=False, *, 原指针=None):
     info = json.loads(archive.read("manifest.json"), object_pairs_hook=_唯一)
     entry, data = archive.read("waybill_entry.py"), archive.read("worker.pyz")
     digest = info["worker"]
@@ -138,6 +194,8 @@ def _安装(root, path, before, after, cfg, archive, 配对, 首次, 修复=Fals
             or _摘要(archive.read("runtime.json")) != info["runtime"]
             or (info["program"], info["protocol"], info["format"]) != ("codex", 2, 1)):
         raise ValueError("客户端清单不一致")
+    当前 = None
+    _核对(root / "active.json", 原指针)
     if 首次:
         if before is not None:
             _写入(root / "config.before", before)
@@ -145,20 +203,22 @@ def _安装(root, path, before, after, cfg, archive, 配对, 首次, 修复=Fals
         _替换(root / "endpoint.json", cfg)
         package = _放包(root, data, digest)
     else:
-        receipt = _记录(root)
+        原记录 = 读取(root / "install.json", 4096)
+        receipt = json.loads(原记录, object_pairs_hook=_唯一)
         original = _现有(root / "config.before")
         expected = 拟配置(root / "waybill.py", (original or b"").decode(), 独立=True).encode()
-        if (receipt["config"] != str(path) or receipt["worker"] != digest
+        if (receipt["config"] != str(path)
                 or receipt["after"] != _摘要(expected) or receipt["before"] != _摘要(original)
                 or (not 修复 and (after != expected or before not in (original, expected)))
                 or 读取(root / "waybill.py", 2**20) != entry
                 or json.loads(读取(root / "endpoint.json", 2048), object_pairs_hook=_唯一) != cfg):
             raise ValueError("原安装、服务或配置不匹配")
+        当前 = _当前版本(root, receipt, info, 原指针, 修复)
         package = root / ("waybill-" + digest + ".pyz")
+        if 当前 and 当前 != digest:
+            _备妥(package, data)
         if 读取(package, 2**20) != data:
             raise ValueError("安装版本变化")
-        if _现有(root / "active.json", 1024) is not None and 选择(root)[1] != package:
-            raise ValueError("当前版本不匹配")
     启用(root, archive, 展开=首次)
     sys.path.insert(1, str(package))
     from waybill_identity import 准备程序
@@ -179,11 +239,30 @@ def _安装(root, path, before, after, cfg, archive, 配对, 首次, 修复=Fals
     _核对(path, before)
     if 配对(record) is not True:
         raise ValueError("程序配对未确认")
-    if _现有(root / "active.json", 1024) is None:
-        _替换(root / "active.json", dict(format=1, protocol=2, current=digest, previous=None))
+    更新 = 当前 is not None and 当前 != digest
+    if 更新:
+        # 正常调用路径还在用旧版。单独核对新工作包的无目标握手和实际构建号。
+        _核对握手(单次(package, digest, dict(name="waybill_check", arguments={})), digest)
+        _核对(root / "install.json", 原记录)
+        记录路径, 版本内容 = _版本记录(root, info, 当前)
+        _备妥(记录路径, 版本内容)
+    if 当前 != digest:
+        # 更新不覆盖正在用的旧包。新版本预检、原程序核对均通过后再一次性换指针。
+        _核对(path, before)
+        if 读取(root / "waybill.py", 2**20) != entry:
+            raise ValueError("固定入口发生变化")
+        if 更新:
+            _核对(root / "install.json", 原记录)
+            _核对(root / "config.before", original)
+            _核对(记录路径, 版本内容)
+            if (json.loads(读取(root / "endpoint.json", 2048), object_pairs_hook=_唯一) != cfg
+                    or _当前版本(root, receipt, info, 原指针, 修复) != 当前):
+                raise ValueError("更新来源发生变化")
+        包路径(root, digest)
+        _提交(root / "active.json", 原指针, _编码(dict(format=1, protocol=2, current=digest, previous=当前)))
     if 选择(root)[1] != package:
         raise ValueError("当前入口不匹配")
-    _核对入口(root, entry, after)
+    _核对入口(root, entry, after, digest)
     if 修复 and before != after and before is not None and before != original:
         # 仅追加核准的工具段，保留用户后来修改的其他配置，不拿旧备份覆盖当前文件。
         backup = root / ("config.before-" + _摘要(before))
@@ -191,6 +270,7 @@ def _安装(root, path, before, after, cfg, archive, 配对, 首次, 修复=Fals
             _写入(backup, before)
         _核对(backup, before)
     _提交(path, before, after)
+    return 更新
 
 
 def _交换(obj):
@@ -217,6 +297,12 @@ def main():
     elif before == after:
         raise ValueError("原安装丢失")
     preview = dict(root=str(root), config=str(path), existing=not 首次)
+    active = None if 首次 else _现有(root / "active.json", 1024)
+    if active is not None:
+        with ZipFile(sys.argv[0]) as archive:
+            info = json.loads(archive.read("manifest.json"), object_pairs_hook=_唯一)
+        if 选择(root)[0]["current"] != info["worker"]:
+            preview["update"] = True
     mode = _交换(dict(preview=preview))
     修复 = mode.get("repair") is True
     if 修复 and 首次:
@@ -237,10 +323,10 @@ def main():
     fd = os.open(root / "install.lock", os.O_CREAT | os.O_EXCL | os.O_TEMPORARY | os.O_RDWR)
     try:
         with ZipFile(sys.argv[0]) as archive:
-            _安装(root, path, before, after, cfg, archive, lambda rec: _交换(dict(record=rec)), 首次, 修复)
+            更新 = _安装(root, path, before, after, cfg, archive, lambda rec: _交换(dict(record=rec)), 首次, 修复, 原指针=active)
     finally:
         os.close(fd)
-    print(json.dumps(dict(installed=True, changed=before != after)), flush=True)
+    print(json.dumps(dict(installed=True, changed=before != after, updated=更新)), flush=True)
 
 
 if __name__ == "__main__":

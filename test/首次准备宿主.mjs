@@ -96,6 +96,7 @@ async function 安装演练(request, 库号, pin, 请求) {
       db.close();
     }
     assert.deepEqual(readFileSync(config), installed);
+    if (request.upgrade) return result; // 升级专项在申请及派单后才提供新组件。
     // 从真实管理路由恢复本机配置。测试只提供隔离目录、本人确认和受信解释器。
     const { 本机安装环境 } = await import(pathToFileURL(join(包, "lib/identity-panel.js")).href);
     const 原环境 = 本机安装环境.取得;
@@ -860,7 +861,8 @@ async function 演练() {
         const 邀请 = (selection, post = 请求, terms = { bindingUntil: null, timeoutMinutes: null }) =>
           post("sessions/invite", "POST", { ...selection, ...terms });
         await 选中(请求, false);
-        send(await 安装演练((await receive()).installer, config.storeId, pin, 请求));
+        const { installer } = await receive();
+        send(await 安装演练(installer, config.storeId, pin, 请求));
         assert.ok(existsSync(pin));
         const 另一登录 = (path, method, body = {}) => fetch(origin + "/api/waybill/v1/" + path, {
           method, headers: { Origin: origin, "Sec-Fetch-Site": "same-origin", "X-Waybill-Panel": "1",
@@ -1073,6 +1075,41 @@ async function 演练() {
         请求开始.subscribe(观察);
         try {
           send({ verified: true });
+          if (installer.upgrade) {
+            assert.deepEqual(await receive(), { update: true });
+            assert.equal(样本.agent.status, "running");
+            const local = dirname(installer.package), codex = join(local, "home");
+            const component = join(包, "lib/waybill-codex.pyz");
+            writeFileSync(component, readFileSync(join(local, "update.pyz")), { flag: "wx" });
+            const { 本机安装环境 } = await import(pathToFileURL(join(包, "lib/identity-panel.js")).href);
+            const 原环境 = 本机安装环境.取得;
+            let 同意 = false, 核对数 = 0;
+            本机安装环境.取得 = () => ({ python: installer.python, 用户环境: {
+              LOCALAPPDATA: local, USERPROFILE: codex, CODEX_HOME: codex
+            }, 本人确认: preview => {
+              assert.ok(preview.existing && preview.store === config.storeId);
+              assert.equal(preview.update === true, 核对数++ < 2);
+              return 同意;
+            } });
+            try {
+              const active = join(local, "Waybill-Codex", "active.json");
+              const 原指针 = readFileSync(active);
+              const 检查 = async () => (await 安装({ installId: await 安装页() })).json();
+              assert.deepEqual(await 检查(), { ok: true, status: "cancelled" });
+              assert.deepEqual(readFileSync(active), 原指针);
+              同意 = true;
+              assert.deepEqual(await 检查(), { ok: true, status: "updated" });
+              const next = JSON.parse(readFileSync(active));
+              assert.equal(next.previous, JSON.parse(原指针).current);
+              assert.notEqual(next.current, next.previous);
+              assert.deepEqual(await 检查(), { ok: true, status: "verified" });
+              assert.equal(核对数, 3);
+              assert.equal(样本.messages.length, 3);
+              assert.equal(样本.agent.status, "running");
+              await bound(3);
+              send({ updated: true });
+            } finally { 本机安装环境.取得 = 原环境; }
+          }
           for (const mode of ["cancel", "eof"]) {
             assert.deepEqual(await receive(), { checking: mode });
             await 已等待();

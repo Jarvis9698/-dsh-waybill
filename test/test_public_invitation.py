@@ -42,8 +42,8 @@ class 无目标握手(unittest.TestCase):
                     patch("waybill_identity._取公钥"), patch("waybill_identity.核对服务证明") as check:
                 for meta, expected in (({}, False), ({"threadId": 甲}, True),
                                        ({"threadId": 甲, "thread_id": 乙}, False)):
-                    self.assertEqual(收到(worker.执行(root, dict(params, _meta=meta))),
-                                     dict(status="ok", protocol=2, sourceAvailable=expected))
+                    self.assertEqual(收到(worker.执行(root, dict(params, _meta=meta), 构建号="123456789abc")),
+                                     dict(status="ok", protocol=2, build="123456789abc", sourceAvailable=expected))
                 self.assertEqual(check.call_count, 3)
                 for extra in (dict(arguments={"threadId": 乙}), dict(inviteId=邀请), dict(arguments=None)):
                     result = 收到(worker.执行(root, dict(params, **extra)))

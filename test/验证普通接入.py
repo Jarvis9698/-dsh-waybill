@@ -1,5 +1,6 @@
 """独立临时 profile 从默认入口切换普通模式，安装一次，用隔离 Codex 提交至 DSH 管理接口核对。"""
 from contextlib import contextmanager
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -106,19 +107,31 @@ def 核对等待退出(root, tid, other, binding, 提交):
         proc.stdin.close()
 
 
-def 验证(codex, node, tmp):
+def 验证(codex, node, tmp, 前版=None):
     root, home, work = tmp / "Waybill-Codex", tmp / "home", tmp / "empty"
     home.mkdir()
     work.mkdir()
     data, manifest = 构建()
     package = tmp / "waybill-codex.pyz"
-    package.write_bytes(data)
     页面 = node == "--browser"
+    新版 = manifest["worker"]
+    if 前版:
+        要求(not 页面 and 前版.is_absolute() and 前版.is_file(), "只在独立升级专项使用基线包")
+        (tmp / "update.pyz").write_bytes(data)
+        data = 前版.read_bytes()
+        要求(hashlib.sha256(data).hexdigest() == "051fe9adaa7e31d961de4bc3f3fd2d2db5146154dedb05c223be01e3edb44d89",
+           "须使用 de714c0 核准的隔离组件")
+    package.write_bytes(data)
+    正常握手 = dict(status="ok", protocol=2, sourceAvailable=True)
+    新版握手 = dict(正常握手, build=新版[:12])
+    首次握手 = 正常握手 if 前版 else 新版握手
     with (页面通道() if 页面 else 宿主(node, tmp)) as (读取, 提交), ThreadingHTTPServer(("127.0.0.1", 0), 固定响应) as model:
         env = 隔离环境(home, model.server_port)
         path = home / "config.toml"
         before = path.read_bytes()
-        request = dict(python=str(Path(sys.executable).resolve()), package=str(package), digest=manifest["sha256"])
+        request = dict(python=str(Path(sys.executable).resolve()), package=str(package), digest=hashlib.sha256(data).hexdigest())
+        if 前版:
+            request["upgrade"] = True
         def install():
             预期 = {"configured": True} if 页面 else {"installed": True, "changed": True}
             要求(提交(dict(installer=request)) == 预期, "自动安装失败")
@@ -149,14 +162,14 @@ def 验证(codex, node, tmp):
                     refreshed = True
                     要求(已发现(), "已启动的 Codex 未识别工具")
                     reply = 试用()
-                要求(json.loads(reply["content"][0]["text"]) == dict(status="ok", protocol=2, sourceAvailable=True),
+                要求(json.loads(reply["content"][0]["text"]) == 首次握手,
                    "安装前已打开的对话无法调用新入口")
                 # 不使用邀请、不枚举绑定。要用已打开的原对话真实走一轮工具调用，不能只查工具列表。
                 model.count, model.call_id, model.output = 0, None, None
                 model.invite = dict(instruction="Waybill check only", probe=True)
                 live("turn/start", dict(threadId=old, input=[dict(type="text", text=model.invite["instruction"])]))
                 replies = [json.loads(x["text"]) for x in model.output or [] if x.get("text", "").startswith("{")]
-                要求(model.count == 2 and replies == [dict(status="ok", protocol=2, sourceAvailable=True)],
+                要求(model.count == 2 and replies == [首次握手],
                    "刷新后的原对话未收到握手")
                 import sqlite3
                 from contextlib import closing
@@ -234,6 +247,7 @@ def 验证(codex, node, tmp):
                 要求(提交(dict(first, threadId=tid)) == {"verified": True}, "管理端与 Codex 核对不一致")
                 original = 核对()
                 要求(original == {"status": "rejected"} and model.count == 2, "原对话未能直接核对拒绝结果")
+                已拒邀请 = model.invite["inviteId"]
                 pending = 转发一次(提交(original))
                 要求(提交(pending) == {"approved": True}, "批准失败")
                 [row] = 列表()
@@ -274,6 +288,25 @@ def 验证(codex, node, tmp):
                 要求(提交(approved) == {"verified": True}, "意外重复执行")
                 要求(单次(key="demo-2", seconds=0)["status"] == "accepted", "第二单未受理")
                 要求(单次(key="demo-2", seconds=0)["status"] == "running", "重复原单未返回领取状态")
+                if 前版:
+                    def 实际版本():
+                        r = call("mcpServer/tool/call", dict(threadId=tid, server="waybill", tool="waybill_check", arguments={}))
+                        return json.loads(r["content"][0]["text"])
+                    def 现场():
+                        return [(root / name).read_bytes() for name in
+                                ("config.before", "waybill.py", "endpoint.json", "install.json", "requests.sqlite")] + [path.read_bytes()]
+                    要求(实际版本() == 正常握手, "原进程启动版本不符")
+                    保留 = 现场()
+                    要求(提交({"update": True}) == {"updated": True}, "管理页面更新失败")
+                    要求(现场() == 保留, "升级改写原档案、入口或配置")
+                    要求(实际版本() == 新版握手 and 列表() == [row] and 核对() == approved, "原对话未切版或授权变化")
+                    rejected = call("mcpServer/tool/call", dict(threadId=tid, server="waybill", tool="waybill_apply",
+                                    arguments=dict(inviteId=已拒邀请)))
+                    要求(json.loads(rejected["content"][0]["text"]) == original, "已拒绝的申请在升级后复活")
+                    要求(单次("waybill_status") == 完成, "原已完成任务丢失")
+                    要求(单次(key="demo-2", seconds=0)["status"] == "running", "原编号不能继续核对")
+                    要求(单次("waybill_wait", key="demo-2", seconds=1)["status"] == "wait_elapsed", "原单不能续等")
+                    print("通过：原进程切换版本，授权与原件不变，原号续等未重投", flush=True)
                 核对等待退出(root, tid, other, row["bindingId"], 提交)
                 续等 = dict(status="wait_elapsed", taskKey="demo-2", progress="running", canResume=True)
                 要求(单次("waybill_wait", key="demo-2", seconds=1) == 续等, "等待截止未保留原任务")
@@ -311,11 +344,11 @@ def 验证(codex, node, tmp):
 
 
 if __name__ == "__main__":
-    要求(sys.platform == "win32" and len(sys.argv) == 3, "请指定 Codex 和 Node")
+    要求(sys.platform == "win32" and len(sys.argv) in (3, 4), "请指定 Codex、Node 及可选的 de714c0 基线组件")
     for value, name in zip(sys.argv[1:], ("codex.exe", "node.exe")):
         if name == "node.exe" and value == "--browser":
             continue
         p = Path(value)
         要求(p.is_absolute() and p.is_file() and p.name.lower() == name, "入口无效")
     with tempfile.TemporaryDirectory(prefix="waybill-ordinary-") as tmp:
-        验证(sys.argv[1], sys.argv[2], Path(tmp).resolve())
+        验证(sys.argv[1], sys.argv[2], Path(tmp).resolve(), Path(sys.argv[3]) if len(sys.argv) == 4 else None)
