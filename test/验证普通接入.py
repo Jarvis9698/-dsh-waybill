@@ -120,7 +120,8 @@ def 验证(codex, node, tmp):
         before = path.read_bytes()
         request = dict(python=str(Path(sys.executable).resolve()), package=str(package), digest=manifest["sha256"])
         def install():
-            要求(提交(dict(installer=request)) == {"installed": True, "changed": True}, "自动安装失败")
+            预期 = {"configured": True} if 页面 else {"installed": True, "changed": True}
+            要求(提交(dict(installer=request)) == 预期, "自动安装失败")
         thread = threading.Thread(target=model.serve_forever, daemon=True)
         thread.start()
         if 页面:

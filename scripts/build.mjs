@@ -54,7 +54,9 @@ const 规范 = (p) => {
 };
 
 // ── 参数 ─────────────────────────────────────────────────────
-const 合法参数名 = new Set(["--rc", "--out", "--mode", "--commit", "--preview-sha256"]);
+const 合法参数名 = new Set(["--rc", "--out", "--mode", "--commit", "--preview-sha256", "--codex"]);
+const 接入包 = "lib/waybill-codex.pyz";
+let 接入源;
 function 解析参数(参数们) {
   const 值 = new Map();
   for (let i = 0; i < 参数们.length; i++) {
@@ -78,6 +80,7 @@ function 解析参数(参数们) {
     结果.commit文本 = 值.get("--commit");
     结果.预览摘要文本 = 值.get("--preview-sha256");
   }
+  结果.codex = 值.get("--codex");
   return 结果;
 }
 
@@ -131,9 +134,24 @@ function 读常规文件(相对, 标签) {
   return { 内容, 字节数: 内容.length, sha256: sha256(内容) };
 }
 
+// 离线组件是外部二进制输入。只接受插件代码中逐字节固定的版本，不信任旁边的清单。
+function 核对组件(表) {
+  const 文本 = 表.get("lib/identity-panel.js").内容.toString("utf8");
+  const 固定 = [...文本.matchAll(/^const 配套摘要 = "([a-f0-9]{64})";\r?$/gm)];
+  if (固定.length !== 1 || 表.get(接入包)?.sha256 !== 固定[0][1]) 失败("Codex 接入包与插件核准摘要不符");
+}
+
 function 读快照() {
   const 表 = new Map();
-  for (const 相对 of 白名单) 表.set(相对, 读常规文件(相对, "输入文件"));
+  for (const 相对 of 白名单) {
+    if (相对 !== 接入包) { 表.set(相对, 读常规文件(相对, "输入文件")); continue; }
+    const st = lstatSync(接入源);
+    if (!st.isFile() || st.nlink !== 1 || st.size > 32 * 1024 * 1024 ||
+        规范(realpathSync.native(接入源)) !== 规范(接入源)) 失败("Codex 接入包路径或文件异常");
+    const 内容 = readFileSync(接入源);
+    表.set(相对, { 内容, 字节数: 内容.length, sha256: sha256(内容) });
+  }
+  if (接入源) 核对组件(表);
   表.set(试用采集器相对, 读常规文件(试用采集器相对, "试用统计采集器"));
   return 表;
 }
@@ -293,7 +311,12 @@ function 候选来源校验({ commit, 标签名, 对照, 快照, 标签对象 })
     if (对照 && 对照.get(相对) !== 盘.sha256) 失败("构建期间受审输入发生变化：" + 相对);
     摘要.set(相对, 盘.sha256);
   }
-  if (快照) for (const 相对 of 快照.keys()) if (!摘要.has(相对)) 失败("固定快照含有未经来源核对的输入：" + 相对);
+  if (快照) for (const 相对 of 快照.keys()) {
+    if (接入源 && 相对 === 接入包) {
+      if (快照.get("lib/identity-panel.js").sha256 !== 摘要.get("lib/identity-panel.js")) 失败("Codex 核准来源不一致");
+      核对组件(快照);
+    } else if (!摘要.has(相对)) 失败("固定快照含有未经来源核对的输入：" + 相对);
+  }
   return { commit, 标签名, tagObject: 标签.tagObject, 摘要 };
 }
 
@@ -726,7 +749,16 @@ const 序列化清单 = (清单) => Buffer.from(JSON.stringify(清单, null, 2) 
 
 // ── 主流程 ───────────────────────────────────────────────────
 async function main() {
-  const { 模式, rc文本, out文本, commit文本, 预览摘要文本 } = 解析参数(process.argv.slice(2));
+  const { 模式, rc文本, out文本, commit文本, 预览摘要文本, codex } = 解析参数(process.argv.slice(2));
+  if (codex !== undefined) {
+    if (!isAbsolute(codex)) 失败("--codex 需要已构建客户端的绝对路径");
+    接入源 = resolve(codex);
+    白名单.push(接入包);
+    白名单.sort();
+    受审输入们.push(...["build", "desktop", "entry", "identity", "install", "mcp", "runtime", "worker"]
+      .map(k => "client/waybill_" + k + ".py"));
+    受审输入们.sort();
+  }
   const 是候选 = 模式 === "candidate";
   const rc = 校验RC(rc文本);
   const out = 校验输出路径(out文本);

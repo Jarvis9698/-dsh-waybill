@@ -40,7 +40,7 @@ const home = join(根, "模拟宿主"), dir = boot.resolveProfileDir("web", home
 const 清单 = join(dir, "package.json"), patchPath = join(dir, "cordis.patch.yml");
 const 包名 = "dsh-waybill", id = "waybill-panel", 包 = join(dir, "node_modules", 包名);
 const 声明 = { id, name: 包名, config: { mode: "panel" } };
-async function 安装演练(request, 库号, pin) {
+async function 安装演练(request, 库号, pin, 请求) {
   const { 安装本机Codex } = await import(pathToFileURL(join(包, "lib/index.js")).href);
   const local = dirname(request.package), home = join(local, "home"), config = join(home, "config.toml");
   assert.match(local, /[\\/]waybill-ordinary-[a-z0-9_]+$/i);
@@ -58,8 +58,22 @@ async function 安装演练(request, 库号, pin) {
     assert.deepEqual(await 安装本机Codex(ctx, { ...params, 本人确认: () => false }), { cancelled: true });
     assert.equal(existsSync(pin) || existsSync(root), false);
     assert.deepEqual(readFileSync(config), before);
+    // 模拟另一编辑器在本机配对确认与写配置之间保存。原配置不被覆盖，服务不得开放申请。
+    const 并发修改 = Buffer.concat([before, Buffer.from("# concurrent edit\n")]);
+    let 已改 = false;
+    await assert.rejects(安装本机Codex(ctx, { ...params, 本人确认: 允许(false), 仍允许() {
+      if (!已改 && existsSync(join(root, "install.json"))) {
+        writeFileSync(config, 并发修改);
+        已改 = true;
+      }
+      return true;
+    } }));
+    assert.ok(已改);
+    assert.deepEqual(readFileSync(config), 并发修改);
+    assert.equal((await (await 请求("grants/overview", "POST")).json()).invitationMode, "unpaired");
+    writeFileSync(config, before);
   }
-  const result = await 安装本机Codex(ctx, { ...params, 本人确认: 允许(false) });
+  const result = await 安装本机Codex(ctx, { ...params, 本人确认: 允许(!!pin) });
   if (pin) {
     const installed = readFileSync(config);
     assert.deepEqual(await 安装本机Codex(ctx, { ...params, 本人确认: 允许(true) }), { installed: true, changed: false });
@@ -339,6 +353,10 @@ async function 演练() {
       const 总表 = await grants.json();
       if ("invitationMode" in 总表) {
         assert.equal(总表.invitationMode, existsSync(join(home, "waybill", "profiles", "web", "identity-pin.json")) ? "public" : "unpaired");
+        if (总表.invitationMode === "unpaired") {
+          assert.match(总表.installId, /^[0-9a-f-]{36}$/);
+          delete 总表.installId;
+        } else assert.equal(总表.installId, undefined);
         delete 总表.invitationMode;
       }
       if (浏览器演练 && "targetView" in 总表) {
@@ -379,8 +397,25 @@ async function 演练() {
       process.send(origin);
       const [接入] = await Promise.race([配对, 结束]);
       if (接入?.installer) {
+        // 只替代临时用户、解释器及 Windows 本人确认，网页点击必须走产品路由。
+        const { python, package: 来源 } = 接入.installer;
+        const local = dirname(来源), codex = join(local, "home");
+        assert.match(local, /[\\/]waybill-ordinary-[a-z0-9_]+$/i);
+        assert.equal(来源, join(local, "waybill-codex.pyz"));
+        const { 本机安装环境 } = await import(pathToFileURL(join(包, "lib/identity-panel.js")).href);
         const { storeId } = ce.load().profile.patches.at(-1).config;
-        process.send(await 安装演练(接入.installer, storeId));
+        let count = 0;
+        process.env.LOCALAPPDATA = local;
+        本机安装环境.取得 = () => ({ python, 用户环境: { LOCALAPPDATA: local, USERPROFILE: codex, CODEX_HOME: codex },
+          本人确认: x => {
+            assert.deepEqual(x, { config: join(codex, "config.toml"), root: join(local, "Waybill-Codex"),
+              store: storeId, existing: false });
+            return ++count === 2;
+          } });
+        writeFileSync(join(包, "lib/waybill-codex.pyz"), readFileSync(来源), { flag: "wx" });
+        process.send({ staged: true });
+        await 结束;
+        assert.equal(count, 2);
       }
       await 结束;
       const config = ce.load().profile.patches.at(-1).config;
@@ -621,6 +656,16 @@ async function 演练() {
         await assert.rejects(安装Codex接入(ctx, { ...预检, 库号: randomUUID(), 核对许可: () => true }));
         assert.equal(existsSync(pin), false);
         assert.equal(existsSync(join(fixed, "identity-v1")), false);
+        const 安装页 = async () => (await (await 请求("grants/overview", "POST")).json()).installId;
+        const 原号 = await 安装页(), installId = await 安装页();
+        const 安装 = data => 请求("sessions/install", "POST", data);
+        assert.notEqual(原号, installId);
+        assert.equal((await 安装({ installId: 原号 })).status, 409);
+        for (const extra of [{ approved: true }, { python: "x" }, { package: "x" }, { digest: "x" }])
+          assert.equal((await 安装({ installId, ...extra })).status, 400);
+        assert.deepEqual(await (await 安装({ installId })).json(), { ok: false, reason: "package" });
+        assert.equal((await 安装({ installId })).status, 409);
+        assert.equal(existsSync(pin), false);
         const 选中 = async (post = 请求, 公开 = true) => {
           const { items } = await (await post("sessions/list", "POST")).json();
           assert.equal(items.length, 1);
@@ -637,7 +682,7 @@ async function 演练() {
         const 邀请 = (selection, post = 请求, terms = { bindingUntil: null, timeoutMinutes: null }) =>
           post("sessions/invite", "POST", { ...selection, ...terms });
         assert.equal((await 邀请(await 选中(请求, false))).status, 409);
-        send(await 安装演练((await receive()).installer, config.storeId, pin));
+        send(await 安装演练((await receive()).installer, config.storeId, pin, 请求));
         assert.ok(existsSync(pin));
         const 另一登录 = (path, method, body = {}) => fetch(origin + "/api/waybill/v1/" + path, {
           method, headers: { Origin: origin, "Sec-Fetch-Site": "same-origin", "X-Waybill-Panel": "1",

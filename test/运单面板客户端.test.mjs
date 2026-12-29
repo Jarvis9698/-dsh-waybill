@@ -794,9 +794,14 @@ async function 页面申请(宿主, env) {
   try {
     const request = JSON.parse((await input.next()).value);
     assert.ok(request.installer);
-    assert.deepEqual(await 对话(await 安装(request)), { ready: true });
-    await 点按钮("刷新");
-    await 等待条件("document.querySelector('.wb-empty .wb-primary:enabled')");
+    assert.deepEqual(await 安装(request), { staged: true });
+    await 点按钮("安装 Codex 接入");
+    await 等待条件("document.body.innerText.includes('已取消安装') && [...document.querySelectorAll('button:enabled')].some(b=>b.textContent==='安装 Codex 接入')", 12000, "取消不配对");
+    assert.ok(await 求值("!!document.querySelector('.wb-empty .wb-primary:disabled')"));
+    await 点按钮("安装 Codex 接入");
+    await 等待条件("document.body.innerText.includes('接入配置已写入') && document.querySelector('.wb-empty .wb-primary:enabled')", 18000, "确认后完成配置");
+    assert.equal(await 求值("window.请求记录.filter(x=>x==='sessions/install').length"), 2);
+    assert.deepEqual(await 对话({ configured: true }), { ready: true });
     await 点按钮("＋ 新增绑定");
     await 等待条件("document.querySelector('.wb-targets button:enabled')");
     assert.equal(await 求值("document.querySelectorAll('.wb-targets button:enabled').length"), 1);

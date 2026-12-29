@@ -34,6 +34,8 @@ class 接入(unittest.TestCase):
 
     def test_版本文件逐项核对及重复构建(self):
         self.assertEqual(build.构建(), (self.data, self.manifest))
+        pin = 'const 配套摘要 = "' + self.manifest["sha256"] + '";'
+        self.assertIn(pin, (src.parent / "lib/identity-panel.js").read_text(encoding="utf-8").splitlines())
         self.assertEqual(app._摘要(self.data), self.manifest["sha256"])
         self.assertEqual(len(self.data), self.manifest["bytes"])
         with ZipFile(io.BytesIO(self.data)) as z:

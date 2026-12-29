@@ -199,6 +199,35 @@ test("A1 无 --mode 与显式 --mode preview 输出完全一致；脏工作区�
 
 // ── B. 正常候选 ──────────────────────────────────────────────
 
+test("接入01 临时仓库配套客户端从预览到候选仍核对受审源码和相同二进制", () => {
+  const 根 = 建临时("wb-cand-client-"), 项目 = join(根, "repo"), pyz = join(根, "fixture.pyz");
+  复制项目(项目);
+  for (const k of ["build", "desktop", "entry", "identity", "install", "mcp", "runtime", "worker"]) {
+    const rel = "client/waybill_" + k + ".py";
+    copyFileSync(join(仓库根, rel), join(项目, rel));
+  }
+  const data = Buffer.from("fixture");
+  writeFileSync(pyz, data);
+  const file = join(项目, "lib/identity-panel.js");
+  writeFileSync(file, readFileSync(file, "utf8").replace(/const 配套摘要 = "[a-f0-9]{64}";/, 'const 配套摘要 = "' + sha256(data) + '";'));
+  writeFileSync(join(项目, ".gitattributes"), "* -text\n");
+  const g = 建git(项目), head = g("rev-parse", "HEAD").trim();
+  const out = join(根, "preview");
+  const preview = 跑构建(["--rc", "1", "--out", out, "--codex", pyz], { 项目 });
+  assert.equal(preview.状态, 0, preview.输出);
+  const 仓 = { 根, head, rc: 1, 预览摘要: sha256(readFileSync(join(out, "manifest.json"))) };
+  g("tag", "-a", "v0.7.0-rc.1", "-m", "fixture");
+  const next = 候选参(仓);
+  const result = 跑构建([...next.args, "--codex", pyz], { 项目 });
+  assert.equal(result.状态, 0, result.输出);
+  assert.deepEqual(读清单(next.out).inputs, 读清单(out).inputs);
+  g("update-index", "--assume-unchanged", "client/waybill_runtime.py");
+  writeFileSync(join(项目, "client/waybill_runtime.py"), "# changed");
+  const bad = 跑构建([...候选参(仓).args, "--codex", pyz], { 项目 });
+  assert.notEqual(bad.状态, 0);
+  assert.match(bad.输出, /实际输入与指定提交的原始 blob 不一致/);
+});
+
 test("B1 临时仓库：preview → 注释标签 → candidate 成功；格式 3 全字段、标签对象、与预览两包逐字节一致；重复构建一致；分离 HEAD 亦可", () => {
   const 仓 = 复制仓(模板仓(1), "b1");
   const 引用前 = 仓.g("for-each-ref");

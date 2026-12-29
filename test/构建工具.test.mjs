@@ -86,6 +86,32 @@ function 建git(目录) {
   return g;
 }
 
+test("接入01 配套两包包含相同的核准客户端，不采信旁边的摘要", () => {
+  const root = 建临时("wb-codex-"), src = join(root, "src"), out = join(root, "out");
+  复制项目(src);
+  const data = Buffer.from("isolated build fixture"), path = join(root, "client.pyz");
+  const pin = createHash("sha256").update(data).digest("hex");
+  const host = join(src, "lib/identity-panel.js");
+  writeFileSync(host, readFileSync(host, "utf8").replace(/const 配套摘要 = "[a-f0-9]{64}";/, 'const 配套摘要 = "' + pin + '";'));
+  建git(src);
+  const build = () => 跑构建(["--rc", "1", "--out", out, "--codex", path], { 脚本: join(src, "scripts/build.mjs"), cwd: src });
+  writeFileSync(path, "unapproved");
+  writeFileSync(join(root, "manifest.json"), JSON.stringify({ sha256: createHash("sha256").update("unapproved").digest("hex") }));
+  const bad = build();
+  assert.notEqual(bad.状态, 0);
+  assert.match(bad.输出, /核准摘要不符/);
+  assert.equal(existsSync(out), false);
+  writeFileSync(path, data);
+  const result = build();
+  assert.equal(result.状态, 0, result.输出);
+  const manifest = JSON.parse(readFileSync(join(out, "manifest.json"), "utf8"));
+  const name = "lib/waybill-codex.pyz";
+  assert.equal(manifest.inputs.find(x => x.path === name).sha256, pin);
+  const files = readdirSync(out).filter(f => f.endsWith(".tgz"));
+  assert.equal(files.length, 2);
+  for (const f of files) assert.deepEqual(包内容(join(out, f)).get(name), data);
+});
+
 test("01 正常双版本构建：3 个产物、白名单、清单字段、实际包内容与摘要", () => {
   const 根 = 建临时("wb-01-");
   const out = join(根, "out");

@@ -1,2 +1,3 @@
 # The bundled client is verified byte-for-byte, including in Windows test clones.
 client/it_master.py text eol=lf
+client/waybill_*.py text eol=lf
