@@ -67,9 +67,35 @@ async function 启动替身() {
   const live = { id: header.id, header };
   ctx.provide("systemPrompt", { tools() {}, section() {}, getSectionOrder: () => 0 });
   ctx.plugin((await 加载("dsh-tools")).ToolsService);
-  ctx.provide("sessionController", { resolveAgent: () => assert.fail("不允许启动模型") });
-  const 撤回代理 = 场景 !== "B-缺代理" && ctx.provide("agents", new Map());
-  ctx.provide("sessions", { flush() {}, get: id => 示例 && id === live.id ? live : undefined });
+  const messages = [], agents = new Map();
+  const agent = { session: live, status: "idle", inbox: { nextTurn: [], nextStep: [] },
+    async whenIdle() {},
+    followup(msg) {
+      messages.push(msg);
+      const 发 = (type, data) => ctx.emit("session/event", live, { type, data,
+        ...(type.endsWith("/message") && { surfaceOp: "append" }) });
+      this.status = "running";
+      const turn = messages.length;
+      发("turn/start", { turn });
+      发("step/start", { turn, step: 1 });
+      发("user/message", msg);
+      const finish = () => {
+        发("assistant/message", { turn, step: 1, message: { role: "assistant", source: { kind: "model" },
+          content: [{ type: "text", text: "仅按需读取的答复" }] } });
+        发("turn/end", { turn, reason: { kind: "completed" } });
+        this.status = "idle";
+      };
+      if (turn === 2) this.finish = finish;
+      else finish();
+    } };
+  ctx.provide("sessionController", { resolveAgent(id) {
+    assert.equal(场景, "B-程序安装");
+    assert.equal(id, live.id);
+    agents.set(id, agent);
+    return { agent };
+  } });
+  const 撤回代理 = 场景 !== "B-缺代理" && ctx.provide("agents", agents);
+  ctx.provide("sessions", { flush: s => s === live, get: id => 示例 && id === live.id ? live : undefined });
   ctx.provide("sessionQuery", { listSessions: () => 示例 ? [{ header, live: true }] :
     ["B-全新", "B-断线"].includes(场景) ? [] : assert.fail("不应读取对话") });
   ctx.provide("sessionProjections", { getProjections: () => ({ values: { title: "临时示例对话" } }) });
@@ -78,7 +104,7 @@ async function 启动替身() {
     get: () => assert.fail("不应查询项目"),
     list: () => assert.fail("不应列举项目") });
   await 服务("tools");
-  return { 撤回代理, live };
+  return { 撤回代理, live, messages, agent };
 }
 
 async function 启动网服(样本) {
@@ -740,13 +766,13 @@ async function 演练() {
         assert.ok(ask());
         assert.equal(ask("not-this-target"), undefined);
         assert.equal(ask(样本.live.id, 样本.live.header.createdAt + 1), undefined);
-        const bound = async () => {
+        const bound = async (次数 = 0) => {
           const data = await (await 请求("grants/overview", "POST")).json();
           assert.deepEqual(data.pending, []);
           assert.equal(data.bound.length, 1);
           const [row] = data.bound;
           assert.ok(row.targetAvailable);
-          assert.equal(row.callCount, 0);
+          assert.equal(row.callCount, 次数);
           assert.equal(row.clientId, receipt.clientId);
           for (const k of ["inviteId", "bindingId", "threadId", "requestId", "sessionId"]) assert.ok(!(k in row));
           return row;
@@ -764,25 +790,38 @@ async function 演练() {
         assert.equal(updated.timeoutMinutes, 12);
         assert.equal((await decide(firstGrant, "revoke")).status, 409);
         assert.equal((await (await 请求("sessions/list", "POST")).json()).items[0].blocked, "bound");
+        assert.equal(样本.messages.length, 0);
         send({ approved: true });
         const approved = await receive();
         assert.equal(approved.status, "approved");
         assert.equal(approved.clientId, ready.clientId);
+        assert.equal(样本.messages.length, 1);
+        assert.ok(样本.messages[0].content[0].text.endsWith("\n\n只接收一次。\n第二行"));
+        const afterTask = await bound(1);
         await ce.edit(条目(), () => 声明.config);
         await 复核(声明.config, 原);
         assert.ok(ask());
         await ce.edit(条目(), () => config);
-        await 复核(config, [...原, { id, name: 包名, config }], updated);
+        await 复核(config, [...原, { id, name: 包名, config }], afterTask);
         assert.ok(ask());
         assert.equal((await decide(updated, "revoke")).status, 409);
         send({ restored: true });
         assert.deepEqual(await receive(), approved);
-        assert.equal((await decide(await bound(), "revoke")).status, 200);
-        assert.equal(ask(), undefined);
+        assert.equal(样本.messages.length, 1);
+        send({ verified: true });
+        assert.deepEqual(await receive(), { running: true });
+        assert.equal(样本.messages.length, 2);
+        assert.equal(样本.agent.status, "running");
+        assert.equal((await decide(await bound(2), "revoke")).status, 200);
+        assert.ok(ask());
+        assert.ok((await (await 请求("sessions/list", "POST")).json()).items[0].blocked);
         assert.deepEqual(await indicators(), []);
         assert.deepEqual(await overview(), []);
         send({ revoked: true });
         assert.deepEqual(await receive(), { status: "revoked" });
+        assert.equal(样本.messages.length, 2);
+        样本.agent.finish();
+        await 等到(() => !ask(), "撤权后确认原任务已收尾才解除保护");
         assert.deepEqual(await overview(), []);
         const timed = await (await 邀请(await 选中())).json();
         send(timed);

@@ -53,6 +53,7 @@ for (const [name, sql] of [
   ["密钥丢失", "DELETE FROM service_material"],
   ["保护材料损坏", "UPDATE service_material SET sealed=zeroblob(128)"],
   ["审批表丢失", "DROP TABLE public_invites"],
+  ["任务账本丢失", "DROP TABLE public_tasks"],
   ["归属记录丢失", "DELETE FROM identity_service"]
 ]) {
   test(name + "时原样停止，不初始化或补表", 平台, async t => {

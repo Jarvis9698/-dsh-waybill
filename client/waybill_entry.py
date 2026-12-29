@@ -24,7 +24,22 @@ _列表 = {
                     "additionalProperties": False},
     "annotations": dict(_申请["annotations"], readOnlyHint=True),
 }
-_工具 = {t["name"]: t for t in (_申请, _列表)}
+_定位 = {"bindingId": _列表["inputSchema"]["properties"]["after"],
+       "taskKey": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"}}
+_发送 = {
+    "name": "waybill_send",
+    "description": "仅在用户另有派单授权时向选定绑定发送一次指令，最多 16384 UTF-8 字节。每单取唯一短号 taskKey。accepted 只表示受理。结果不明用原号查状态，禁止换号重发。",
+    "inputSchema": {"type": "object", "properties": dict(_定位, instruction={"type": "string", "minLength": 1}),
+                    "required": [*_定位, "instruction"], "additionalProperties": False},
+    "annotations": dict(_申请["annotations"], destructiveHint=True, openWorldHint=True),
+}
+_状态 = {
+    "name": "waybill_status",
+    "description": "核对本人原绑定原短号的状态，不补投、不读答复。结果不明时保留原号，不循环查询。",
+    "inputSchema": {"type": "object", "properties": _定位, "required": list(_定位), "additionalProperties": False},
+    "annotations": _列表["annotations"],
+}
+_工具 = {t["name"]: t for t in (_申请, _列表, _发送, _状态)}
 
 
 def _唯一(项):
@@ -36,7 +51,7 @@ def _唯一(项):
 
 def _答复(status, **字段):
     data = dict(status=status, **字段)
-    return dict(isError=status in ("not_submitted", "unknown", "unavailable"),
+    return dict(isError=status in ("not_submitted", "unknown", "unavailable", "conflict"),
                 content=[dict(type="text", text=json.dumps(data, separators=(",", ":")))])
 
 

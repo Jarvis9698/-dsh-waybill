@@ -133,13 +133,33 @@ def 验证(codex, node, tmp):
                    and row["bindingUntil"] and row["title"] == "临时示例对话", "改期与面板不符")
                 要求(approved["status"] == "approved" and set(approved) == {"status", "clientId", "bindingId"},
                    "批准回执不符")
+                def 单次(tool="waybill_send", who=tid, text="只接收一次。\n第二行", key="demo-1"):
+                    args = dict(bindingId=row["bindingId"], taskKey=key)
+                    if tool == "waybill_send":
+                        args["instruction"] = text
+                    result = call("mcpServer/tool/call", dict(threadId=who, server="waybill", tool=tool, arguments=args))
+                    return json.loads(result["content"][0]["text"])
+
+                要求(单次() == dict(status="accepted", taskKey="demo-1"), "未能受理原任务")
+                完成 = dict(status="completed", taskKey="demo-1")
+                要求(单次("waybill_status") == 完成, "领取或收尾未能核实")
+                要求(单次(text="另一条")["status"] == "conflict", "不得更改已提交的指令")
                 要求(提交(approved) == {"restored": True} and 核对() == approved, "重载后未认回原关系")
+                要求(单次() == 完成, "重载后未能找回原单")
                 other = call("thread/start", dict(cwd=str(work), modelProvider="local-fixture", sandbox="read-only",
                                                  approvalPolicy="never"))["thread"]["id"]
                 要求(other != tid and not 列表(other) and 列表() == [row]
                    and 核对(other) == {"status": "unavailable"} and 核对() == approved,
                    "同进程的另一条对话不能认回原授权")
-                要求(提交(approved) == {"revoked": True}, "解绑失败")
+                要求(单次(who=other)["status"] == "unavailable", "其他对话不能借用原身份")
+                要求(提交(approved) == {"verified": True}, "意外重复执行")
+                要求(单次(key="demo-2")["status"] == "accepted", "第二单未受理")
+                要求(单次(key="demo-2")["status"] == "running", "重复原单未返回领取状态")
+                要求(单次(key="busy")["status"] in ("accepted", "not_sent"), "未收到忙时回执")
+                要求(单次("waybill_status", key="busy")["status"] == "not_sent", "同一目标不得并发执行")
+                要求(提交({"running": True}) == {"revoked": True}, "解绑失败")
+                要求(单次("waybill_status", key="demo-2")["status"] == "unavailable", "失权后仍可查在途任务")
+                要求(单次("waybill_status")["status"] == "unavailable", "解绑后仍可读任务")
                 revoked = 核对()
                 要求(not 列表() and revoked == {"status": "revoked"}, "解绑后仍有授权")
                 pending = 转发一次(提交(revoked))
@@ -150,7 +170,7 @@ def 验证(codex, node, tmp):
         finally:
             model.shutdown()
             thread.join(3)
-    print("通过：三张独立邀请各转发一次，拒绝、并发批准、改期、重载、跨对话隔离、提问保护、解绑和到期，复查未新增模型调用")
+    print("通过：三张邀请各转发一次，拒绝、批准、改期、单次领取与计数、重载核对、跨对话隔离、提问保护、解绑和到期，复查未新增模型调用")
 
 
 if __name__ == "__main__":

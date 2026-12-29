@@ -1,5 +1,6 @@
 """公开邀请 MCP 的隔离状态测试。不连接宿主或执行模型。"""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import io
 import json
 from pathlib import Path
@@ -35,6 +36,75 @@ class 公开申请(unittest.TestCase):
         self.db = sqlite3.connect(self.path)
         self.addCleanup(self.db.close)
         self.store = mcp.原申请(self.db)
+
+    def test_派单断线换进程仅核对并拒绝错单(self):
+        key = dict(bindingId=乙, taskKey="test_1")
+        log = []
+
+        def 网络(msg):
+            log.append(msg)
+            if len(log) == 1:
+                raise OSError("模拟丢失首个回执")
+            return dict(state="completed", taskId=log[0]["body"][:36].decode() if len(log) == 2 else 乙)
+
+        def 送(args, tool="waybill_send"):
+            with closing(sqlite3.connect(self.path)) as db:
+                return 收到(mcp.调用(dict(请求(), name=tool, arguments=args), mcp.原申请(db),
+                                lambda source, *, 允许新建: None if 允许新建 else (档案, 网络)))
+
+        原 = dict(key, instruction="测试甲\n测试乙")
+        self.assertEqual(送(key, "waybill_status")["status"], "unknown")
+        self.assertEqual(送(原)["status"], "unknown")
+        self.assertEqual(送(原), dict(status="completed", taskKey="test_1"))
+        self.assertEqual(送(key, "waybill_status")["status"], "unknown")
+        self.assertEqual(送(dict(原, bindingId=甲))["status"], "conflict")
+        self.assertEqual(送(dict(原, instruction="另一条"))["status"], "conflict")
+        self.assertEqual([x["op"] for x in log], ["dispatch", "status", "status"])
+        self.assertEqual(log[1]["body"], log[0]["body"][:36])
+        self.assertEqual(log[0]["body"][36:], 原["instruction"].encode())
+        self.assertNotIn("测试".encode(), self.path.read_bytes())
+
+    def test_同一短号并发和落盘失败(self):
+        gate = threading.Barrier(3)
+        def 请求一次(_):
+            db = sqlite3.connect(self.path)
+            try:
+                store = mcp.原申请(db)
+                gate.wait(5)
+                return store.原任务(("codex", 甲), 档案, 乙, "t-01", b"test")
+            finally:
+                db.close()
+        with ThreadPoolExecutor(3) as worker:
+            rows = list(worker.map(请求一次, range(3)))
+        self.assertEqual(sorted(x[0] for x in rows), ["dispatch", "status", "status"])
+        self.assertEqual(len(set(x[1] for x in rows)), 1)
+        self.db.execute("PRAGMA query_only=ON")
+        args = dict(bindingId=乙, taskKey="new", instruction="hello")
+        log = []
+        result = mcp.调用(dict(请求(), name="waybill_send", arguments=args), self.store,
+                        lambda *a, **kw: (档案, log.append))
+        self.assertEqual(收到(result)["status"], "not_submitted")
+        self.assertFalse(log)
+
+    def test_任务参数错误不取档不联网(self):
+        base = dict(bindingId=乙, taskKey="t1", instruction="a")
+        for invalid in (dict(instruction=" "), dict(instruction="a\0"), dict(instruction="中"*5462),
+                        dict(instruction=1), dict(clientId=甲), dict(taskKey=""), dict(sessionId=甲),
+                        dict(taskKey="a"*33), dict(taskKey="A"), dict(bindingId="WB-"+"1"*32), dict(taskId=甲)):
+            result = mcp.调用(dict(请求(), name="waybill_send", arguments=dict(base, **invalid)), self.store, None)
+            self.assertIn(收到(result)["reason"], ("invalid_parameters", "invalid_instruction"))
+        self.assertFalse(self.db.execute("SELECT * FROM tasks").fetchall())
+
+    def test_任务索引错位拒绝且缺行时仍是原号(self):
+        args = (("codex", 甲), 档案, 乙, "demo", b"text")
+        original = self.store.原任务(*args)
+        self.db.execute("UPDATE tasks SET task=?", (另档,))
+        self.db.commit()
+        with self.assertRaises(ValueError):
+            self.store.原任务(*args)
+        self.db.execute("DELETE FROM tasks")
+        self.db.commit()
+        self.assertEqual(self.store.原任务(*args), original)
 
     def test_模型不可指定来源或传旧码(self):
         with patch.dict("os.environ", CODEX_THREAD_ID=甲):
@@ -184,6 +254,6 @@ class 公开申请(unittest.TestCase):
         for i in (0, 3, 4):
             self.assertIn("error", responses[i])
         tools = responses[2]["result"]["tools"]
-        self.assertEqual([x["name"] for x in tools], ["waybill_apply", "waybill_list"])
+        self.assertEqual([x["name"] for x in tools], ["waybill_apply", "waybill_list", "waybill_send", "waybill_status"])
         self.assertTrue(tools[1]["annotations"]["readOnlyHint"])
         self.assertEqual(收到(responses[-1]["result"])["reason"], "not_paired")

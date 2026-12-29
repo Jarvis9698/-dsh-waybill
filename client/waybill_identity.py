@@ -1,4 +1,5 @@
 """Windows 本机档案。安装组件选择已配对的服务和程序库，对话只按程序和完整原生编号认回。"""
+import base64
 import hashlib
 import json
 import re
@@ -151,10 +152,12 @@ class 本机档案:
 
         def 发送(req):
             复核档案()
-            ref = req["after"] if req["op"] == "list" else req["inviteId"]
+            task = req["op"] in ("dispatch", "status")
+            ref = req["bindingId"] if task else req["after"] if req["op"] == "list" else req["inviteId"]
+            交换 = (lambda msg: self.交换(msg, 任务=True)) if task else self.交换
             header = [self.sid, iid, source, client, key, req["op"], ref, req["requestId"], secrets.token_hex(16)]
             签名 = 安装钥.sign(_编码("begin", *header)).hex()
-            r = self.交换(dict(action="begin", header=header, signature=签名))
+            r = 交换(dict(action="begin", header=header, signature=签名))
             nonce, deadline = r["nonce"], r["deadline"]
             self.验证服务.verify(bytes.fromhex(r["signature"]), _编码("challenge", *header, nonce, deadline))
             now = time.time_ns() // 1_000_000
@@ -166,7 +169,9 @@ class 本机档案:
             finish = dict(action="finish", nonce=nonce, proof=proof)
             if req["op"] == "apply" and program == "codex":
                 finish["threadId"] = thread
-            out = self.交换(finish)
+            if task:
+                finish["body"] = base64.urlsafe_b64encode(req["body"]).rstrip(b"=").decode("ascii")
+            out = 交换(finish)
             payload = out["payload"]
             self.验证服务.verify(bytes.fromhex(out["signature"]), _编码("receipt", *header, nonce, payload))
             复核档案()

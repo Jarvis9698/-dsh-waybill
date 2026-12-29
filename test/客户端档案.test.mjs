@@ -161,8 +161,90 @@ function 任务场景(t) {
     const proof = challenge && 证明(challenge, msg.header);
     return { msg, proof, check: changes => api.核对任务(proof, { bindingId, body, action, ...changes }) };
   }
-  return { ...env, 任务, 新增, 列表: (after = "") => 对话("list", after) };
+  return { ...env, 任务, 新增, 请求头, 列表: (after = "") => 对话("list", after) };
 }
+
+function 派单场景(t) {
+  const env = 任务场景(t);
+  const { api, 证明, 请求头, 新增 } = env;
+  const { bindingId } = 新增(), taskId = randomUUID();
+  const 投递 = [], stop = Promise.withResolvers();
+  const 发送 = (许可, text, 记领取) => {
+    投递.push({ 许可, text, 记领取 });
+    return stop.promise;
+  };
+  function 请求(text, { service = api, ref = bindingId, id = taskId, 修改 } = {}) {
+    const body = Buffer.concat([Buffer.from(id), Buffer.from(text ?? "")]);
+    const begin = 请求头(text === undefined ? "status" : "dispatch", ref, createHash("sha256").update(body).digest("hex"));
+    const call = msg => service.处理任务(msg, 发送, () => true);
+    assert.equal(service.交换(begin), null);
+    const proof = 证明(call(begin), begin.header);
+    const finish = { ...proof, body: (修改 ?? body).toString("base64url") };
+    const result = call(finish);
+    assert.equal(call(finish), null);
+    return result && JSON.parse(result.payload);
+  }
+  return { ...env, bindingId, taskId, 请求, 投递, stop };
+}
+
+test("派单01 重复签发相同任务只投一次，领取才计数，重开仍可查原回执", async t => {
+  const { 请求, taskId, 投递, stop, db, config, 恢复 } = 派单场景(t);
+  const 原 = "原文 🧵\n 第二行 ";
+  const 次数 = () => db.prepare("SELECT sum(calls) n FROM public_invites").get().n;
+  assert.deepEqual(请求(), { taskId, state: "unknown" });
+  assert.equal(请求(原).state, "accepted");
+  assert.equal(请求(原).state, "accepted");
+  assert.equal(请求("改写").state, "conflict");
+  assert.equal(次数(), 0);
+  assert.equal(投递[0].text, 原);
+  投递[0].记领取();
+  assert.equal(请求().state, "running");
+  assert.throws(投递[0].记领取);
+  stop.resolve("completed");
+  await new Promise(setImmediate);
+  const service = 创建身份入口(config);
+  恢复(service);
+  assert.deepEqual(请求(undefined, { service }), { taskId, state: "completed" });
+  assert.equal(请求(原, { service }).state, "completed");
+  assert.equal(投递.length, 1);
+  assert.equal(次数(), 1);
+  assert.ok(!JSON.stringify(db.prepare("SELECT * FROM public_tasks").all()).includes("原文"));
+});
+
+test("派单01 字节变化、非法正文、无授权和写盘失败均不调用执行器", t => {
+  const { 请求, 投递, taskId, db } = 派单场景(t);
+  assert.equal(请求("内容", { 修改: Buffer.from(taskId + "改写") }), null);
+  for (const text of ["", " ", "abc\0", Buffer.from([255]), "中".repeat(5462)]) assert.equal(请求(text), null);
+  assert.equal(请求("内容", { ref: randomUUID() }).state, "unavailable");
+  db.exec("CREATE TRIGGER diskfail BEFORE INSERT ON public_tasks BEGIN SELECT RAISE(ABORT,'full'); END");
+  assert.throws(() => 请求("原文"), /full/);
+  assert.equal(投递.length, 0);
+  assert.equal(请求().state, "unknown");
+});
+
+test("派单01 收尾写盘失败不假报成功或永久运行，不再投递", async t => {
+  const { 请求, 投递, db, stop } = 派单场景(t);
+  assert.equal(请求("原文").state, "accepted");
+  投递[0].记领取();
+  db.exec("CREATE TRIGGER lost BEFORE UPDATE ON public_tasks BEGIN SELECT RAISE(ABORT,'full'); END");
+  stop.resolve("completed");
+  await new Promise(setImmediate);
+  assert.equal(请求().state, "needs_review");
+  assert.equal(请求("原文").state, "needs_review");
+  assert.equal(投递.length, 1);
+});
+
+test("派单01 在途重载后只能核查，不重复调度，旧收尾不能改写待核查", async t => {
+  const { 请求, 投递, config, 恢复, stop } = 派单场景(t);
+  assert.equal(请求("原文").state, "accepted");
+  const service = 创建身份入口(config);
+  恢复(service);
+  stop.resolve("completed");
+  await new Promise(setImmediate);
+  assert.equal(请求(undefined, { service }).state, "needs_review");
+  assert.equal(请求("原文", { service }).state, "needs_review");
+  assert.equal(投递.length, 1);
+});
 
 test("身份02 本人列表按绑定号续页，同名可区分，未批准、占用、撤销和其他来源不返回", t => {
   const { api, owner, 时间, db, 新增, 列表 } = 任务场景(t);

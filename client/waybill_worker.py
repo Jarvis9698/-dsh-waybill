@@ -44,6 +44,7 @@ def 执行(root, params):
         db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=2)
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("SELECT program,thread,invite,client,request FROM requests LIMIT 0")
+        db.execute("SELECT program,thread,short,client,binding,task,digest FROM tasks LIMIT 0")
         db.execute("SELECT program,thread,client,public,sealed FROM profiles LIMIT 0")
         store = 配对入口(db, cfg["service"], port)
         requests = 原申请(db)

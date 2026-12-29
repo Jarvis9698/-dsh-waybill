@@ -1,4 +1,5 @@
 """Waybill 0.8 的 Codex stdio 入口。安装层负责提供已配对的服务和独立请求库。"""
+import hashlib
 import json
 import re
 import sqlite3
@@ -48,6 +49,36 @@ class 原申请:
             program TEXT NOT NULL, thread TEXT NOT NULL, invite TEXT NOT NULL,
             client TEXT NOT NULL, request TEXT NOT NULL UNIQUE,
             PRIMARY KEY (program, thread, invite)) STRICT""")
+        db.execute("""CREATE TABLE IF NOT EXISTS tasks (
+            program TEXT NOT NULL, thread TEXT NOT NULL, short TEXT NOT NULL,
+            client TEXT NOT NULL, binding TEXT NOT NULL, task TEXT NOT NULL UNIQUE, digest TEXT NOT NULL,
+            PRIMARY KEY(program,thread,short)) STRICT""")
+
+    def 原任务(self, 来源, client, binding, short, text):
+        # 先独占登记再交给网络。无论上次退出在哪一步，后续进程至多核对，不接管投递。
+        if self.db.in_transaction:
+            raise RuntimeError()
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.db.execute("SELECT client,binding,task,digest FROM tasks WHERE program=? AND thread=? AND short=?",
+                                  (*来源, short)).fetchone()
+            digest = hashlib.sha256(text).hexdigest() if text else None
+            # 只作去重定位。即使本地索引缺行，同一档案、绑定和短号也不能在服务端生成第二单。
+            task = str(uuid.uuid5(uuid.UUID(client), binding + "/" + short))
+            if row:
+                if row[:2] != (client, binding) or (text and row[3] != digest):
+                    return "conflict", None
+                if row[2] != task:
+                    raise ValueError()
+                return "status", row[2]
+            if not text:
+                return "unknown", None
+            self.db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?)", (*来源, short, client, binding, task, digest))
+            self.db.execute("COMMIT")
+            return "dispatch", task
+        finally:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
 
     def 取得(self, 来源, invite, client):
         if self.db.in_transaction:
@@ -137,7 +168,51 @@ def _列表结果(r, after):
     return _答复("ok", items=r["items"], next=cursor)
 
 
+_状态集 = {"accepted", "running", "completed", "failed", "interrupted", "timeout", "expired_unclaimed",
+        "needs_review", "not_sent", "unknown", "conflict", "unavailable"}
+
+
+def 任务(params, 请求库, 取通道):
+    args = params.get("arguments")
+    派单 = params["name"] == "waybill_send"
+    fields = {"bindingId", "taskKey", "instruction"} if 派单 else {"bindingId", "taskKey"}
+    if (set(params) - {"name", "arguments", "_meta"} or not isinstance(args, dict) or set(args) != fields
+            or not _绑定号(args["bindingId"]) or not isinstance(args["taskKey"], str)
+            or not re.fullmatch("[a-z0-9][a-z0-9_-]{0,31}", args["taskKey"])):
+        return _答复("not_submitted", reason="invalid_parameters")
+    binding, short = args["bindingId"], args["taskKey"]
+    try:
+        raw = args.get("instruction", "")
+        text = raw.encode("utf-8")
+        if 派单 and (not raw.strip() or "\0" in raw or len(text) > 16384):
+            raise ValueError()
+    except (AttributeError, ValueError):
+        return _答复("not_submitted", reason="invalid_instruction")
+    来源 = _来源(params.get("_meta"))
+    if not 来源 or not 取通道 or 请求库 is None:
+        return _答复("not_submitted", reason="source_unavailable" if not 来源 else "not_paired")
+    try:
+        client, 发送 = 取通道(来源, 允许新建=False)
+        if not _绑定号(client) or not callable(发送):
+            raise ValueError()
+        op, task = 请求库.原任务(来源, client, binding, short, text)
+        if task is None:
+            return _答复(op, taskKey=short)
+    except Exception:
+        return _答复("not_submitted", reason="profile_unavailable")
+    try:
+        body = task.encode("ascii") + (text if op == "dispatch" else b"")
+        r = 发送(dict(op=op, bindingId=binding, body=body, requestId=hashlib.sha256(body).hexdigest()))
+        if set(r) == {"taskId", "state"} and r["taskId"] == task and r["state"] in _状态集:
+            return _答复(r["state"], taskKey=short)
+    except Exception:
+        pass
+    return _答复("unknown", taskKey=short, next="check_original")
+
+
 def 调用(params, 请求库, 取通道):
+    if params.get("name") in ("waybill_send", "waybill_status"):
+        return 任务(params, 请求库, 取通道)
     if params.get("name") != "waybill_list":
         return 申请(params, 请求库, 取通道)
     args = params.get("arguments", {})
@@ -172,10 +247,10 @@ def 配对入口(db, 服务, 端口):
     if type(端口) is not int or not 1 <= 端口 <= 65535:
         raise ValueError("配对服务不可用")
 
-    def 交换(msg):
+    def 交换(msg, *, 任务=False):
         conn = HTTPConnection("127.0.0.1", 端口, timeout=3)
         try:
-            conn.request("POST", "/waybill/identity", json.dumps(msg, separators=(",", ":")),
+            conn.request("POST", "/waybill/task" if 任务 else "/waybill/identity", json.dumps(msg, separators=(",", ":")),
                          {"Content-Type": "application/json"})
             r = conn.getresponse()
             if r.status != 200:

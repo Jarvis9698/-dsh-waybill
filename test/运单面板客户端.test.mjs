@@ -821,14 +821,21 @@ async function 页面申请(宿主, env) {
     await 点首个待绑定标题();
     await 核对直选弹窗("Codex", pending.clientId, pending.comparison, "批准绑定");
     assert.doesNotMatch(await 页面文本(), /复制绑定指令/);
-    await 点按钮("批准绑定");
+    // 总览刷新期间按钮仍可见但不可点。只点击一次，等确认页实际渲染后再核对全部内容。
+    async function 点可用按钮(text) {
+      await 等待条件("[...document.querySelectorAll('dialog[open] button:enabled')].some(b=>b.textContent.trim()===" +
+        JSON.stringify(text) + ")", 5000, "按钮可用：" + text);
+      await 点按钮(text, "document.querySelector('dialog[open]')");
+    }
+    await 点可用按钮("批准绑定");
+    await 等待条件("document.querySelector('dialog[open]')?.innerText.includes('确认批准绑定')");
     await 核对直选弹窗("确认批准绑定", "永久", "不限时", pending.comparison);
-    await 点按钮("确认批准");
+    await 点可用按钮("确认批准");
     await 等待条件("document.querySelector('tr[data-binding-status=bound] button.wb-title-btn')");
     assert.deepEqual(await 对话("approved"), { verified: true });
     await 求值("document.querySelector('tr[data-binding-status=bound] button.wb-title-btn').click()");
-    await 点按钮("解除绑定");
-    await 点按钮("确认解绑");
+    await 点可用按钮("解除绑定");
+    await 点可用按钮("确认解绑");
     await 等待条件("document.body.innerText.includes('已解除绑定')");
     发送("revoked");
     assert.deepEqual(await 求值("window.请求记录.filter(x=>x.startsWith('invitations/') || x==='sessions/invite' || x==='sessions/instruction')"),
