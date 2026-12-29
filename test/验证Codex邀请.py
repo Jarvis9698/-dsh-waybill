@@ -71,14 +71,14 @@ def 安装(node, 目录):
         def 管理(**msg):
             return 操作(**msg)
 
-        def 重开():
+        def 重开(登记数=2):
             nonlocal 操作
             old = (root / "endpoint.json").read_bytes()
             runtime = Path(cfg["runtime"])
             port = json.loads(runtime.read_bytes())["port"]
             栈.close()
-            if 停机登记数(目录) != 2:
-                raise RuntimeError("服务停机后应保存 A 和 B 两条档案")
+            if 停机登记数(目录) != 登记数:
+                raise RuntimeError("服务停机后档案数量变化")
             操作, new = 栈.enter_context(启动(node, 目录, "open"))
             if new != {"ready": True} or (root / "endpoint.json").read_bytes() != old:
                 raise RuntimeError("服务身份或客户端安装记录变化")
@@ -275,6 +275,20 @@ def 验证(codex, node, root):
                "管理侧和原对话记录不一致")
             要求(model.count == 9, "核对额外触发了模型或未执行压缩")
             print("通过：程序配对一次，三条对话各自认回一份申请，18 次交错核对无串档，B 和分叉拿不到 A 的回执")
+            要求(管理(op="approve", inviteId=邀请["inviteId"]) == {"status": "approved"}, "原申请未批准")
+            with 服务(codex, work, env) as call:
+                call("thread/resume", dict(params, threadId=a))
+                call("thread/resume", dict(params, threadId=b))
+                关系 = 核对(a)
+                要求(关系["status"] == "approved" and 关系["clientId"] == 首单["clientId"] and
+                   关系.get("bindingId") and 管理(op="protected"), "已批准关系未恢复")
+                重开服务(3)
+                要求(管理(op="protected") and 核对(a) == 关系 and 核对(b) != 关系, "服务换进程后未认回原绑定")
+                要求(管理(op="revoke", inviteId=邀请["inviteId"]) == {"status": "revoked"}, "无法撤销")
+                重开服务(3)
+                要求(not 管理(op="protected") and 核对(a) == {"status": "revoked"}, "撤权后重启恢复了旧授权")
+                要求(model.count == 9, "绑定状态复查不应触发模型")
+            print("通过：重开 Codex 和 WebServer 后认回原绑定，撤权后再次重开未恢复授权")
         finally:
             model.shutdown()
             线程.join(3)

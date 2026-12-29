@@ -1618,6 +1618,42 @@ test("期限01 公开邀请核对原对话，限时与任务分别编辑，关�
   assert.equal(d.请求().length, 2);
 });
 
+test("接入02 批准前复核两项期限，永久绑定可重开和解绑，不发任务", async () => {
+  const d = 直选样本();
+  const shared = { ...公开设置, title: "临时测试", sessionShort: "babe1234", timeoutMinutes: 17,
+    targetAvailable: true, program: "codex", clientId: crypto.randomUUID() };
+  const pending = { ...shared, deadline: Date.now() + 240000, hasApplication: true, threadShort: "55555555",
+    comparison: "000123", publicView: crypto.randomUUID(), publicAction: crypto.randomUUID() };
+  const bound = { ...shared, callCount: 0, publicView: crypto.randomUUID(), publicAction: crypto.randomUUID() };
+  d.表.pending = [pending];
+  d.sessions = (op, body) => {
+    if (op !== "decide") return [400, {}];
+    d.表.pending = [];
+    d.表.bound = body.decision === "approve" ? [bound] : [];
+    return [200, { ok: true, status: d.表.bound.length ? "approved" : "revoked" }];
+  };
+  await 打开页({ 动态: d, 条目们: [] });
+  await 等待条件("document.body.innerText.includes('55555555')");
+  await 点首个待绑定标题();
+  await 点按钮("批准绑定");
+  await 核对直选弹窗("确认批准绑定", "17 分钟", "永久", "000123", "禁止动态提问");
+  await 外点关闭();
+  assert.deepEqual(d.请求(), []);
+  await 点首个待绑定标题();
+  await 点按钮("批准绑定");
+  await 点按钮("确认批准");
+  await 等待条件("document.querySelector('tr[data-binding-status=bound] button.wb-title-btn')");
+  await 求值("document.querySelector('tr[data-binding-status=bound] button.wb-title-btn').click()");
+  await 核对直选弹窗("绑定详情", "Codex", pending.clientId, "解除绑定");
+  await 点按钮("解除绑定");
+  await 点按钮("确认解绑");
+  await 等待条件("document.body.innerText.includes('已解除绑定')");
+  assert.deepEqual(d.请求(), [
+    ["sessions/decide", { actionId: pending.publicAction, decision: "approve" }],
+    ["sessions/decide", { actionId: bound.publicAction, decision: "revoke" }]
+  ]);
+});
+
 test("接入02 公开邀请可整行核对并取消或拒绝，外点、重开和旧码操作互不干扰", async () => {
   const d = 直选样本();
   const 行 = 待审 => ({ ...公开设置, title: "资料整理", sessionShort: "#aabb000011", deadline: Date.now() + 280000,

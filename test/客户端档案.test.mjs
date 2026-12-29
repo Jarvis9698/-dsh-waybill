@@ -4,6 +4,7 @@ import { 外部对话短号 } from "../lib/panel-targets.js";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { 创建身份入口 } from "../lib/client-identity.js";
+import { 创建提问保护 } from "../lib/panel-host.js";
 
 const 密钥 = () => generateKeyPairSync("ed25519");
 const 导出 = pair => pair.publicKey.export({ format: "der", type: "spki" }).toString("hex");
@@ -70,6 +71,154 @@ test("原生号与已核验的来源不符时不登记，拒绝后清除申请�
   assert.equal(api.申请程序(row.clientId, row.threadId), "codex");
   api.管理(owner, row.inviteId, "reject", row.requestId);
   assert.equal(db.prepare("SELECT thread_id FROM public_invites").get().thread_id, null);
+});
+
+function 待审批(t) {
+  const env = 场景(t);
+  const { api, record, owner, 开始, 证明, header } = env;
+  api.配对(owner, record);
+  assert.equal(JSON.parse(api.交换(证明(开始())).payload).status, "pending");
+  const [row] = api.列出(owner), 保护 = new Set();
+  function 恢复(服务) {
+    服务.恢复保护(rows => {
+      保护.clear();
+      for (const x of rows) 保护.add(x.target);
+    });
+  }
+  function 查(服务, h = header, key) {
+    const data = [...h];
+    data[5] = "check";
+    return JSON.parse(服务.交换(证明(开始(data, undefined, 服务), data, key)).payload);
+  }
+  return { ...env, row, 保护, 恢复, 查 };
+}
+
+test("身份02 批准必须持有完整同版快照、有效档案和保护，停用后仅可解绑", t => {
+  const { api, db, owner, row, 恢复, 查, 保护, config, header } = 待审批(t);
+  const approve = (r = row) => api.决定(owner, r, "approve", () => true);
+  assert.equal(approve(), null);
+  恢复(api);
+  assert.equal(api.决定({}, row, "approve", () => true), null);
+  assert.equal(api.决定(owner, row, "approve", () => false), null);
+  for (const field of Object.keys(row)) assert.equal(approve({ ...row, [field]: "changed" }), null, field);
+  db.exec("UPDATE verified_profiles SET active=0");
+  assert.equal(approve(), null);
+  db.exec("UPDATE verified_profiles SET active=1");
+  assert.equal(保护.size, 0);
+  assert.deepEqual(approve(), { status: "approved" });
+  assert.equal(approve(), null);
+  const [grant] = api.列出(owner);
+  assert.ok(grant.bindingId && !grant.threadId);
+  assert.equal(grant.callCount, 0);
+  assert.ok(保护.has(row.sessionId));
+  assert.equal(api.生成(owner, row), null);
+  const original = 查(api);
+  assert.deepEqual(original, { status: "approved", clientId: row.clientId, bindingId: grant.bindingId });
+  const 新 = 创建身份入口(config);
+  assert.equal(查(新).status, "unavailable", "恢复提问保护之前不能报告绑定可用");
+  assert.throws(() => 新.恢复保护(() => { throw new Error("保护中断"); }), /保护中断/);
+  assert.equal(查(新).status, "unavailable");
+  恢复(新);
+  assert.deepEqual(查(新), original);
+  const 错档 = [...header], key = 密钥();
+  错档[4] = 导出(key);
+  assert.equal(查(新, 错档, key).status, "unavailable");
+  db.exec("UPDATE paired_programs SET active=0");
+  assert.equal(新.关系有效(grant), false);
+  assert.equal(新.改期(owner, grant, { bindingUntil: null, timeoutMinutes: 42 }), null);
+  assert.deepEqual(新.决定(owner, grant, "revoke", () => true), { status: "revoked" });
+  assert.equal(保护.size, 0);
+  db.exec("UPDATE paired_programs SET active=1");
+  assert.deepEqual(查(新), { status: "revoked" });
+  assert.ok(新.生成(owner, row));
+  assert.deepEqual(查(新), { status: "revoked" });
+});
+
+test("期限01 已批准关系改期不换号，旧页、到期、时钟回拨均不能恢复旧权限", t => {
+  const { api, config, owner, row, 时间, 恢复, 查, 保护 } = 待审批(t);
+  恢复(api);
+  const end = 时间.now + 86400000;
+  assert.ok(api.决定(owner, row, "approve", () => true));
+  时间.now = row.deadline + 1;
+  const [grant] = api.列出(owner);
+  const 设置 = { bindingUntil: end, timeoutMinutes: 1 };
+  assert.equal(api.改期(owner, grant, 设置).status, "updated");
+  const [after] = api.列出(owner);
+  assert.equal(after.bindingId, grant.bindingId);
+  assert.equal(after.callCount, 0);
+  assert.equal(api.决定(owner, grant, "revoke", () => true), null);
+  assert.equal(api.改期(owner, grant, 设置), null);
+  时间.now = end;
+  assert.equal(api.关系有效(after), false);
+  assert.equal(api.改期(owner, after, { bindingUntil: null, timeoutMinutes: null }), null);
+  assert.equal(保护.size, 0);
+  时间.now -= 3600000;
+  const 新 = 创建身份入口(config);
+  恢复(新);
+  assert.deepEqual(查(新), { status: "expired" });
+  assert.deepEqual(新.列出(owner), []);
+  assert.ok(新.生成(owner, row));
+});
+
+test("身份02 批准或撤销写盘失败时，回执、占用和提问保护同时保留原状态", t => {
+  const { api, db, owner, row, 恢复, 查, 保护 } = 待审批(t);
+  恢复(api);
+  const 故障 = () => db.exec("CREATE TRIGGER fault BEFORE UPDATE OF binding_id,state ON public_invites BEGIN SELECT RAISE(ABORT,'fault'); END");
+  const 决定 = (r, d) => api.决定(owner, r, d, () => true);
+  故障();
+  assert.throws(() => 决定(row, "approve"), /fault/);
+  assert.equal(查(api).status, "pending");
+  assert.equal(保护.size, 0);
+  db.exec("DROP TRIGGER fault");
+  assert.ok(决定(row, "approve"));
+  const [grant] = api.列出(owner);
+  故障();
+  assert.throws(() => 决定(grant, "revoke"), /fault/);
+  assert.equal(查(api).status, "approved");
+  assert.ok(保护.has(row.sessionId));
+  assert.ok(api.占用().has(row.sessionId));
+});
+
+test("身份02 解绑与释放旧任务分别撤销各自的提问保护，热接管时不漏保", t => {
+  const { api, owner, row } = 待审批(t);
+  let guard;
+  const tools = {
+    guard(fn) { guard = fn; return () => { guard = undefined; }; },
+    checkGuards(exec) { return guard?.(exec); }
+  };
+  const ctx = { fiber: { state: 1 }, get: () => tools, on: () => () => {}, effect: fn => fn() };
+  const 库 = { 目录: "fixture", 库号: randomUUID() };
+  const ask = () => tools.checkGuards({ name: "ask_user_question",
+    agent: { session: { header: { id: row.sessionId, createdAt: row.createdAt } } } });
+  const first = 创建提问保护(ctx, 库);
+  first.恢复([]);
+  api.恢复保护(first.同步绑定);
+  assert.equal(ask(), undefined);
+  assert.ok(api.决定(owner, row, "approve", () => true));
+  assert.ok(ask());
+  first.关闭();
+  const second = 创建提问保护(ctx, 库);
+  second.恢复([]);
+  assert.ok(ask());
+  api.恢复保护(second.同步绑定);
+  second.占用(row.sessionId);
+  second.释放(row.sessionId);
+  assert.ok(ask());
+  second.占用(row.sessionId);
+  assert.ok(api.决定(owner, api.列出(owner)[0], "revoke", () => true));
+  assert.ok(ask());
+  second.释放(row.sessionId);
+  assert.equal(ask(), undefined);
+  second.关闭();
+  assert.equal(guard, undefined);
+});
+
+test("身份02 审批提交瞬间过期拒绝，不能重用同一页面", t => {
+  const { api, owner, row, 时间, 恢复, 查, 保护 } = 待审批(t);
+  恢复(api);
+  assert.equal(api.决定(owner, row, "approve", () => { 时间.now = row.deadline; return true; }), null);
+  assert.deepEqual(查(api), { status: "expired" });
+  assert.equal(保护.size, 0);
 });
 
 test("对话短号按不同来源延长，同一对话不因重复申请加长", () => {

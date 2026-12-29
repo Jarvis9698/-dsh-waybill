@@ -65,21 +65,47 @@ def 验证(codex, node, tmp):
             with 服务(codex, work, env) as call:
                 tid = call("thread/start", dict(cwd=str(work), modelProvider="local-fixture", sandbox="read-only",
                                                approvalPolicy="never"))["thread"]["id"]
-                call("turn/start", dict(threadId=tid, input=[dict(type="text", text=model.invite["instruction"])]))
-                要求(model.count == 2 and isinstance(model.output, list), "需要一次工具申请和一次回复")
-                replies = [json.loads(x["text"]) for x in model.output if x.get("text", "").startswith("{")]
-                要求(len(replies) == 1 and replies[0].get("status") == "pending", "未收到待审批结果")
-                要求("threadId" not in replies[0], "模型回执不应含原生对话号")
-                要求(提交(dict(replies[0], threadId=tid)) == {"verified": True}, "管理端与 Codex 核对不一致")
-                result = call("mcpServer/tool/call", dict(threadId=tid, server="waybill", tool="waybill_apply",
-                              arguments=dict(inviteId=model.invite["inviteId"])))
-                original = json.loads(result["content"][0]["text"])
-                要求(original.get("status") == "rejected" and model.count == 2, "原对话未能直接核对拒绝结果")
-                要求(提交({"status": original["status"]}) == {"empty": True}, "拒绝后再次产生申请或授权")
+                def 转发一次(invite):
+                    before = model.count
+                    model.invite, model.call_id, model.output = invite, None, None
+                    call("turn/start", dict(threadId=tid, input=[dict(type="text", text=invite["instruction"])]))
+                    要求(model.count == before + 2 and isinstance(model.output, list), "需要一次工具申请和一次回复")
+                    replies = [json.loads(x["text"]) for x in model.output if x.get("text", "").startswith("{")]
+                    要求(len(replies) == 1 and replies[0].get("status") == "pending", "未收到待审批结果")
+                    要求("threadId" not in replies[0], "模型回执不应含原生对话号")
+                    return replies[0]
+
+                def 核对(thread_id=tid):
+                    data = call("mcpServer/tool/call", dict(threadId=thread_id, server="waybill", tool="waybill_apply",
+                                arguments=dict(inviteId=model.invite["inviteId"])))
+                    return json.loads(data["content"][0]["text"])
+
+                first = 转发一次(model.invite)
+                要求(提交(dict(first, threadId=tid)) == {"verified": True}, "管理端与 Codex 核对不一致")
+                original = 核对()
+                要求(original == {"status": "rejected"} and model.count == 2, "原对话未能直接核对拒绝结果")
+                pending = 转发一次(提交(original))
+                要求(提交(pending) == {"approved": True}, "批准失败")
+                approved = 核对()
+                要求(approved["status"] == "approved" and set(approved) == {"status", "clientId", "bindingId"},
+                   "批准回执不符")
+                要求(提交(approved) == {"restored": True} and 核对() == approved, "重载后未认回原关系")
+                other = call("thread/start", dict(cwd=str(work), modelProvider="local-fixture", sandbox="read-only",
+                                                 approvalPolicy="never"))["thread"]["id"]
+                要求(other != tid and 核对(other) == {"status": "unavailable"} and 核对() == approved,
+                   "同进程的另一条对话不能认回原授权")
+                要求(提交(approved) == {"revoked": True}, "解绑失败")
+                revoked = 核对()
+                要求(revoked == {"status": "revoked"}, "解绑后仍有授权")
+                pending = 转发一次(提交(revoked))
+                要求(提交(pending) == {"expired": True}, "限时绑定未到期")
+                expired = 核对()
+                要求(expired == {"status": "expired"} and 提交(expired) == {"empty": True}, "过期授权仍可认回")
+                要求(model.count == 6, "三张邀请各申请和回复一次，核对状态不应再调用模型")
         finally:
             model.shutdown()
             thread.join(3)
-    print("通过：一次转发，首屏恢复原申请，取消与拒绝只生效一次，原对话复查拒绝结果，无新增模型调用")
+    print("通过：三张独立邀请各转发一次，拒绝、并发批准、改期、重载、跨对话隔离、提问保护、解绑和到期，复查未新增模型调用")
 
 
 if __name__ == "__main__":

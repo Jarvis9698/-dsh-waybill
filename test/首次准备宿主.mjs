@@ -263,7 +263,13 @@ async function 演练() {
         assert.match(总表.targetView, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
         delete 总表.targetView;
       }
-      if (待核对) {
+      if (待核对?.program && !待核对.hasApplication) {
+        const [row] = 总表.bound;
+        assert.ok(row.publicAction && row.publicView);
+        assert.notEqual(row.publicView, 待核对.publicView);
+        assert.deepEqual(总表, { ok: true, pending: [], bound: [{ ...待核对,
+          publicAction: row.publicAction, publicView: row.publicView }] });
+      } else if (待核对) {
         assert.equal(总表.pending.length, 1);
         const [row] = 总表.pending;
         assert.ok(row.publicAction && row.publicView);
@@ -574,6 +580,8 @@ async function 演练() {
         };
         const dismiss = (row, decision, post = 请求) =>
           post("sessions/dismiss", "POST", { actionId: row.publicAction, decision });
+        const decide = (row, decision, post = 请求) =>
+          post("sessions/decide", "POST", { actionId: row.publicAction, decision });
         const 改期 = (row, bindingUntil, timeoutMinutes, post = 请求) =>
           post("sessions/terms", "POST", { actionId: row.publicAction, bindingUntil, timeoutMinutes });
         const 来源 = (row, post = 请求) => post("sessions/source", "POST", { publicView: row.publicView });
@@ -630,6 +638,7 @@ async function 演练() {
         assert.ok(source.threadId === receipt.threadId && initial.threadShort === receipt.threadId.slice(-8));
         const [oldPage] = await overview(另一登录);
         assert.equal((await 改期(initial, end, null)).status, 200);
+        assert.equal((await decide(oldPage, "approve", 另一登录)).status, 409);
         assert.equal((await 改期(oldPage, null, 5, 另一登录)).status, 409);
         assert.equal((await 来源(initial)).status, 409);
         const [pending] = await overview();
@@ -668,10 +677,11 @@ async function 演练() {
         assert.equal((await inspect()).status, 409);
         const [offline] = await overview();
         assert.equal(offline.targetAvailable, false);
+        assert.equal((await decide(offline, "approve")).status, 409);
         assert.notEqual(offline.title, view.title);
         assert.notEqual(offline.publicView, again.publicView);
         const [other] = await overview(另一登录);
-        const decisions = await Promise.all([dismiss(offline, "reject"), dismiss(other, "reject", 另一登录)]);
+        const decisions = await Promise.all([dismiss((await overview())[0], "reject"), dismiss(other, "reject", 另一登录)]);
         assert.deepEqual(decisions.map(r => r.status).sort(), [200, 409]);
         assert.equal((await dismiss(offline, "reject")).status, 409);
         assert.equal((await dismiss(other, "reject", 另一登录)).status, 409);
@@ -681,6 +691,84 @@ async function 演练() {
         send({ verified: true });
         assert.deepEqual(await receive(), { status: "rejected" });
         assert.deepEqual(await overview(), []);
+        const second = await (await 邀请(await 选中())).json();
+        assert.ok(second.ok);
+        send(second);
+        const fresh = await receive();
+        const [ready] = await overview(), [also] = await overview(另一登录);
+        assert.equal(ready.clientId, receipt.clientId);
+        assert.equal(ready.comparison, fresh.comparison);
+        const ask = (id = 样本.live.id, createdAt = 样本.live.header.createdAt) => ctx.get("tools").checkGuards({
+          name: "ask_user_question", agent: { session: { header: { id, createdAt } } }
+        });
+        assert.equal(ask(), undefined);
+        assert.equal((await decide(ready, "approve", 另一登录)).status, 409);
+        const approvals = await Promise.all([decide(ready, "approve"), decide(also, "approve", 另一登录)]);
+        assert.deepEqual(approvals.map(r => r.status).sort(), [200, 409]);
+        assert.ok(ask());
+        assert.equal(ask("not-this-target"), undefined);
+        assert.equal(ask(样本.live.id, 样本.live.header.createdAt + 1), undefined);
+        const bound = async () => {
+          const data = await (await 请求("grants/overview", "POST")).json();
+          assert.deepEqual(data.pending, []);
+          assert.equal(data.bound.length, 1);
+          const [row] = data.bound;
+          assert.ok(row.targetAvailable);
+          assert.equal(row.callCount, 0);
+          assert.equal(row.clientId, receipt.clientId);
+          for (const k of ["inviteId", "bindingId", "threadId", "requestId", "sessionId"]) assert.ok(!(k in row));
+          return row;
+        };
+        const firstGrant = await bound();
+        assert.equal(firstGrant.bindingUntil, null);
+        const indicators = async () => (await (await 请求("grants/indicators", "POST")).json()).items;
+        const marks = await indicators();
+        assert.equal(marks.length, 1);
+        assert.ok(marks[0].expiresAt > Date.now() && marks[0].expiresAt <= Date.now() + 60000);
+        assert.deepEqual(Object.keys(marks[0]).sort(), ["expiresAt", "key"]);
+        assert.equal((await 改期(firstGrant, end, 12)).status, 200);
+        const updated = await bound();
+        assert.equal(updated.bindingUntil, end);
+        assert.equal(updated.timeoutMinutes, 12);
+        assert.equal((await decide(firstGrant, "revoke")).status, 409);
+        assert.equal((await (await 请求("sessions/list", "POST")).json()).items[0].blocked, "bound");
+        send({ approved: true });
+        const approved = await receive();
+        assert.equal(approved.status, "approved");
+        assert.equal(approved.clientId, ready.clientId);
+        await ce.edit(条目(), () => 声明.config);
+        await 复核(声明.config, 原);
+        assert.ok(ask());
+        await ce.edit(条目(), () => config);
+        await 复核(config, [...原, { id, name: 包名, config }], updated);
+        assert.ok(ask());
+        assert.equal((await decide(updated, "revoke")).status, 409);
+        send({ restored: true });
+        assert.deepEqual(await receive(), approved);
+        assert.equal((await decide(await bound(), "revoke")).status, 200);
+        assert.equal(ask(), undefined);
+        assert.deepEqual(await indicators(), []);
+        assert.deepEqual(await overview(), []);
+        send({ revoked: true });
+        assert.deepEqual(await receive(), { status: "revoked" });
+        assert.deepEqual(await overview(), []);
+        const timed = await (await 邀请(await 选中())).json();
+        send(timed);
+        const last = await receive();
+        const [lastRow] = await overview();
+        assert.equal(lastRow.comparison, last.comparison);
+        assert.equal((await decide(lastRow, "approve")).status, 200);
+        assert.ok(ask());
+        const third = await bound();
+        const limit = Date.now() + 1800;
+        assert.equal((await 改期(third, limit, null)).status, 200);
+        await 等到(() => !ask(), "限时授权到期后恢复提问");
+        assert.ok(Date.now() >= limit);
+        assert.deepEqual(await overview(), []);
+        assert.deepEqual(await indicators(), []);
+        assert.equal((await decide(third, "revoke")).status, 409);
+        send({ expired: true });
+        assert.deepEqual(await receive(), { status: "expired" });
         send({ empty: true });
       } finally { lines.close(); }
       return;

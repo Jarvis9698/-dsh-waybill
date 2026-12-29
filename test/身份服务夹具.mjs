@@ -9,7 +9,9 @@ import { 首次准备身份服务, 挂载身份服务 } from "../lib/identity-ho
 if (basename(process.argv[1]) !== "identity.mjs") throw new Error("限临时夹具");
 const cfg = JSON.parse(readFileSync("fixture-host.json", "utf8"));
 const owner = {}, installer = {};
+let 保护 = new Set();
 const 选项 = {
+  同步绑定: rows => { 保护 = new Set(rows.map(x => x.target)); },
   parent: realpathSync.native("."), storeId: cfg.storeId,
   核对安装: x => x === installer, 允许配对: x => x === installer, 核对管理: x => x === owner, 仍有效: () => true,
   核对目标: x => ["fixture", "fixture-b", "fixture-fork"].includes(x.sessionId) && x.createdAt === 1 && x.revision === 1
@@ -31,6 +33,10 @@ try {
     if (msg.op === "pair") out = install.提交(msg.record);
     else if (msg.op === "issue") out = api.生成(owner, { sessionId: msg.target ?? "fixture", createdAt: 1, revision: 1 });
     else if (msg.op === "view") out = api.管理(owner, msg.inviteId);
+    else if (msg.op === "approve" || msg.op === "revoke") {
+      const row = api.列出(owner).find(x => x.inviteId === msg.inviteId);
+      out = api.决定(owner, row, msg.op, () => true);
+    } else if (msg.op === "protected") out = 保护.has("fixture");
     else throw new Error("未知夹具操作");
     console.log(JSON.stringify(out));
   }

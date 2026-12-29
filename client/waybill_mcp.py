@@ -97,7 +97,11 @@ def 申请(params, 请求库, 取通道):
         if status == "pending" and r.get("clientId") == client and type(r.get("confirmBy")) is int:
             if r["confirmBy"] > 0 and re.fullmatch("[0-9]{6}", r["comparison"]):
                 return _答复("pending", clientId=client, comparison=r["comparison"], confirmBy=r["confirmBy"])
-        if status in ("cancelled", "expired", "rejected"):
+        if status == "approved" and r.get("clientId") == client:
+            ref = r.get("bindingId")
+            if isinstance(ref, str) and _对话.fullmatch(ref) and uuid.UUID(ref).version == 4:
+                return _答复("approved", clientId=client, bindingId=ref)
+        if status in ("cancelled", "expired", "rejected", "revoked"):
             return _答复(status)
         if status == "unavailable" and 命令["op"] == "apply":
             return _答复("unavailable")
