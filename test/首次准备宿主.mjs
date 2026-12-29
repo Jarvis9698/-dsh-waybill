@@ -40,6 +40,48 @@ const home = join(根, "模拟宿主"), dir = boot.resolveProfileDir("web", home
 const 清单 = join(dir, "package.json"), patchPath = join(dir, "cordis.patch.yml");
 const 包名 = "dsh-waybill", id = "waybill-panel", 包 = join(dir, "node_modules", 包名);
 const 声明 = { id, name: 包名, config: { mode: "panel" } };
+async function 安装演练(request, 库号, pin) {
+  const { 安装本机Codex } = await import(pathToFileURL(join(包, "lib/index.js")).href);
+  const local = dirname(request.package), home = join(local, "home"), config = join(home, "config.toml");
+  assert.match(local, /[\\/]waybill-ordinary-[a-z0-9_]+$/i);
+  assert.equal(request.package, join(local, "waybill-codex.pyz"));
+  const params = { 库号, python: request.python, 安装包: request.package, 摘要: request.digest,
+    用户环境: { LOCALAPPDATA: local, CODEX_HOME: home, USERPROFILE: home } };
+  const root = join(local, "Waybill-Codex");
+  const before = readFileSync(config);
+  const 允许 = existing => preview => {
+    assert.deepEqual(preview, { config, root, store: 库号, existing });
+    return true;
+  };
+  if (pin) {
+    await assert.rejects(安装本机Codex(ctx, { ...params, 摘要: "0".repeat(64), 本人确认: () => assert.fail() }));
+    assert.deepEqual(await 安装本机Codex(ctx, { ...params, 本人确认: () => false }), { cancelled: true });
+    assert.equal(existsSync(pin) || existsSync(root), false);
+    assert.deepEqual(readFileSync(config), before);
+  }
+  const result = await 安装本机Codex(ctx, { ...params, 本人确认: 允许(false) });
+  if (pin) {
+    const installed = readFileSync(config);
+    assert.deepEqual(await 安装本机Codex(ctx, { ...params, 本人确认: 允许(true) }), { installed: true, changed: false });
+    // 用隔离安装留下的公开登记复验嵌套安装和二次提交，绝不提供私钥。
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(join(root, "requests.sqlite"), { readOnly: true });
+    try {
+      const record = db.prepare("SELECT installation, service, program, public AS programKey FROM installation").get();
+      const 原安装 = 取宿主登记表(ctx).安装Codex;
+      await 原安装({ 库号, 核对许可: () => true, async 交付(描述, 提交) {
+        await assert.rejects(原安装({ 库号, 核对许可: () => true, 交付: () => assert.fail() }));
+        assert.equal(描述.service.service, record.service);
+        assert.equal(提交(record), true);
+        assert.equal(提交(record), false);
+      } });
+    } finally {
+      db.close();
+    }
+    assert.deepEqual(readFileSync(config), installed);
+  }
+  return result;
+}
 const profile = { name: "web", dir, home, patchPath, installAnchor: join(根, "app", "package.json"),
   overlayPaths: [], startedBundles: [包名] };
 const hook = registerHooks({ resolve(name, context, next) {
@@ -335,15 +377,10 @@ async function 演练() {
       const 结束 = once(process, "disconnect");
       const 配对 = once(process, "message");
       process.send(origin);
-      if ((await Promise.race([配对, 结束]))[0] === "pair") {
-        const { 安装Codex接入 } = await import(pathToFileURL(join(包, "lib/index.js")).href);
+      const [接入] = await Promise.race([配对, 结束]);
+      if (接入?.installer) {
         const { storeId } = ce.load().profile.patches.at(-1).config;
-        await 安装Codex接入(ctx, { 库号: storeId, 核对许可: () => true, async 交付(描述, 提交) {
-          const record = once(process, "message");
-          process.send(描述);
-          assert.equal(提交((await Promise.race([record, 结束]))[0]), true);
-        } });
-        process.send(true);
+        process.send(await 安装演练(接入.installer, storeId));
       }
       await 结束;
       const config = ce.load().profile.patches.at(-1).config;
@@ -600,14 +637,7 @@ async function 演练() {
         const 邀请 = (selection, post = 请求, terms = { bindingUntil: null, timeoutMinutes: null }) =>
           post("sessions/invite", "POST", { ...selection, ...terms });
         assert.equal((await 邀请(await 选中(请求, false))).status, 409);
-        await 安装Codex接入(ctx, { 库号: config.storeId, 核对许可: () => true, async 交付(描述, 提交) {
-          await assert.rejects(安装Codex接入(ctx, { ...预检, 核对许可: () => true }));
-          send(描述);
-          const record = await receive();
-          assert.equal(提交(record), true);
-          assert.equal(提交(record), false);
-          send(true);
-        } });
+        send(await 安装演练((await receive()).installer, config.storeId, pin));
         assert.ok(existsSync(pin));
         const 另一登录 = (path, method, body = {}) => fetch(origin + "/api/waybill/v1/" + path, {
           method, headers: { Origin: origin, "Sec-Fetch-Site": "same-origin", "X-Waybill-Panel": "1",

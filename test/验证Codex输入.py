@@ -62,8 +62,12 @@ def 服务(codex, work, env):
 
     def 收取():
         try:
-            for line in 子.stdout:
-                信箱.put(json.loads(line))
+            # 不持有 BufferedReader 的锁等待子进程继承的写端，避免退出时 close 永久阻塞。
+            pending = b""
+            while chunk := os.read(子.stdout.fileno(), 65536):
+                *lines, pending = (pending + chunk).split(b"\n")
+                for line in lines:
+                    信箱.put(json.loads(line))
         finally:
             信箱.put(None)
 
@@ -145,6 +149,7 @@ def 服务(codex, work, env):
         finally:
             线程.join(2)
             子.stdout.close()
+            要求(not 线程.is_alive(), "隔离 Codex 输出管道未关闭")
 
 
 def 验证(codex, root, port):

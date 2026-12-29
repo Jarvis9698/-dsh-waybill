@@ -266,7 +266,7 @@ def 单次(path, digest, params, control=None):
            {"SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA"}}
     data = json.dumps(dict(build=digest, protocol=2, params=params, watch=control is not None),
                       separators=(",", ":")).encode("ascii")
-    command = [sys.executable, "-I", "-B", str(path)]
+    command = [sys.executable, "-I", "-B", *(["-S"] if sys.flags.no_site else []), str(path)]
     options = dict(cwd=path.parent, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     timeout = 15 + (等待秒数(params) or 0)

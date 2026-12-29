@@ -12,16 +12,19 @@ import tomllib
 from zipfile import ZipFile, ZipInfo
 
 from waybill_entry import 根目录, 读取, 包路径, 清单, 选择, 单次, 文件检查, _唯一
-from waybill_identity import 准备程序
-from waybill_mcp import 原申请, 配对入口
 
 
-def 组包(src):
+def 组包(src, 依赖清单=None):
     """仅供受信构建阶段使用。各版本使用相同的固定入口契约。"""
     buf = io.BytesIO()
     with ZipFile(buf, "w") as out:
+        if 依赖清单 is not None:
+            out.writestr(ZipInfo("waybill_runtime.py"), 读取(src / "waybill_runtime.py", 2**20))
+            out.writestr(ZipInfo("runtime.json"), 依赖清单)
         for name in ("waybill_worker.py", "waybill_entry.py", "waybill_mcp.py", "waybill_identity.py", "it_master.py"):
             data = 读取(src / name, 2**20)
+            if name == "waybill_worker.py" and 依赖清单 is not None:
+                data = b"from waybill_runtime import activate\nactivate()\n" + data
             compile(data, name, "exec")
             out.writestr(ZipInfo("__main__.py" if name == "waybill_worker.py" else name), data)
     return buf.getvalue()
@@ -64,6 +67,8 @@ def _预检(path, digest):
 
 def 首次准备(root, cfg, 配对, data, expected):
     """调用者提供管理通道和已批准的包摘要。已有目录一律不重建。"""
+    from waybill_identity import 准备程序
+    from waybill_mcp import 原申请
     根目录(root.parent)
     if hashlib.sha256(data).hexdigest() != expected or len(data) > 2**20:
         raise ValueError("客户端与核准摘要不符")
@@ -96,6 +101,7 @@ def 切换版本(root, data, expected):
 
 
 def 更新端口(root, cfg):
+    from waybill_mcp import 配对入口
     选择(root)
     old = json.loads(读取(root / "endpoint.json", 2048), object_pairs_hook=_唯一)
     if (set(old) != {"port", "service"} or set(cfg) != {"port", "service"} or cfg["service"] != old["service"]
@@ -114,11 +120,18 @@ def Codex配置(root, original):
     entry = root / "waybill.py"
     if 读取(entry, 2**20) != 读取(Path(__file__).with_name("waybill_entry.py"), 2**20):
         raise ValueError("固定入口不匹配")
-    spec = dict(command=sys.executable, args=["-I", "-B", str(entry), "stdio"], enabled=True, required=False,
+    return 拟配置(entry, original)
+
+
+def 拟配置(entry, original, *, 独立=False):
+    args = ["-I", "-B"] + (["-S"] if 独立 else []) + [str(entry), "stdio"]
+    spec = dict(command=sys.executable, args=args, enabled=True, required=False,
                 tool_timeout_sec=28830)
     servers = tomllib.loads(original).get("mcp_servers", {})
+    if not isinstance(servers, dict):
+        raise ValueError("MCP 配置无效")
     if "waybill" in servers:
-        if servers["waybill"] != spec:
+        if json.dumps(servers["waybill"], sort_keys=True) != json.dumps(spec, sort_keys=True):
             raise ValueError("已有其他 Waybill 入口")
         return original
     lines = [f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in spec.items()]

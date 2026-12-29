@@ -1,6 +1,5 @@
 """独立临时 profile 从默认入口切换普通模式，安装一次，用隔离 Codex 提交至 DSH 管理接口核对。"""
 from contextlib import contextmanager
-import hashlib
 import json
 import re
 from pathlib import Path
@@ -15,14 +14,18 @@ repo = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(repo / "test"), str(repo / "client")]
 from 验证Codex输入 import 隔离环境, 服务, 要求
 from 验证Codex邀请 import 固定响应
-from waybill_install import 首次准备, 组包, Codex配置
+from waybill_build import 构建
 
 
 @contextmanager
 def 宿主(node, cwd):
     proc = subprocess.Popen([node, str(repo / "test/首次准备宿主.mjs"), "B-程序安装"], cwd=cwd,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
-    timer = threading.Timer(175, proc.kill)
+    # 含独立打包安装、取消、原版重试、两个 App Server 及 >90 秒真实等待。
+    def 到期():
+        print("隔离宿主整组测试超过 240 秒", file=sys.stderr, flush=True)
+        proc.kill()
+    timer = threading.Timer(240, 到期)
     timer.start()
     try:
         def 读取():
@@ -63,7 +66,7 @@ def 页面通道():
 
 def 核对等待退出(root, tid, other, binding, 提交):
     # 另起同一临时安装的 stdio，精确控制 MCP 取消和关闭，随后由原 Codex 续等。
-    proc = subprocess.Popen([sys.executable, "-I", "-B", str(root / "waybill.py"), "stdio"], cwd=root,
+    proc = subprocess.Popen([sys.executable, "-I", "-B", "-S", str(root / "waybill.py"), "stdio"], cwd=root,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             creationflags=subprocess.CREATE_NO_WINDOW)
     timer = threading.Timer(15, proc.kill)
@@ -104,13 +107,51 @@ def 核对等待退出(root, tid, other, binding, 提交):
 
 
 def 验证(codex, node, tmp):
-    root, home, work = tmp / "installer", tmp / "home", tmp / "empty"
+    root, home, work = tmp / "Waybill-Codex", tmp / "home", tmp / "empty"
     home.mkdir()
     work.mkdir()
-    data = 组包(repo / "client")
+    data, manifest = 构建()
+    package = tmp / "waybill-codex.pyz"
+    package.write_bytes(data)
     页面 = node == "--browser"
     with (页面通道() if 页面 else 宿主(node, tmp)) as (读取, 提交), ThreadingHTTPServer(("127.0.0.1", 0), 固定响应) as model:
-        首次准备(root, 读取(), 提交, data, hashlib.sha256(data).hexdigest())
+        env = 隔离环境(home, model.server_port)
+        path = home / "config.toml"
+        before = path.read_bytes()
+        request = dict(python=str(Path(sys.executable).resolve()), package=str(package), digest=manifest["sha256"])
+        def install():
+            要求(提交(dict(installer=request)) == {"installed": True, "changed": True}, "自动安装失败")
+        thread = threading.Thread(target=model.serve_forever, daemon=True)
+        thread.start()
+        if 页面:
+            install()
+        else:
+            with 服务(codex, work, env) as live:
+                old = live("thread/start", dict(cwd=str(work), modelProvider="local-fixture", sandbox="read-only",
+                                                 approvalPolicy="never"))["thread"]["id"]
+                def 已发现():
+                    items = live("mcpServerStatus/list", dict(threadId=old))["data"]
+                    return any(s["name"] == "waybill" and "waybill_list" in s["tools"] for s in items)
+                要求(not 已发现(), "空环境已有客户端")
+                install()
+                listed = 已发现()
+                def 试用():
+                    return live("mcpServer/tool/call", dict(threadId=old, server="waybill", tool="waybill_list", arguments={}))
+                refreshed = False
+                try:
+                    reply = 试用()
+                except RuntimeError as exc:
+                    if str(exc) != "宿主拒绝 mcpServer/tool/call":
+                        raise
+                    # 仅限未绑定的只读清单。业务调用不能用刷新后重试替代原号核对。
+                    live("config/mcpServer/reload", {})
+                    refreshed = True
+                    要求(已发现(), "已启动的 Codex 未识别工具")
+                    reply = 试用()
+                要求(json.loads(reply["content"][0]["text"]) == dict(status="ok", items=[], next=None),
+                   "安装前已打开的对话无法调用新入口")
+                print("通过：已打开的对话，自动列出", listed, "调用前需要刷新", refreshed, flush=True)
+        要求((root / "config.before").read_bytes() == before and path.read_bytes().startswith(before), "未保留配置")
         if 页面:
             # 仅接收页面内存剪贴板的全文，宿主不得另外提供邀请号或替换指令。
             text = 提交({"ready": True})
@@ -120,11 +161,6 @@ def 验证(codex, node, tmp):
         else:
             model.invite = 读取()
         model.count, model.call_id, model.output = 0, None, None
-        env = 隔离环境(home, model.server_port)
-        path = home / "config.toml"
-        path.write_text(Codex配置(root, path.read_text(encoding="utf-8")), encoding="utf-8")
-        thread = threading.Thread(target=model.serve_forever, daemon=True)
-        thread.start()
         try:
             with 服务(codex, work, env) as call:
                 tid = call("thread/start", dict(cwd=str(work), modelProvider="local-fixture", sandbox="read-only",
@@ -148,7 +184,7 @@ def 验证(codex, node, tmp):
                     data = call("mcpServer/tool/call", dict(threadId=thread_id, server="waybill",
                                 tool="waybill_list", arguments={}))
                     result = json.loads(data["content"][0]["text"])
-                    要求(result["status"] == "ok" and result["next"] is None, "当前对话列表不可核实")
+                    要求(result["status"] == "ok" and result["next"] is None, "当前对话列表不可核实 " + result["status"])
                     return result["items"]
 
                 def 单次(tool="waybill_send", who=tid, text="只接收一次。\n第二行", key="demo-1", seconds=None, **options):

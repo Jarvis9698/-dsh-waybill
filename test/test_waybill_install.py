@@ -14,6 +14,7 @@ src = Path(__file__).resolve().parents[1] / "client"
 sys.path.insert(0, str(src))
 import waybill_entry as entry
 import waybill_install as install
+from waybill_mcp import 原申请
 import waybill_identity as ids
 from cryptography.exceptions import InvalidSignature
 
@@ -114,7 +115,7 @@ class 入口(unittest.TestCase):
         db = sqlite3.connect(self.root / "requests.sqlite")
         self.addCleanup(db.close)
         ids.准备程序(db, cfg["service"], "codex")
-        install.原申请(db)
+        原申请(db)
         import waybill_worker
         for msg in (None, dict(protocol=1), dict(protocol=2, service=cfg["service"]["service"], signature="00"*64)):
             with patch("http.client.HTTPConnection") as http:

@@ -792,8 +792,9 @@ async function 页面申请(宿主, env) {
     return (await Promise.race([reply, once(宿主, "exit")]))[0];
   }
   try {
-    const record = await 对话(await 安装("pair"));
-    assert.deepEqual(await 对话(await 安装(record)), { ready: true });
+    const request = JSON.parse((await input.next()).value);
+    assert.ok(request.installer);
+    assert.deepEqual(await 对话(await 安装(request)), { ready: true });
     await 点按钮("刷新");
     await 等待条件("document.querySelector('.wb-empty .wb-primary:enabled')");
     await 点按钮("＋ 新增绑定");
