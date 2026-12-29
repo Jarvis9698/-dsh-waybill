@@ -87,7 +87,7 @@ function 备仓库(选项 = {}) {
   const r = 跑构建(["--mode", "preview", "--rc", String(rc), "--out", 预览目录], { 项目 });
   assert.equal(r.状态, 0, "预览构建应成功：" + r.输出);
   const 预览摘要 = sha256(readFileSync(join(预览目录, "manifest.json")));
-  if (选项.标签 !== false) g("tag", "-a", "v0.7.0-rc." + rc, "-m", "候选标签 rc" + rc);
+  if (选项.标签 !== false) g("tag", "-a", "v0.8.0-rc." + rc, "-m", "候选标签 rc" + rc);
   return { 根, 项目, g, head, 预览目录, 预览摘要, rc };
 }
 const 模板缓存 = new Map();
@@ -216,7 +216,7 @@ test("接入01 临时仓库配套客户端从预览到候选仍核对受审源�
   const preview = 跑构建(["--rc", "1", "--out", out, "--codex", pyz], { 项目 });
   assert.equal(preview.状态, 0, preview.输出);
   const 仓 = { 根, head, rc: 1, 预览摘要: sha256(readFileSync(join(out, "manifest.json"))) };
-  g("tag", "-a", "v0.7.0-rc.1", "-m", "fixture");
+  g("tag", "-a", "v0.8.0-rc.1", "-m", "fixture");
   const next = 候选参(仓);
   const result = 跑构建([...next.args, "--codex", pyz], { 项目 });
   assert.equal(result.状态, 0, result.输出);
@@ -237,13 +237,13 @@ test("B1 临时仓库：preview → 注释标签 → candidate 成功；格式 3
   assert.equal(仓.g("for-each-ref"), 引用前, "候选构建不得创建/移动/删除任何引用");
   assert.equal(仓.g("rev-parse", "HEAD").trim(), 仓.head, "候选构建不得改变 HEAD");
   assert.equal(仓.g("status", "--porcelain").trim(), "", "候选构建不得改动工作区");
-  assert.deepEqual(readdirSync(out).sort(), ["dsh-waybill-0.7.0-rc.1.tgz", "dsh-waybill-0.7.0.tgz", "manifest.json"]);
+  assert.deepEqual(readdirSync(out).sort(), ["dsh-waybill-0.8.0-rc.1.tgz", "dsh-waybill-0.8.0.tgz", "manifest.json"]);
   const m = 读清单(out);
   const 预览m = 读清单(仓.模板.预览目录);
   assert.equal(m.manifestFormat, 3);
   assert.equal(m.mode, "candidate");
   assert.equal(m.eligibleForTrial, true);
-  assert.equal(m.baseVersion, "0.7.0");
+  assert.equal(m.baseVersion, "0.8.0");
   assert.equal(m.rc, 1);
   assert.deepEqual(m.git, { head: 仓.head, dirty: false });
   assert.match(m.node, /^v\d+\./);
@@ -253,12 +253,12 @@ test("B1 临时仓库：preview → 注释标签 → candidate 成功；格式 3
   for (const k of ["git", "node", "npm", "baseVersion", "rc", "client", "inputs", "packages", "differences"]) {
     assert.deepEqual(m[k], 预览m[k], "候选与同一输入的预览清单字段应一致：" + k);
   }
-  const 标签对象 = 仓.g("rev-parse", "refs/tags/v0.7.0-rc.1").trim();
+  const 标签对象 = 仓.g("rev-parse", "refs/tags/v0.8.0-rc.1").trim();
   assert.deepEqual(m.candidate, {
-    tag: "v0.7.0-rc.1",
+    tag: "v0.8.0-rc.1",
     tagObject: 标签对象,
     previewSha256: 仓.预览摘要,
-    trialFile: "dsh-waybill-0.7.0-rc.1.tgz",
+    trialFile: "dsh-waybill-0.8.0-rc.1.tgz",
   });
   assert.equal(m.candidate.trialFile, m.packages.find((q) => q.role === "trial").file, "trialFile 只能指向 trial 包");
   assert.equal(m.packages[0].role, "trial");
@@ -372,7 +372,7 @@ test("C2 Git 来源负例：HEAD 不符 / 脏（未暂存、已暂存、未跟�
   }
   {
     const 仓 = 复制仓(模板仓(1), "c2-notag");
-    仓.g("tag", "-d", "v0.7.0-rc.1");
+    仓.g("tag", "-d", "v0.8.0-rc.1");
     const { args, out } = 候选参(仓);
     const r = 跑构建(args, { 项目: 仓.项目 });
     assert.notEqual(r.状态, 0);
@@ -381,8 +381,8 @@ test("C2 Git 来源负例：HEAD 不符 / 脏（未暂存、已暂存、未跟�
   }
   {
     const 仓 = 复制仓(模板仓(1), "c2-branch");
-    仓.g("tag", "-d", "v0.7.0-rc.1");
-    仓.g("branch", "v0.7.0-rc.1");
+    仓.g("tag", "-d", "v0.8.0-rc.1");
+    仓.g("branch", "v0.8.0-rc.1");
     const { args, out } = 候选参(仓);
     const r = 跑构建(args, { 项目: 仓.项目 });
     assert.notEqual(r.状态, 0);
@@ -392,8 +392,8 @@ test("C2 Git 来源负例：HEAD 不符 / 脏（未暂存、已暂存、未跟�
   }
   {
     const 仓 = 复制仓(模板仓(1), "c2-light");
-    仓.g("tag", "-d", "v0.7.0-rc.1");
-    仓.g("tag", "v0.7.0-rc.1", "HEAD");
+    仓.g("tag", "-d", "v0.8.0-rc.1");
+    仓.g("tag", "v0.8.0-rc.1", "HEAD");
     const { args, out } = 候选参(仓);
     const r = 跑构建(args, { 项目: 仓.项目 });
     assert.notEqual(r.状态, 0);
@@ -412,9 +412,9 @@ test("C2 Git 来源负例：HEAD 不符 / 脏（未暂存、已暂存、未跟�
   }
   {
     const 仓 = 复制仓(模板仓(1), "c2-nest");
-    仓.g("tag", "-d", "v0.7.0-rc.1");
+    仓.g("tag", "-d", "v0.8.0-rc.1");
     仓.g("tag", "-a", "inner", "-m", "inner");
-    仓.g("tag", "-a", "v0.7.0-rc.1", "inner", "-m", "nested");
+    仓.g("tag", "-a", "v0.8.0-rc.1", "inner", "-m", "nested");
     const { args, out } = 候选参(仓);
     const r = 跑构建(args, { 项目: 仓.项目 });
     assert.notEqual(r.状态, 0);
@@ -423,11 +423,11 @@ test("C2 Git 来源负例：HEAD 不符 / 脏（未暂存、已暂存、未跟�
   }
   {
     const 仓 = 复制仓(模板仓(1), "c2-name");
-    仓.g("tag", "-d", "v0.7.0-rc.1");
-    仓.g("tag", "-a", "v0.7.0-rc.9", "-m", "x");
-    const oid = 仓.g("rev-parse", "refs/tags/v0.7.0-rc.9").trim();
-    仓.g("tag", "-d", "v0.7.0-rc.9");
-    仓.g("update-ref", "refs/tags/v0.7.0-rc.1", oid);
+    仓.g("tag", "-d", "v0.8.0-rc.1");
+    仓.g("tag", "-a", "v0.8.0-rc.9", "-m", "x");
+    const oid = 仓.g("rev-parse", "refs/tags/v0.8.0-rc.9").trim();
+    仓.g("tag", "-d", "v0.8.0-rc.9");
+    仓.g("update-ref", "refs/tags/v0.8.0-rc.1", oid);
     const { args, out } = 候选参(仓);
     const r = 跑构建(args, { 项目: 仓.项目 });
     assert.notEqual(r.状态, 0);
@@ -464,12 +464,12 @@ test("D1 错误预览摘要 / 不同 RC / 不同提交 / 客户端改变 / 工�
     const { args, out } = 候选参(仓, { rc: 2 });
     const r = 跑构建(args, { 项目: 仓.项目 });
     assert.notEqual(r.状态, 0);
-    assert.match(r.输出, /候选标签缺失.*v0\.7\.0-rc\.2/);
+    assert.match(r.输出, /候选标签缺失.*v0\.8\.0-rc\.2/);
     assert.equal(existsSync(out), false);
   }
   {
     const 仓 = 复制仓(模板仓(1), "d1-rc2");
-    仓.g("tag", "-a", "v0.7.0-rc.2", "-m", "rc2");
+    仓.g("tag", "-a", "v0.8.0-rc.2", "-m", "rc2");
     const { args, out } = 候选参(仓, { rc: 2 });
     const r = 跑构建(args, { 项目: 仓.项目 });
     assert.notEqual(r.状态, 0);
@@ -482,8 +482,8 @@ test("D1 错误预览摘要 / 不同 RC / 不同提交 / 客户端改变 / 工�
     仓.g("add", "notes.md");
     仓.g("commit", "-qm", "second");
     const 新头 = 仓.g("rev-parse", "HEAD").trim();
-    仓.g("tag", "-d", "v0.7.0-rc.1");
-    仓.g("tag", "-a", "v0.7.0-rc.1", "-m", "moved");
+    仓.g("tag", "-d", "v0.8.0-rc.1");
+    仓.g("tag", "-a", "v0.8.0-rc.1", "-m", "moved");
     const { args, out } = 候选参(仓, { commit: 新头, 摘要: 仓.预览摘要 });
     const r = 跑构建(args, { 项目: 仓.项目 });
     assert.notEqual(r.状态, 0);
@@ -496,8 +496,8 @@ test("D1 错误预览摘要 / 不同 RC / 不同提交 / 客户端改变 / 工�
     仓.g("add", "client/it_master.py");
     仓.g("commit", "-qm", "client change");
     const 新头 = 仓.g("rev-parse", "HEAD").trim();
-    仓.g("tag", "-d", "v0.7.0-rc.1");
-    仓.g("tag", "-a", "v0.7.0-rc.1", "-m", "moved");
+    仓.g("tag", "-d", "v0.8.0-rc.1");
+    仓.g("tag", "-a", "v0.8.0-rc.1", "-m", "moved");
     const { args, out } = 候选参(仓, { commit: 新头, 摘要: 仓.预览摘要 });
     const r = 跑构建(args, { 项目: 仓.项目 });
     assert.notEqual(r.状态, 0);
@@ -563,7 +563,7 @@ test("E1 构建期间 HEAD / 标签 / 输入发生变化 → 提交清单前来�
       'import { execFileSync } from "node:child_process";',
       'import { existsSync, writeFileSync } from "node:fs";',
       'if (r.status === 0 && !existsSync(process.env.WB_MARK)) {',
-      '  execFileSync("git", ["-C", process.env.WB_PROJECT, "tag", "-d", "v0.7.0-rc.1"], { encoding: "utf8" });',
+      '  execFileSync("git", ["-C", process.env.WB_PROJECT, "tag", "-d", "v0.8.0-rc.1"], { encoding: "utf8" });',
       '  writeFileSync(process.env.WB_MARK, "hit");',
       '}',
     ]);
@@ -581,8 +581,8 @@ test("E1 构建期间 HEAD / 标签 / 输入发生变化 → 提交清单前来�
       'import { execFileSync } from "node:child_process";',
       'import { existsSync, writeFileSync } from "node:fs";',
       'if (r.status === 0 && !existsSync(process.env.WB_MARK)) {',
-      '  execFileSync("git", ["-C", process.env.WB_PROJECT, "tag", "-d", "v0.7.0-rc.1"], { encoding: "utf8" });',
-      '  execFileSync("git", ["-C", process.env.WB_PROJECT, "tag", "-a", "v0.7.0-rc.1", "-m", "replaced"], { encoding: "utf8" });',
+      '  execFileSync("git", ["-C", process.env.WB_PROJECT, "tag", "-d", "v0.8.0-rc.1"], { encoding: "utf8" });',
+      '  execFileSync("git", ["-C", process.env.WB_PROJECT, "tag", "-a", "v0.8.0-rc.1", "-m", "replaced"], { encoding: "utf8" });',
       '  writeFileSync(process.env.WB_MARK, "hit");',
       '}',
     ]);
@@ -619,7 +619,7 @@ test("E2 输出包 / 清单被其他程序替换 → 失败并保护现场；构
     const 预载 = 建预载(仓.根, "hook-tgz.mjs", [
       'fs.writeFileSync = function (p, ...a) {',
       '  const r = 原写.call(this, p, ...a);',
-      '  if (String(p).endsWith("dsh-waybill-0.7.0-rc.1.tgz") && !globalThis.__h) {',
+      '  if (String(p).endsWith("dsh-waybill-0.8.0-rc.1.tgz") && !globalThis.__h) {',
       '    globalThis.__h = true;',
       '    原写(join(dirname(String(p)), "foreign.txt"), "FOREIGN KEEP\\n", { flag: "wx" });',
       '    原写(String(p), "FOREIGN OVERWRITE\\n");',
@@ -631,7 +631,7 @@ test("E2 输出包 / 清单被其他程序替换 → 失败并保护现场；构
     const r = 跑构建(args, { 项目: 仓.项目, 预载 });
     assert.notEqual(r.状态, 0);
     assert.equal(existsSync(join(out, "manifest.json")), false, "不得生成成功清单");
-    assert.equal(readFileSync(join(out, "dsh-waybill-0.7.0-rc.1.tgz"), "utf8"), "FOREIGN OVERWRITE\n", "外部替换内容必须保留");
+    assert.equal(readFileSync(join(out, "dsh-waybill-0.8.0-rc.1.tgz"), "utf8"), "FOREIGN OVERWRITE\n", "外部替换内容必须保留");
     assert.equal(readFileSync(join(out, "foreign.txt"), "utf8"), "FOREIGN KEEP\n", "外来文件不得被删");
   }
   {
@@ -651,8 +651,8 @@ test("E2 输出包 / 清单被其他程序替换 → 失败并保护现场；构
     assert.notEqual(r.状态, 0);
     assert.match(r.输出, /身份异常|归属无法确认/);
     assert.equal(readFileSync(join(out, "manifest.json"), "utf8"), "FOREIGN-MANIFEST\n", "外部清单原样保留");
-    assert.equal(existsSync(join(out, "dsh-waybill-0.7.0-rc.1.tgz")), true);
-    assert.equal(existsSync(join(out, "dsh-waybill-0.7.0.tgz")), true);
+    assert.equal(existsSync(join(out, "dsh-waybill-0.8.0-rc.1.tgz")), true);
+    assert.equal(existsSync(join(out, "dsh-waybill-0.8.0.tgz")), true);
   }
   {
     const 仓 = 复制仓(模板仓(1), "e2-existing");
@@ -677,7 +677,7 @@ test("E3 输出提交前后来源变化（临时清单写好之后 / manifest �
       '  const r = 原写.call(this, p, ...a);',
       '  if (String(p).includes(".manifest-") && String(p).endsWith(".tmp") && !globalThis.__h) {',
       '    globalThis.__h = true;',
-      '    execFileSync("git", ["-C", process.env.WB_PROJECT, "tag", "-d", "v0.7.0-rc.1"], { encoding: "utf8" });',
+      '    execFileSync("git", ["-C", process.env.WB_PROJECT, "tag", "-d", "v0.8.0-rc.1"], { encoding: "utf8" });',
       '    原写(process.env.WB_MARK, "hit");',
       '  }',
       '  return r;',
@@ -701,8 +701,8 @@ test("E3 输出提交前后来源变化（临时清单写好之后 / manifest �
       '  const r = 原链.call(this, from, to, ...a);',
       '  if (String(to).endsWith("manifest.json") && !globalThis.__h) {',
       '    globalThis.__h = true;',
-      '    execFileSync("git", ["-C", process.env.WB_PROJECT, "tag", "-d", "v0.7.0-rc.1"], { encoding: "utf8" });',
-      '    execFileSync("git", ["-C", process.env.WB_PROJECT, "tag", "-a", "v0.7.0-rc.1", "-m", "replaced-late"], { encoding: "utf8" });',
+      '    execFileSync("git", ["-C", process.env.WB_PROJECT, "tag", "-d", "v0.8.0-rc.1"], { encoding: "utf8" });',
+      '    execFileSync("git", ["-C", process.env.WB_PROJECT, "tag", "-a", "v0.8.0-rc.1", "-m", "replaced-late"], { encoding: "utf8" });',
       '    原写(process.env.WB_MARK, "hit");',
       '  }',
       '  return r;',
@@ -724,12 +724,12 @@ test("E3 输出提交前后来源变化（临时清单写好之后 / manifest �
 test("C3 精确标签引用校验：仅在 refs/tags/refs/tags/<名> 伪造引用时（rev-parse 可展开）必须拒绝；packed refs 正常标签仍可构建", () => {
   {
     const 仓 = 复制仓(模板仓(1), "c3-forge");
-    const 合法OID = 仓.g("rev-parse", "refs/tags/v0.7.0-rc.1").trim();
-    仓.g("update-ref", "refs/tags/refs/tags/v0.7.0-rc.1", 合法OID);
-    仓.g("update-ref", "-d", "refs/tags/v0.7.0-rc.1");
-    const 存 = spawnSync("git", ["-C", 仓.项目, "--no-optional-locks", "show-ref", "--verify", "--quiet", "refs/tags/v0.7.0-rc.1"], { env: 测试环境(), encoding: "utf8" });
+    const 合法OID = 仓.g("rev-parse", "refs/tags/v0.8.0-rc.1").trim();
+    仓.g("update-ref", "refs/tags/refs/tags/v0.8.0-rc.1", 合法OID);
+    仓.g("update-ref", "-d", "refs/tags/v0.8.0-rc.1");
+    const 存 = spawnSync("git", ["-C", 仓.项目, "--no-optional-locks", "show-ref", "--verify", "--quiet", "refs/tags/v0.8.0-rc.1"], { env: 测试环境(), encoding: "utf8" });
     assert.notEqual(存.status, 0, "伪造后正确完整引用应不存在（show-ref --verify 精确校验）");
-    const 展 = spawnSync("git", ["-C", 仓.项目, "--no-optional-locks", "rev-parse", "--verify", "--quiet", "refs/tags/v0.7.0-rc.1"], { env: 测试环境(), encoding: "utf8" });
+    const 展 = spawnSync("git", ["-C", 仓.项目, "--no-optional-locks", "rev-parse", "--verify", "--quiet", "refs/tags/v0.8.0-rc.1"], { env: 测试环境(), encoding: "utf8" });
     assert.equal(展.status, 0, "复现前提：rev-parse 会经自动引用展开找到伪造引用");
     for (const 打包 of [false, true]) {
       if (打包) 仓.g("pack-refs", "--all");
@@ -744,7 +744,7 @@ test("C3 精确标签引用校验：仅在 refs/tags/refs/tags/<名> 伪造引�
   {
     const 仓 = 复制仓(模板仓(1), "c3-packed");
     仓.g("pack-refs", "--all");
-    assert.equal(仓.g("show-ref", "--verify", "--hash", "refs/tags/v0.7.0-rc.1").trim().length >= 40 ? "ok" : "bad", "ok");
+    assert.equal(仓.g("show-ref", "--verify", "--hash", "refs/tags/v0.8.0-rc.1").trim().length >= 40 ? "ok" : "bad", "ok");
     const { args, out } = 候选参(仓);
     const r = 跑构建(args, { 项目: 仓.项目 });
     assert.equal(r.状态, 0, "packed refs 下的合法注释标签不应被误拒：" + r.输出);
@@ -752,7 +752,7 @@ test("C3 精确标签引用校验：仅在 refs/tags/refs/tags/<名> 伪造引�
     assert.equal(m.manifestFormat, 3);
     assert.equal(m.mode, "candidate");
     assert.equal(m.eligibleForTrial, true);
-    assert.equal(m.candidate.tagObject, 仓.g("rev-parse", "refs/tags/v0.7.0-rc.1").trim());
+    assert.equal(m.candidate.tagObject, 仓.g("rev-parse", "refs/tags/v0.8.0-rc.1").trim());
   }
 });
 
@@ -775,10 +775,10 @@ test("E4 候选阶段 C（最终 Git 来源复核）期间交付物被替换或�
     '      原写(process.env.WB_MARK, "hit:" + __顶层次);',
     '      const out = process.env.WB_OUT;',
     '      const 场 = process.env.WB_SCEN;',
-    '      if (场 === "A") { fs.renameSync(join(out, "dsh-waybill-0.7.0-rc.1.tgz"), join(out, "moved-away.tgz")); 原写(join(out, "dsh-waybill-0.7.0-rc.1.tgz"), "OTHER", { flag: "wx" }); }',
-    '      if (场 === "B") { fs.renameSync(join(out, "dsh-waybill-0.7.0.tgz"), join(out, "moved-away.tgz")); 原写(join(out, "dsh-waybill-0.7.0.tgz"), "OTHER", { flag: "wx" }); }',
+    '      if (场 === "A") { fs.renameSync(join(out, "dsh-waybill-0.8.0-rc.1.tgz"), join(out, "moved-away.tgz")); 原写(join(out, "dsh-waybill-0.8.0-rc.1.tgz"), "OTHER", { flag: "wx" }); }',
+    '      if (场 === "B") { fs.renameSync(join(out, "dsh-waybill-0.8.0.tgz"), join(out, "moved-away.tgz")); 原写(join(out, "dsh-waybill-0.8.0.tgz"), "OTHER", { flag: "wx" }); }',
     '      if (场 === "C") { fs.renameSync(join(out, "manifest.json"), join(out, "moved-away-manifest")); 原写(join(out, "manifest.json"), "OTHER", { flag: "wx" }); }',
-    '      if (场 === "D") { 原写(join(out, "dsh-waybill-0.7.0-rc.1.tgz"), "OTHER-INPLACE\\n"); }',
+    '      if (场 === "D") { 原写(join(out, "dsh-waybill-0.8.0-rc.1.tgz"), "OTHER-INPLACE\\n"); }',
     '    }',
     '  }',
     '  return 原spawn.call(this, cmd, args, opts);',
@@ -795,7 +795,7 @@ test("E4 候选阶段 C（最终 Git 来源复核）期间交付物被替换或�
     assert.ok(!r.输出.includes("双版本离线构建完成"), "失败时不得打印成功结论");
     assert.match(r.输出, /最终输出文件已被替换|内容被改动/);
     assert.equal(existsSync(join(out, "manifest.json")), false, "自己的清单必须被安全撤销");
-    assert.equal(readFileSync(join(out, "dsh-waybill-0.7.0-rc.1.tgz"), "utf8"), "OTHER", "外来对象必须原样保留");
+    assert.equal(readFileSync(join(out, "dsh-waybill-0.8.0-rc.1.tgz"), "utf8"), "OTHER", "外来对象必须原样保留");
     assert.ok(readFileSync(join(out, "moved-away.tgz")).length > 10000, "被搬走的原包保留");
   }
   // B：正式 tgz 被替换
@@ -809,7 +809,7 @@ test("E4 候选阶段 C（最终 Git 来源复核）期间交付物被替换或�
     assert.ok(!r.输出.includes("双版本离线构建完成"));
     assert.match(r.输出, /最终输出文件已被替换|内容被改动/);
     assert.equal(existsSync(join(out, "manifest.json")), false);
-    assert.equal(readFileSync(join(out, "dsh-waybill-0.7.0.tgz"), "utf8"), "OTHER");
+    assert.equal(readFileSync(join(out, "dsh-waybill-0.8.0.tgz"), "utf8"), "OTHER");
     assert.ok(readFileSync(join(out, "moved-away.tgz")).length > 10000);
   }
   // C：manifest.json 被替换 → 归属无法确认 → 保留外来清单与全部现场
@@ -823,8 +823,8 @@ test("E4 候选阶段 C（最终 Git 来源复核）期间交付物被替换或�
     assert.ok(!r.输出.includes("双版本离线构建完成"));
     assert.match(r.输出, /身份异常|已被替换|无法安全撤销|保留/);
     assert.equal(readFileSync(join(out, "manifest.json"), "utf8"), "OTHER", "外来清单原样保留");
-    assert.equal(existsSync(join(out, "dsh-waybill-0.7.0-rc.1.tgz")), true, "不能盲删两个包");
-    assert.equal(existsSync(join(out, "dsh-waybill-0.7.0.tgz")), true);
+    assert.equal(existsSync(join(out, "dsh-waybill-0.8.0-rc.1.tgz")), true, "不能盲删两个包");
+    assert.equal(existsSync(join(out, "dsh-waybill-0.8.0.tgz")), true);
     assert.equal(existsSync(join(out, "moved-away-manifest")), true);
   }
   // D：试用 tgz 被原地改写（保留文件身份）
@@ -838,7 +838,7 @@ test("E4 候选阶段 C（最终 Git 来源复核）期间交付物被替换或�
     assert.ok(!r.输出.includes("双版本离线构建完成"));
     assert.match(r.输出, /内容被改动/);
     assert.equal(existsSync(join(out, "manifest.json")), false, "清单可安全撤销时必须撤销");
-    assert.equal(readFileSync(join(out, "dsh-waybill-0.7.0-rc.1.tgz"), "utf8"), "OTHER-INPLACE\n", "原地改写内容不得被当作成果也不得被删");
+    assert.equal(readFileSync(join(out, "dsh-waybill-0.8.0-rc.1.tgz"), "utf8"), "OTHER-INPLACE\n", "原地改写内容不得被当作成果也不得被删");
   }
   // E：无干扰对照
   {
@@ -851,7 +851,7 @@ test("E4 候选阶段 C（最终 Git 来源复核）期间交付物被替换或�
     assert.equal(m.manifestFormat, 3);
     assert.equal(m.mode, "candidate");
     assert.equal(typeof m.candidate.tagObject, "string");
-    assert.ok(readFileSync(join(out, "dsh-waybill-0.7.0-rc.1.tgz")).equals(readFileSync(join(仓.模板.预览目录, "dsh-waybill-0.7.0-rc.1.tgz"))));
+    assert.ok(readFileSync(join(out, "dsh-waybill-0.8.0-rc.1.tgz")).equals(readFileSync(join(仓.模板.预览目录, "dsh-waybill-0.8.0-rc.1.tgz"))));
   }
 });
 
@@ -876,9 +876,9 @@ test("G1 宿主继承 GIT_CONFIG_COUNT 时：隔离后的候选专项照常运�
     assert.equal(r1.状态, 0, "隔离后的测试子进程应不受宿主 GIT_CONFIG_* 影响：" + r1.输出);
     const m = 读清单(好.out);
     assert.equal(m.mode, "candidate");
-    assert.equal(m.candidate.tagObject, 仓.g("rev-parse", "refs/tags/v0.7.0-rc.1").trim());
+    assert.equal(m.candidate.tagObject, 仓.g("rev-parse", "refs/tags/v0.8.0-rc.1").trim());
     // 3) 测试自己的 git 操作（仓.g / 标签检查）在宿主变量存在时也照常工作
-    assert.equal(仓.g("show-ref", "--verify", "--hash", "refs/tags/v0.7.0-rc.1").trim(), m.candidate.tagObject);
+    assert.equal(仓.g("show-ref", "--verify", "--hash", "refs/tags/v0.8.0-rc.1").trim(), m.candidate.tagObject);
   } finally {
     for (const k of Object.keys(宿主变量)) delete process.env[k];
   }

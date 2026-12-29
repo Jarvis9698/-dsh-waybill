@@ -1,7 +1,7 @@
 {
   "name": "dsh-waybill",
-  "version": "0.7.0",
-  "description": "给 DSH 会话开运单：外部强模型派活，会话实现，带回可签收的 Git 交付记录。",
+  "version": "0.8.0",
+  "description": "将外部智能体对话与 DSH 对话绑定，发送任务、等待完成并按需读取答复。",
   "type": "module",
   "main": "./lib/index.js",
   "exports": {
@@ -43,9 +43,7 @@
     "dsh-plugin",
     "deepseek-harness",
     "agent",
-    "handoff",
-    "git",
-    "code-review"
+    "handoff"
   ],
   "license": "MIT",
   "homepage": "https://github.com/Jarvis9698/-dsh-waybill#readme",

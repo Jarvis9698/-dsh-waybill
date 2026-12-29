@@ -73,8 +73,8 @@ function 取产物() {
 
 test("A1 双包静态：各 25 个文件，只差 version 与 lib/trial-stats.js；正式包无采集器；manifest 与实际一致", () => {
   const { out, m } = 取产物();
-  const 试用 = 包内容(join(out, "dsh-waybill-0.7.0-rc.1.tgz"));
-  const 正式 = 包内容(join(out, "dsh-waybill-0.7.0.tgz"));
+  const 试用 = 包内容(join(out, "dsh-waybill-0.8.0-rc.1.tgz"));
+  const 正式 = 包内容(join(out, "dsh-waybill-0.8.0.tgz"));
   assert.deepEqual([...试用.keys()].sort(), [...白名单].sort());
   assert.deepEqual([...正式.keys()].sort(), [...白名单].sort());
   assert.equal(试用.size, 25); assert.equal(正式.size, 25);
@@ -214,7 +214,7 @@ const 读行 = (家) => {
 };
 
 async function 解包到(角色, out) {
-  const 文件 = 角色 === "trial" ? join(out, "dsh-waybill-0.7.0-rc.1.tgz") : join(out, "dsh-waybill-0.7.0.tgz");
+  const 文件 = 角色 === "trial" ? join(out, "dsh-waybill-0.8.0-rc.1.tgz") : join(out, "dsh-waybill-0.8.0.tgz");
   const 目录 = 建临时("wb-dual-unpack-" + 角色 + "-");
   const 表 = 包内容(文件);
   for (const [相对, 内容] of 表) {
@@ -413,7 +413,7 @@ test("C2 双包解包对照（P0-1 禁区与冲突）：6 个恢复工作区场�
   const 子脚本 = join(此处, "解包实验子进程.mjs");
   for (const 角色 of ["release", "trial"]) {
     const 目录 = 建临时("wb-dual-c2-unpack-" + 角色 + "-");
-    const 表 = 包内容(角色 === "trial" ? join(out, "dsh-waybill-0.7.0-rc.1.tgz") : join(out, "dsh-waybill-0.7.0.tgz"));
+    const 表 = 包内容(角色 === "trial" ? join(out, "dsh-waybill-0.8.0-rc.1.tgz") : join(out, "dsh-waybill-0.8.0.tgz"));
     for (const [相对, 内容] of 表) {
       const 到 = join(目录, "package", ...相对.split("/"));
       mkdirSync(dirname(到), { recursive: true });
@@ -457,7 +457,7 @@ test("C3 双包解包回归（P0-1 历史 135 任务）：首轮扫描前不落�
   const 结果 = {};
   for (const 角色 of ["release", "trial"]) {
     const 目录 = 建临时("wb-dual-c3-unpack-" + 角色 + "-");
-    const 表 = 包内容(角色 === "trial" ? join(out, "dsh-waybill-0.7.0-rc.1.tgz") : join(out, "dsh-waybill-0.7.0.tgz"));
+    const 表 = 包内容(角色 === "trial" ? join(out, "dsh-waybill-0.8.0-rc.1.tgz") : join(out, "dsh-waybill-0.8.0.tgz"));
     for (const [相对, 内容] of 表) {
       const 到 = join(目录, "package", ...相对.split("/"));
       mkdirSync(dirname(到), { recursive: true });
@@ -492,7 +492,7 @@ test("C4 双包解包回归（P0-2 多待恢复任务）：第二单待恢复期
   const 结果 = {};
   for (const 角色 of ["release", "trial"]) {
     const 目录 = 建临时("wb-dual-c4-unpack-" + 角色 + "-");
-    const 表 = 包内容(角色 === "trial" ? join(out, "dsh-waybill-0.7.0-rc.1.tgz") : join(out, "dsh-waybill-0.7.0.tgz"));
+    const 表 = 包内容(角色 === "trial" ? join(out, "dsh-waybill-0.8.0-rc.1.tgz") : join(out, "dsh-waybill-0.8.0.tgz"));
     for (const [相对, 内容] of 表) {
       const 到 = join(目录, "package", ...相对.split("/"));
       mkdirSync(dirname(到), { recursive: true });

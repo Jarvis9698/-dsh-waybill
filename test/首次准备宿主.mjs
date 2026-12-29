@@ -10,6 +10,7 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 import { setTimeout as 等待 } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -17,6 +18,7 @@ import { 取宿主登记表, 取管理站摘要, 服务身份 } from "../lib/pan
 import { 初始化个人面板, 核对个人面板 } from "../lib/panel-reservations.js";
 
 const 场景 = process.argv[2];
+const 跨代 = 场景.startsWith("B-跨代");
 const 双包 = 场景.startsWith("D-") ? await import("./RC4解包复验.mjs") : null;
 const 浏览器演练 = 场景 === "B-浏览器" && !!process.send;
 const 页面请求 = 浏览器演练 && once(process, "message");
@@ -252,8 +254,21 @@ function 路径(ctx) {
   assert.equal(p.patchPath, join(p.dir, "cordis.patch.yml"));
   for (const x of [p.home, p.dir]) assert.equal(realpathSync.native(x), x);
   const data = join(p.home, "waybill");
-  const parent = join(data, "fixture", p.name);
+  const parent = join(data, "profiles-v8", p.name);
   return { parent, state: join(parent, "state"), mark: join(parent, "setup.json"), coord: join(data, "coord") };
+}
+
+function 写准备依据(parent, config) {
+  const { storeId, locationId, stateDir, coordDir } = config;
+  const request = "a".repeat(64), marker = join(parent, "setup.json");
+  writeFileSync(marker, JSON.stringify({ request }), { flag: "wx" });
+  const ids = [parent, marker, join(stateDir, "reservations.sqlite")].map(f => {
+    const s = fs.lstatSync(f, { bigint: true });
+    return [f, String(s.dev), String(s.ino)];
+  });
+  const digest = createHash("sha256").update(JSON.stringify([request, "personal-panel", stateDir, coordDir,
+    storeId, locationId, ...ids])).digest("hex");
+  writeFileSync(join(parent, "identity.json"), JSON.stringify({ digest }), { flag: "wx" });
 }
 
 async function 演练() {
@@ -303,6 +318,28 @@ async function 演练() {
     writeFileSync(join(home, "waybill", "coord", "locks", "unrelated"), "keep");
   }
   const 手工配置 = 场景 === "已有配置" || 场景 === "B-手工旧库";
+  const old = join(home, "waybill", "profiles", "web");
+  const oldDB = join(old, "state", "reservations.sqlite");
+  let 旧配置;
+  if (跨代) {
+    // 复刻 0.7.0-rc.8 首次准备格式，测试独立计算旧版物理身份摘要。
+    const path = join(home, "waybill", "coord");
+    mkdirSync(join(path, "locks"), { recursive: true });
+    writeFileSync(join(path, "locks", "unrelated"), "keep");
+    mkdirSync(old, { recursive: true });
+    旧配置 = await 初始化个人面板(join(old, "state"), path);
+    写准备依据(old, 旧配置);
+    const db = new DatabaseSync(oldDB);
+    try {
+      // 模拟已经运行过的旧库，保留历史领取和未兑换邀请，二者都不应进入新库。
+      db.exec("CREATE TABLE invitations (id TEXT PRIMARY KEY, digest TEXT NOT NULL, scope TEXT NOT NULL, deadline INTEGER NOT NULL) STRICT");
+      db.exec("CREATE TABLE claims (binding TEXT, revision INTEGER, execution TEXT, checksum TEXT NOT NULL, PRIMARY KEY(binding, revision, execution)) STRICT");
+      db.exec("INSERT INTO invitations VALUES ('fixture','expired','old',1)");
+      db.exec("INSERT INTO claims VALUES ('fixture',1,'old','history')");
+    } finally { db.close(); }
+    原.push({ insert: [{ id: "fixture", name: "fixture", disabled: true, config: { keep: 1 } }] });
+    if (场景 !== "B-跨代重装") 原.push({ id, name: 包名, config: 旧配置 });
+  }
   if (手工配置) {
     const coord = join(根, "existing-coord");
     mkdirSync(coord);
@@ -338,7 +375,7 @@ async function 演练() {
     assert.equal(r.status, 200);
     const x = await r.json();
     assert.equal(x.pluginVersion, JSON.parse(readFileSync(join(包, "package.json"), "utf8")).version);
-    const 动态 = config.mode === "personal-panel";
+    const 动态 = config.mode === "personal-panel" && config.stateDir !== 旧配置?.stateDir && !手工配置;
     assert.equal(x.capabilities.dynamicBinding, 动态);
     if (场景.startsWith("B-")) assert.equal(x.capabilities.firstSetup, 动态 ? undefined : true);
     if (动态) {
@@ -346,13 +383,15 @@ async function 演练() {
         assert.equal(x.capabilities.sessionScope, true);
         assert.equal(x.capabilities.projectScope, false);
       }
-      assert.equal(x.capabilities.invitationCodes, 场景 !== "B-通道冲突");
+      assert.equal(x.capabilities.invitationCodes, true);
+      assert.equal(x.capabilities.handshake, false);
+      assert.equal(x.capabilities.rebind, undefined);
       assert.equal(核对个人面板(config).库号, config.storeId);
       const grants = await 请求("grants/overview", "POST");
       assert.equal(grants.status, 200);
       const 总表 = await grants.json();
       if ("invitationMode" in 总表) {
-        assert.equal(总表.invitationMode, existsSync(join(home, "waybill", "profiles", "web", "identity-pin.json")) ? "public" : "unpaired");
+        assert.equal(总表.invitationMode, existsSync(join(home, "waybill", "profiles-v8", "web", "identity-pin.json")) ? "public" : "unpaired");
         if (总表.invitationMode === "unpaired") {
           assert.match(总表.installId, /^[0-9a-f-]{36}$/);
           delete 总表.installId;
@@ -380,10 +419,100 @@ async function 演练() {
       } else assert.deepEqual(总表, { ok: true, bound: [], pending: [] });
     }
   }
-  await 复核(手工配置 ? 原[0].config : 声明.config, 原);
+  await 复核(原.find(r => r.id === id)?.config ?? 声明.config, 原);
   if (双包) return 双包.演练({ 场景, 样本, 根, home, 包, patchPath, ce, 管理器, 条目, 声明, 原, 复核, 请求, origin, 设置 });
   if (场景.startsWith("B-")) {
-    const fixed = join(home, "waybill", "profiles", "web");
+    const fixed = join(home, "waybill", "profiles-v8", "web");
+    if (跨代) {
+      const before = readFileSync(patchPath, "utf8");
+      const 原件 = readFileSync(oldDB);
+      const 空闲 = () => {
+        assert.equal(readFileSync(patchPath, "utf8"), before);
+        assert.equal(existsSync(fixed), false);
+        assert.equal(readFileSync(join(coord, "locks", "unrelated"), "utf8"), "keep");
+      };
+      const 占用 = (待补记 = false) => {
+        const db = new DatabaseSync(oldDB);
+        const bindingId = "23b56beb-814e-45e9-8c57-844729760eb8";
+        const entries = JSON.stringify(待补记 ?
+          { entries: [], claims: [[bindingId, 1, "8e539db5-0c08-4b36-9467-4317b20ceb8f"]] } :
+          [{ sessionId: "old", bindingId, revision: 1 }]);
+        try {
+          db.prepare("UPDATE reservations SET entries=?, checksum=?").run(entries,
+            createHash("sha256").update(旧配置.storeId).update(entries).digest("hex"));
+        } finally { db.close(); }
+      };
+      if (场景 === "B-跨代占位" || 场景 === "B-跨代待补记") {
+        占用(场景 === "B-跨代待补记");
+        for (const op of ["status", "preview"]) assert.equal((await 设置(op)).reason, "setup_pending");
+        空闲();
+        return;
+      }
+      if (场景 === "B-跨代在用") {
+        const db = new DatabaseSync(oldDB);
+        try {
+          db.exec("BEGIN EXCLUSIVE");
+          assert.equal((await 设置("preview")).reason, "setup_review");
+          空闲();
+        } finally { db.close(); }
+        return;
+      }
+      assert.equal((await 设置("status")).state, "reset");
+      const 首次 = await 设置("preview");
+      assert.equal(首次.state, "confirm-reset");
+      assert.equal((await 设置("confirm", { reviewId: 首次.reviewId, confirmed: true })).reason, "setup_stale");
+      空闲();
+      assert.deepEqual(readFileSync(oldDB), 原件);
+      const { reviewId } = await 设置("preview");
+      const 确认 = { reviewId, confirmed: true, resetLegacy: true };
+      if (场景 === "B-跨代变化") {
+        占用();
+        assert.equal((await 设置("confirm", 确认)).status, 409);
+        空闲();
+        return;
+      }
+      if (场景 === "B-跨代损坏") {
+        writeFileSync(join(old, "identity.json"), "{}");
+        assert.equal((await 设置("confirm", 确认)).status, 409);
+        assert.equal((await 设置("preview")).reason, "setup_review");
+        空闲();
+        return;
+      }
+      if (场景 === "B-跨代中断") {
+        ce.commit = async () => { throw new Error("模拟配置保存失败"); };
+        assert.equal((await 设置("confirm", 确认)).reason, "setup_review");
+        assert.equal(readFileSync(patchPath, "utf8"), before);
+        assert.deepEqual(readFileSync(oldDB), 原件);
+        assert.deepEqual(JSON.parse(readFileSync(join(fixed, "pre-0.8.json"))), 旧配置);
+        assert.equal((await 设置("preview")).reason, "setup_review");
+        return;
+      }
+      assert.equal((await 设置("confirm", 确认)).status, 202);
+      const config = ce.load().profile.patches.at(-1).config;
+      assert.notEqual(config.storeId, 旧配置.storeId);
+      assert.equal(config.stateDir, join(fixed, "state"));
+      await 复核(config, [原[0], { id, name: 包名, config }]);
+      assert.equal((await 设置("status", { reviewId })).state, "ready");
+      assert.equal((await 设置("confirm", 确认)).reason, "setup_stale");
+      assert.equal((await 设置("preview")).reason, "setup_stale");
+      assert.deepEqual(JSON.parse(readFileSync(join(fixed, "pre-0.8.json"))), 旧配置);
+      assert.deepEqual(readFileSync(oldDB), 原件);
+      assert.equal(readFileSync(join(coord, "locks", "unrelated"), "utf8"), "keep");
+      await ctx.fiber.dispose();
+      const fresh = new DatabaseSync(join(config.stateDir, "reservations.sqlite"), { readOnly: true });
+      try {
+        for (const name of ["claims", "invitations"]) {
+          assert.equal(fresh.prepare("SELECT count(*) AS n FROM " + name).get().n, 0);
+        }
+      } finally { fresh.close(); }
+      // 旧归档留在原处。同代启动只核对新库，不能再次提示跨代重置。
+      ctx = new Context();
+      const 新 = await 加载宿主();
+      assert.equal((await 新.设置("status")).state, "ready");
+      assert.equal((await 新.设置("preview")).status, 409);
+      assert.equal(新.ce.load().profile.patches.at(-1).config.storeId, config.storeId);
+      return;
+    }
     if (浏览器演练) {
       // 静态页面由同一临时 WebServer 提供。Waybill 的 HTTP 请求均走产品路由。
       const [html] = await 页面请求;
@@ -432,8 +561,8 @@ async function 演练() {
     };
     const 其他 = ce.entries().find(x => x.options.id === "other")?.fiber?.uid;
     if (手工配置) {
-      assert.equal((await 设置("status")).state, "ready");
-      assert.equal((await 设置("preview")).reason, "setup_stale");
+      assert.equal((await 设置("status")).reason, "setup_review");
+      assert.equal((await 设置("preview")).reason, "setup_review");
       assert.equal(existsSync(join(home, "waybill")), false);
       未动();
       return;
@@ -642,7 +771,7 @@ async function 演练() {
     const config = ce.load().profile.patches.at(-1).config;
     await 复核(config, [...原, { id, name: 包名, config }]);
     assert.deepEqual(await 设置("status", { reviewId }), { status: 200, ok: true,
-      state: 场景 === "B-通道冲突" ? "limited" : "ready" });
+      state: "ready" });
     if (场景 === "B-程序安装") {
       const { 安装Codex接入 } = await import(pathToFileURL(join(包, "lib/index.js")).href);
       const pin = join(fixed, "identity-pin.json");
@@ -669,7 +798,13 @@ async function 演练() {
         const 选中 = async (post = 请求, 公开 = true) => {
           const { items } = await (await post("sessions/list", "POST")).json();
           assert.equal(items.length, 1);
-          const page = await (await post("sessions/preview", "POST", { choiceId: items[0].choiceId, ...(公开 && { flow: "public" }) })).json();
+          const res = await post("sessions/preview", "POST", { choiceId: items[0].choiceId, ...(公开 && { flow: "public" }) });
+          if (!公开) {
+            assert.equal(res.status, 400);
+            assert.ok(!("selectionId" in await res.json()));
+            return;
+          }
+          const page = await res.json();
           assert.ok(page.selectionId);
           if (公开) {
             assert.equal(page.flow, "public");
@@ -681,7 +816,7 @@ async function 演练() {
         };
         const 邀请 = (selection, post = 请求, terms = { bindingUntil: null, timeoutMinutes: null }) =>
           post("sessions/invite", "POST", { ...selection, ...terms });
-        assert.equal((await 邀请(await 选中(请求, false))).status, 409);
+        await 选中(请求, false);
         send(await 安装演练((await receive()).installer, config.storeId, pin, 请求));
         assert.ok(existsSync(pin));
         const 另一登录 = (path, method, body = {}) => fetch(origin + "/api/waybill/v1/" + path, {
@@ -689,19 +824,9 @@ async function 演练() {
             "X-Test": otherKey, "Content-Type": "application/json" },
           body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(5000)
         });
-        // 两个登录页同时选中同一对话，旧入口先发码时，公开邀请也必须让位。
-        const reserved = await 选中();
-        const oldSelection = await 选中(另一登录, false);
-        assert.equal((await 邀请(oldSelection, 另一登录)).status, 409);
-        const legacy = await 另一登录("invitations/issue", "POST", oldSelection);
-        assert.equal(legacy.status, 200);
-        await legacy.body.cancel();
-        assert.equal((await 邀请(reserved)).status, 409);
-        const old = await (await 另一登录("invitations/list", "POST")).json();
-        assert.equal(old.items.length, 1);
-        const cancel = await 另一登录("invitations/cancel", "POST", { actionId: old.items[0].actionId });
-        assert.equal((await cancel.json()).ok, true);
-        assert.equal((await 邀请(reserved)).status, 409);
+        // 旧页面无法生成选择号或取回旧码，另一登录页也不能抢占目标。
+        await 选中(另一登录, false);
+        assert.equal((await 另一登录("invitations/list", "POST")).status, 400);
         const overview = async (post = 请求) => {
           const data = await (await post("grants/overview", "POST", {})).json();
           assert.equal(data.ok, true);
@@ -736,7 +861,7 @@ async function 演练() {
         assert.deepEqual(await overview(), []);
         const stale = await 选中(), chosen = await 选中(), concurrent = await 选中(另一登录);
         assert.equal((await 指令(first)).status, 409);
-        assert.equal((await 请求("invitations/issue", "POST", chosen)).status, 409);
+        assert.equal((await 请求("invitations/issue", "POST", chosen)).status, 400);
         assert.equal((await 邀请(chosen, 另一登录)).status, 409);
         assert.equal((await 邀请(stale)).status, 409);
         assert.equal((await 邀请({ ...chosen, sessionId: 样本.live.id })).status, 400);
@@ -747,7 +872,8 @@ async function 演练() {
         assert.equal(result.bindingUntil, end);
         assert.equal(result.timeoutMinutes, 13);
         assert.deepEqual(result.actions, ["dispatch", "status", "reply"]);
-        assert.equal((await 另一登录("invitations/issue", "POST", concurrent)).status, 409);
+        assert.equal((await 另一登录("invitations/issue", "POST", concurrent)).status, 400);
+        assert.equal((await 邀请(concurrent, 另一登录)).status, 409);
         assert.equal((await 邀请(chosen)).status, 409);
         const list = await (await 请求("sessions/list", "POST")).json();
         assert.equal(list.items[0].blocked, "pending");
@@ -963,10 +1089,9 @@ async function 演练() {
       const { items } = await (await 请求("sessions/list", "POST")).json();
       assert.equal(items.length, 1);
       assert.equal(items[0].title, "临时示例对话");
-      const 预览 = await (await 请求("sessions/preview", "POST", { choiceId: items[0].choiceId })).json();
-      assert.deepEqual(预览.actions, ["dispatch", "status", "reply"]);
-      assert.equal(预览.disableDynamicQuestions, true);
-      for (const 行 of [items[0], 预览]) {
+      assert.equal((await 请求("sessions/preview", "POST", { choiceId: items[0].choiceId })).status, 400);
+      assert.equal((await 请求("sessions/preview", "POST", { choiceId: items[0].choiceId, flow: "public" })).status, 409);
+      for (const 行 of items) {
         for (const k of ["sessionId", "cwd", "branch", "worktree", "worktreeShort"]) assert.ok(!(k in 行), k);
       }
       assert.deepEqual(readdirSync(join(coord, "locks")), []);
@@ -1062,9 +1187,9 @@ async function 演练() {
       const before = await ce.synchronize(首次);
       assert.ok(可准备());
       mkdirSync(parent, { recursive: true });
-      writeFileSync(mark, JSON.stringify({ started: true }), { flag: "wx" });
       if (!existsSync(coord)) mkdirSync(coord);
       config = await 初始化个人面板(state, coord);
+      写准备依据(parent, config);
       const row = { id, name: 包名, config };
       await ce.commit(before, new Map([[id, config]]), doc => {
         锁检查();

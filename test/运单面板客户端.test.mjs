@@ -649,6 +649,36 @@ test("RC6-C 浏览器只在预检明确拒绝临时端口时重新监听，最�
   }
 });
 
+test("安装01 旧版重置需另行明确确认，取消和外点不提交，待核查禁止操作", async () => {
+  const { 准备 } = 首次样本("setup_pending");
+  await 打开页({ 准备, 条目们: [] });
+  await 等待条件("document.body.innerText.includes('旧版还有任务未收尾')");
+  assert.equal(await 求值("[...document.querySelectorAll('button')].some(b=>/确认重置|新增绑定|查看更新说明/.test(b.innerText))"), false);
+  const s = 首次样本();
+  const 原 = s.准备.setup;
+  s.准备.setup = (op, x) => {
+    const r = 原(op, x);
+    if (op === "status" && !x.reviewId) r[1].state = "reset";
+    if (op === "preview") r[1].state = "confirm-reset";
+    return r;
+  };
+  await 打开页({ 准备: s.准备, 条目们: [] });
+  await 等待条件("document.body.innerText.includes('发现旧版 Waybill 设置')");
+  assert.doesNotMatch(await 页面文本(), /还没有绑定对话|新增绑定/);
+  for (const action of ["暂不使用", "外点", "确认重置并开始使用"]) {
+    await 点按钮("查看更新说明");
+    await 等待条件("!!document.querySelector('dialog[open].wb-setup button.wb-primary')");
+    assert.match(await 页面文本(), /不支持直接降级/);
+    assert.equal(s.准备.calls.filter(([k]) => k === "confirm").length, 0);
+    if (action === "外点") await 外点关闭();
+    else await 点按钮(action);
+    await 等待条件("!document.querySelector('.wb-setup')");
+  }
+  const calls = s.准备.calls.filter(([k]) => k === "confirm");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0][1]), { reviewId: s.准备.id, confirmed: true, resetLegacy: true });
+});
+
 test("RC4-C 空态、刷新、键盘与遮罩取消均不提交，窄屏及深浅主题", async () => {
   const s = 首次样本();
   try {

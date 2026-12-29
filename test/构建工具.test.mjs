@@ -118,13 +118,13 @@ test("01 正常双版本构建：3 个产物、白名单、清单字段、实际
   const r = 跑构建(["--rc", "1", "--out", out]);
   assert.equal(r.状态, 0, r.输出);
 
-  assert.deepEqual(readdirSync(out).sort(), ["dsh-waybill-0.7.0-rc.1.tgz", "dsh-waybill-0.7.0.tgz", "manifest.json"]);
+  assert.deepEqual(readdirSync(out).sort(), ["dsh-waybill-0.8.0-rc.1.tgz", "dsh-waybill-0.8.0.tgz", "manifest.json"]);
   const m = 读清单(out);
   assert.equal(m.manifestFormat, 2);
   assert.equal(m.mode, "preview");
   assert.equal(m.eligibleForTrial, false);
   assert.equal("statsEnabled" in m, false, "顶层不再放可能误导的 statsEnabled；统计开关按包记录");
-  assert.equal(m.baseVersion, "0.7.0");
+  assert.equal(m.baseVersion, "0.8.0");
   assert.equal(m.rc, 1);
   assert.match(m.git.head, /^[0-9a-f]{40}$/);
   assert.equal(typeof m.git.dirty, "boolean");
@@ -161,10 +161,10 @@ test("01 正常双版本构建：3 个产物、白名单、清单字段、实际
     assert.deepEqual(pj.dsh, JSON.parse(readFileSync(join(仓库根, "package.json"), "utf8")).dsh);
   }
   assert.deepEqual(m.packages.map((p) => p.role), ["trial", "release"]);
-  assert.equal(m.packages[0].version, "0.7.0-rc.1");
-  assert.equal(m.packages[0].file, "dsh-waybill-0.7.0-rc.1.tgz");
-  assert.equal(m.packages[1].version, "0.7.0");
-  assert.equal(m.packages[1].file, "dsh-waybill-0.7.0.tgz");
+  assert.equal(m.packages[0].version, "0.8.0-rc.1");
+  assert.equal(m.packages[0].file, "dsh-waybill-0.8.0-rc.1.tgz");
+  assert.equal(m.packages[1].version, "0.8.0");
+  assert.equal(m.packages[1].file, "dsh-waybill-0.8.0.tgz");
 
   // 清单不得含绝对路径 / 临时目录 / 原始 git 状态
   const 文本 = JSON.stringify(m);
@@ -189,7 +189,7 @@ test("01 正常双版本构建：3 个产物、白名单、清单字段、实际
     sha256(readFileSync(join(仓库根, "lib", "trial-stats.js"))));
   assert.equal(m.packages[0].files.find((f) => f.path === "lib/trial-stats.js").sha256,
     sha256(readFileSync(join(仓库根, "trial", "trial-stats.js"))));
-  assert.deepEqual(m.differences.packageJsonFields, [{ field: "version", release: "0.7.0", trial: "0.7.0-rc.1" }]);
+  assert.deepEqual(m.differences.packageJsonFields, [{ field: "version", release: "0.8.0", trial: "0.8.0-rc.1" }]);
 });
 
 test("02 两包只差 package.json 的 version 与 lib/trial-stats.js；其余文件逐字节相同", () => {
@@ -197,8 +197,8 @@ test("02 两包只差 package.json 的 version 与 lib/trial-stats.js；其余�
   const out = join(根, "out");
   assert.equal(跑构建(["--rc", "2", "--out", out]).状态, 0);
   const m = 读清单(out);
-  const 试用 = 包内容(join(out, "dsh-waybill-0.7.0-rc.2.tgz"));
-  const 正式 = 包内容(join(out, "dsh-waybill-0.7.0.tgz"));
+  const 试用 = 包内容(join(out, "dsh-waybill-0.8.0-rc.2.tgz"));
+  const 正式 = 包内容(join(out, "dsh-waybill-0.8.0.tgz"));
   for (const 相对 of 白名单) {
     if (允许差异.has(相对)) continue;
     assert.ok(试用.get(相对).equals(正式.get(相对)), "两包同一文件应逐字节相同：" + 相对);
@@ -212,14 +212,14 @@ test("02 两包只差 package.json 的 version 与 lib/trial-stats.js；其余�
   assert.ok(!试用.has("trial/trial-stats.js"), "真实采集器原路径不得打进包");
   const 试用清单 = JSON.parse(试用.get("package.json").toString("utf8"));
   const 正式清单 = JSON.parse(正式.get("package.json").toString("utf8"));
-  assert.equal(试用清单.version, "0.7.0-rc.2");
-  assert.equal(正式清单.version, "0.7.0");
-  试用清单.version = "0.7.0";
+  assert.equal(试用清单.version, "0.8.0-rc.2");
+  assert.equal(正式清单.version, "0.8.0");
+  试用清单.version = "0.8.0";
   assert.deepEqual(试用清单, 正式清单);
   // 字节层面：试用 package.json 与正式只差 version 那一段
   const 试文字 = 试用.get("package.json").toString("utf8");
   const 正文字 = 正式.get("package.json").toString("utf8");
-  assert.equal(试文字.replace('"version": "0.7.0-rc.2"', '"version": "0.7.0"'), 正文字);
+  assert.equal(试文字.replace('"version": "0.8.0-rc.2"', '"version": "0.8.0"'), 正文字);
   assert.equal(m.rc, 2);
 });
 
@@ -319,7 +319,7 @@ test("05 非法 RC 编号 / 非法参数 / 相对路径 → 非零退出且不�
 });
 
 test("06 非法基础版本（副本改 package.json）→ 拒绝", () => {
-  for (const 版本 of ["0.7", "0.7.0-rc.1", "v0.7.0", "01.7.0", "0.7.0.1", ""]) {
+  for (const 版本 of ["0.7", "0.8.0-rc.1", "v0.8.0", "01.7.0", "0.8.0.1", ""]) {
     const 根 = 建临时("wb-06-");
     const 项目 = join(根, "proj");
     mkdirSync(项目, { recursive: true });
@@ -476,7 +476,7 @@ test("11 重复构建到不同目录结果一致（包摘要与清单完全相�
   assert.equal(跑构建(["--rc", "5", "--out", b]).状态, 0);
   const ma = 读清单(a), mb = 读清单(b);
   assert.deepEqual(ma, mb);
-  for (const f of ["dsh-waybill-0.7.0-rc.5.tgz", "dsh-waybill-0.7.0.tgz"]) {
+  for (const f of ["dsh-waybill-0.8.0-rc.5.tgz", "dsh-waybill-0.8.0.tgz"]) {
     assert.equal(sha256(readFileSync(join(a, f))), sha256(readFileSync(join(b, f))), f);
   }
 });
@@ -506,7 +506,7 @@ test("13 实际包加载验证：从构建产物解包加载的是包内模块",
   const 根 = 建临时("wb-13-");
   const out = join(根, "out");
   assert.equal(跑构建(["--rc", "1", "--out", out]).状态, 0);
-  const 表 = 包内容(join(out, "dsh-waybill-0.7.0.tgz"));
+  const 表 = 包内容(join(out, "dsh-waybill-0.8.0.tgz"));
   const 解包 = join(根, "unpacked");
   for (const [相对, 内容] of 表) {
     const 到 = join(解包, "package", ...相对.split("/"));
@@ -524,7 +524,7 @@ test("13 实际包加载验证：从构建产物解包加载的是包内模块",
   assert.equal(模块.name, "dsh-it-master");
   assert.deepEqual(模块.inject, ["sessionController", "sessions", "tools"]);
   assert.equal(typeof 模块.apply, "function");
-  assert.equal(typeof 模块.算审计摘要, "function");          // 0.7.0 才有的导出，证明确实来自构建产物
+  assert.equal(typeof 模块.算审计摘要, "function");          // 0.8.0 才有的导出，证明确实来自构建产物
   assert.equal(模块.审计版本, 2);
 });
 
@@ -584,16 +584,16 @@ test("15 P0-01 其他程序预先写入同名 manifest 与两个包文件 → �
     'import { join } from "node:path";',
     'mkdirSync(process.env.WB_OUT, { recursive: true });',
     'writeFileSync(join(process.env.WB_OUT, "manifest.json"), "DECOY MANIFEST\\n");',
-    'writeFileSync(join(process.env.WB_OUT, "dsh-waybill-0.7.0.tgz"), "DECOY TGZ\\n");',
-    'writeFileSync(join(process.env.WB_OUT, "dsh-waybill-0.7.0-rc.1.tgz"), "DECOY RC\\n");',
+    'writeFileSync(join(process.env.WB_OUT, "dsh-waybill-0.8.0.tgz"), "DECOY TGZ\\n");',
+    'writeFileSync(join(process.env.WB_OUT, "dsh-waybill-0.8.0-rc.1.tgz"), "DECOY RC\\n");',
   ]);
   const r = 跑构建(["--rc", "1", "--out", out], { env: { WAYBILL_BUILD_NPM_CLI: 坏, WB_REAL_NPM: 真npm, WB_OUT: out } });
   assert.notEqual(r.状态, 0);
   assert.match(r.输出, /抢占|已存在|拒绝/);
   assert.equal(readFileSync(join(out, "manifest.json"), "utf8"), "DECOY MANIFEST\n");
-  assert.equal(readFileSync(join(out, "dsh-waybill-0.7.0.tgz"), "utf8"), "DECOY TGZ\n");
-  assert.equal(readFileSync(join(out, "dsh-waybill-0.7.0-rc.1.tgz"), "utf8"), "DECOY RC\n");
-  assert.deepEqual(readdirSync(out).sort(), ["dsh-waybill-0.7.0-rc.1.tgz", "dsh-waybill-0.7.0.tgz", "manifest.json"]);
+  assert.equal(readFileSync(join(out, "dsh-waybill-0.8.0.tgz"), "utf8"), "DECOY TGZ\n");
+  assert.equal(readFileSync(join(out, "dsh-waybill-0.8.0-rc.1.tgz"), "utf8"), "DECOY RC\n");
+  assert.deepEqual(readdirSync(out).sort(), ["dsh-waybill-0.8.0-rc.1.tgz", "dsh-waybill-0.8.0.tgz", "manifest.json"]);
 });
 
 test("16 P0-01 输出阶段被外部文件抢占（同名 manifest 与 foreign.txt）→ 清单提交失败、外部文件完整、不留我们的半成品", () => {
@@ -602,7 +602,7 @@ test("16 P0-01 输出阶段被外部文件抢占（同名 manifest 与 foreign.t
   const 预载 = 建预载(根, "hook16.mjs", [
     'fs.writeFileSync = function (p, ...a) {',
     '  const r = 原写.call(this, p, ...a);',
-    '  if (String(p).endsWith("dsh-waybill-0.7.0-rc.1.tgz") && !globalThis.__h) {',
+    '  if (String(p).endsWith("dsh-waybill-0.8.0-rc.1.tgz") && !globalThis.__h) {',
     '    globalThis.__h = true;',
     '    const d = dirname(String(p));',
     '    原写(join(d, "foreign.txt"), "FOREIGN KEEP\\n", { flag: "wx" });',
@@ -646,7 +646,7 @@ test("18 P0-01 两个构建同时争用同一个输出目录 → 只有一个成
   const m = 读清单(out);
   assert.equal(m.packages.length, 2);
   for (const p of m.packages) assert.equal(sha256(readFileSync(join(out, p.file))), p.sha256);
-  assert.deepEqual(readdirSync(out).sort(), ["dsh-waybill-0.7.0-rc.1.tgz", "dsh-waybill-0.7.0.tgz", "manifest.json"]);
+  assert.deepEqual(readdirSync(out).sort(), ["dsh-waybill-0.8.0-rc.1.tgz", "dsh-waybill-0.8.0.tgz", "manifest.json"]);
 });
 
 test("19 P1-01 输入祖先目录是目录联接（lib / client 指向外部目录）→ 拒绝，不生成成功清单", () => {
@@ -776,7 +776,7 @@ test("24 P0-01 首个 tgz 被其他程序移走并替换为同名文件 → 读�
   const 预载 = 建预载(根, "hook24.mjs", [
     'fs.writeFileSync = function (p, ...a) {',
     '  const r = 原写.call(this, p, ...a);',
-    '  if (String(p).endsWith("dsh-waybill-0.7.0-rc.1.tgz") && !globalThis.__h) {',
+    '  if (String(p).endsWith("dsh-waybill-0.8.0-rc.1.tgz") && !globalThis.__h) {',
     '    globalThis.__h = true;',
     '    const d = dirname(String(p));',
     '    fs.renameSync(String(p), join(d, "moved-away.tgz"));',
@@ -787,7 +787,7 @@ test("24 P0-01 首个 tgz 被其他程序移走并替换为同名文件 → 读�
   ]);
   const r = 跑构建(["--rc", "1", "--out", out], { 预载 });
   assert.notEqual(r.状态, 0);
-  assert.equal(readFileSync(join(out, "dsh-waybill-0.7.0-rc.1.tgz"), "utf8"), "FOREIGN TGZ CONTENT\n", "外部同名文件必须原样保留");
+  assert.equal(readFileSync(join(out, "dsh-waybill-0.8.0-rc.1.tgz"), "utf8"), "FOREIGN TGZ CONTENT\n", "外部同名文件必须原样保留");
   assert.equal(existsSync(join(out, "moved-away.tgz")), true, "被移走的文件不得被清理");
   assert.ok(readFileSync(join(out, "moved-away.tgz")).length > 10000, "被移走的应是原来的包文件");
 });
@@ -798,13 +798,13 @@ test("25 P0-01 输出目录被另一个同名普通目录替换 → 归属校验
   const 预载 = 建预载(根, "hook25.mjs", [
     'fs.writeFileSync = function (p, ...a) {',
     '  const r = 原写.call(this, p, ...a);',
-    '  if (String(p).endsWith("dsh-waybill-0.7.0-rc.1.tgz") && !globalThis.__h) {',
+    '  if (String(p).endsWith("dsh-waybill-0.8.0-rc.1.tgz") && !globalThis.__h) {',
     '    globalThis.__h = true;',
     '    const d = dirname(String(p));',
     '    fs.renameSync(d, d + "-moved");',
     '    fs.mkdirSync(d);',
     '    原写(join(d, "foreign.txt"), "FOREIGN DIR\\n");',
-    '    原写(join(d, "dsh-waybill-0.7.0.tgz"), "FOREIGN TGZ\\n");',
+    '    原写(join(d, "dsh-waybill-0.8.0.tgz"), "FOREIGN TGZ\\n");',
     '  }',
     '  return r;',
     '};',
@@ -812,9 +812,9 @@ test("25 P0-01 输出目录被另一个同名普通目录替换 → 归属校验
   const r = 跑构建(["--rc", "1", "--out", out], { 预载 });
   assert.notEqual(r.状态, 0);
   assert.match(r.输出, /身份异常|归属|被替换/);
-  assert.deepEqual(readdirSync(out).sort(), ["dsh-waybill-0.7.0.tgz", "foreign.txt"]);
+  assert.deepEqual(readdirSync(out).sort(), ["dsh-waybill-0.8.0.tgz", "foreign.txt"]);
   assert.equal(readFileSync(join(out, "foreign.txt"), "utf8"), "FOREIGN DIR\n");
-  assert.equal(readFileSync(join(out, "dsh-waybill-0.7.0.tgz"), "utf8"), "FOREIGN TGZ\n");
+  assert.equal(readFileSync(join(out, "dsh-waybill-0.8.0.tgz"), "utf8"), "FOREIGN TGZ\n");
 });
 
 test("26 P0-01 输出目录创建后被替换成目录联接 → 归属校验失败，联接目标里不得有 manifest.json", () => {
@@ -825,7 +825,7 @@ test("26 P0-01 输出目录创建后被替换成目录联接 → 归属校验失
   const 预载 = 建预载(根, "hook26.mjs", [
     'fs.writeFileSync = function (p, ...a) {',
     '  const r = 原写.call(this, p, ...a);',
-    '  if (String(p).endsWith("dsh-waybill-0.7.0-rc.1.tgz") && !globalThis.__h) {',
+    '  if (String(p).endsWith("dsh-waybill-0.8.0-rc.1.tgz") && !globalThis.__h) {',
     '    globalThis.__h = true;',
     '    const d = dirname(String(p));',
     '    fs.renameSync(d, d + "-moved");',
@@ -856,7 +856,7 @@ test("27 P1-01 核验完成、输出之前临时试用包被替换 → 仍输出
     '  if (String(p).includes("unpacked-trial") && String(p).endsWith("index.js") && !globalThis.__h) {',
     '    globalThis.__h = true;',
     '    const 临时根 = dirname(dirname(dirname(dirname(String(p)))));',
-    '    const tgz = join(临时根, "pack-trial", "dsh-waybill-0.7.0-rc.1.tgz");',
+    '    const tgz = join(临时根, "pack-trial", "dsh-waybill-0.8.0-rc.1.tgz");',
     '    原写(tgz, "REPLACED AFTER VERIFY");',
     '    原写(process.env.WB_MARKER, "replaced");',
     '  }',
@@ -868,8 +868,8 @@ test("27 P1-01 核验完成、输出之前临时试用包被替换 → 仍输出
   assert.equal(readFileSync(标记, "utf8"), "replaced", "预载钩子应已替换临时包");
   const m = 读清单(out);
   assert.equal(m.packages[0].sha256, 基线, "输出必须是原先已核验的原包");
-  assert.equal(sha256(readFileSync(join(out, "dsh-waybill-0.7.0-rc.1.tgz"))), 基线);
-  assert.equal(m.packages[0].bytes, readFileSync(join(out, "dsh-waybill-0.7.0-rc.1.tgz")).length);
+  assert.equal(sha256(readFileSync(join(out, "dsh-waybill-0.8.0-rc.1.tgz"))), 基线);
+  assert.equal(m.packages[0].bytes, readFileSync(join(out, "dsh-waybill-0.8.0-rc.1.tgz")).length);
 });
 
 test("28 P1-01 临时包被替换/截断/删除 → 核验失败、不生成成功清单", () => {
@@ -902,7 +902,7 @@ test("29 P1-01 输出包在最终读回检查前被就地改写 → 构建失败
   const 预载 = 建预载(根, "hook29.mjs", [
     'fs.writeFileSync = function (p, ...a) {',
     '  const r = 原写.call(this, p, ...a);',
-    '  if (String(p).endsWith("dsh-waybill-0.7.0-rc.1.tgz") && !globalThis.__h) {',
+    '  if (String(p).endsWith("dsh-waybill-0.8.0-rc.1.tgz") && !globalThis.__h) {',
     '    globalThis.__h = true;',
     '    原写(String(p), "FOREIGN OVERWRITE\\n");',
     '  }',
@@ -912,7 +912,7 @@ test("29 P1-01 输出包在最终读回检查前被就地改写 → 构建失败
   const r = 跑构建(["--rc", "1", "--out", out], { 预载 });
   assert.notEqual(r.状态, 0);
   assert.equal(existsSync(join(out, "manifest.json")), false, "不得生成成功清单");
-  assert.equal(readFileSync(join(out, "dsh-waybill-0.7.0-rc.1.tgz"), "utf8"), "FOREIGN OVERWRITE\n");
+  assert.equal(readFileSync(join(out, "dsh-waybill-0.8.0-rc.1.tgz"), "utf8"), "FOREIGN OVERWRITE\n");
 });
 
 test("30 P2-01 tar 结束标记只剩一个零块（删掉最后一个零块）→ 拒绝", () => {
@@ -957,7 +957,7 @@ test("31 P1-01 清单提交后第一次读回 EBUSY → 有限重试后成功，
   const m = 读清单(out);
   assert.equal(m.packages.length, 2);
   for (const pkg of m.packages) assert.equal(sha256(readFileSync(join(out, pkg.file))), pkg.sha256);
-  assert.deepEqual(readdirSync(out).sort(), ["dsh-waybill-0.7.0-rc.1.tgz", "dsh-waybill-0.7.0.tgz", "manifest.json"]);
+  assert.deepEqual(readdirSync(out).sort(), ["dsh-waybill-0.8.0-rc.1.tgz", "dsh-waybill-0.8.0.tgz", "manifest.json"]);
 });
 
 test("32 P1-01 清单提交后持续读取失败 → 失败但不制造空壳：清单与两个包全部保留", () => {
@@ -991,8 +991,8 @@ test("33 P1-01 清单提交后被其他程序原地改写内容 → 失败；无
   const r = 跑构建(["--rc", "1", "--out", out], { 预载 });
   assert.notEqual(r.状态, 0);
   assert.equal(readFileSync(join(out, "manifest.json"), "utf8"), "FOREIGN-MANIFEST\n");
-  assert.equal(existsSync(join(out, "dsh-waybill-0.7.0-rc.1.tgz")), true, "不能盲删两个包");
-  assert.equal(existsSync(join(out, "dsh-waybill-0.7.0.tgz")), true, "不能盲删两个包");
+  assert.equal(existsSync(join(out, "dsh-waybill-0.8.0-rc.1.tgz")), true, "不能盲删两个包");
+  assert.equal(existsSync(join(out, "dsh-waybill-0.8.0.tgz")), true, "不能盲删两个包");
   assert.match(r.输出, /保留|无法安全撤销/);
 });
 
@@ -1013,8 +1013,8 @@ test("34 P1-01 清单提交后被换成另一个文件（归属无法确认）�
   assert.notEqual(r.状态, 0);
   assert.match(r.输出, /身份异常|归属无法确认/);
   assert.equal(readFileSync(join(out, "manifest.json"), "utf8"), "FOREIGN-MANIFEST\n");
-  assert.equal(existsSync(join(out, "dsh-waybill-0.7.0-rc.1.tgz")), true);
-  assert.equal(existsSync(join(out, "dsh-waybill-0.7.0.tgz")), true);
+  assert.equal(existsSync(join(out, "dsh-waybill-0.8.0-rc.1.tgz")), true);
+  assert.equal(existsSync(join(out, "dsh-waybill-0.8.0.tgz")), true);
 });
 
 test("35 P1-01 文件系统不支持安全提交（link 失败）→ 安全放弃，不留清单、清掉自己写的包", () => {
@@ -1038,7 +1038,7 @@ test("37 P1-02 临时清单写完后、正式提交前试用包被改写 → 提
     '  const r = 原写.call(this, p, ...a);',
     '  if (String(p).includes(".manifest-") && String(p).endsWith(".tmp") && !globalThis.__h) {',
     '    globalThis.__h = true;',
-    '    原写(join(dirname(String(p)), "dsh-waybill-0.7.0-rc.1.tgz"), "TAMPERED BEFORE COMMIT\\n");',
+    '    原写(join(dirname(String(p)), "dsh-waybill-0.8.0-rc.1.tgz"), "TAMPERED BEFORE COMMIT\\n");',
     '  }',
     '  return r;',
     '};',
@@ -1047,8 +1047,8 @@ test("37 P1-02 临时清单写完后、正式提交前试用包被改写 → 提
   assert.notEqual(r.状态, 0);
   assert.match(r.输出, /内容被改动|不一致/);
   assert.equal(existsSync(join(out, "manifest.json")), false);
-  assert.equal(readFileSync(join(out, "dsh-waybill-0.7.0-rc.1.tgz"), "utf8"), "TAMPERED BEFORE COMMIT\n", "外部改写的内容不得被删");
-  assert.deepEqual(readdirSync(out), ["dsh-waybill-0.7.0-rc.1.tgz"], "自己的正式包与临时清单应被清掉");
+  assert.equal(readFileSync(join(out, "dsh-waybill-0.8.0-rc.1.tgz"), "utf8"), "TAMPERED BEFORE COMMIT\n", "外部改写的内容不得被删");
+  assert.deepEqual(readdirSync(out), ["dsh-waybill-0.8.0-rc.1.tgz"], "自己的正式包与临时清单应被清掉");
 });
 
 test("38 P1-02 提交前正式包被改写 → 复核失败、无清单", () => {
@@ -1059,7 +1059,7 @@ test("38 P1-02 提交前正式包被改写 → 复核失败、无清单", () => 
     '  const r = 原写.call(this, p, ...a);',
     '  if (String(p).includes(".manifest-") && String(p).endsWith(".tmp") && !globalThis.__h) {',
     '    globalThis.__h = true;',
-    '    原写(join(dirname(String(p)), "dsh-waybill-0.7.0.tgz"), "TAMPERED RELEASE\\n");',
+    '    原写(join(dirname(String(p)), "dsh-waybill-0.8.0.tgz"), "TAMPERED RELEASE\\n");',
     '  }',
     '  return r;',
     '};',
@@ -1067,8 +1067,8 @@ test("38 P1-02 提交前正式包被改写 → 复核失败、无清单", () => 
   const r = 跑构建(["--rc", "1", "--out", out], { 预载 });
   assert.notEqual(r.状态, 0);
   assert.equal(existsSync(join(out, "manifest.json")), false);
-  assert.equal(readFileSync(join(out, "dsh-waybill-0.7.0.tgz"), "utf8"), "TAMPERED RELEASE\n");
-  assert.deepEqual(readdirSync(out), ["dsh-waybill-0.7.0.tgz"]);
+  assert.equal(readFileSync(join(out, "dsh-waybill-0.8.0.tgz"), "utf8"), "TAMPERED RELEASE\n");
+  assert.deepEqual(readdirSync(out), ["dsh-waybill-0.8.0.tgz"]);
 });
 
 test("39 P1-02 提交前试用包被删除 → 复核失败、无清单", () => {
@@ -1079,7 +1079,7 @@ test("39 P1-02 提交前试用包被删除 → 复核失败、无清单", () => 
     '  const r = 原写.call(this, p, ...a);',
     '  if (String(p).includes(".manifest-") && String(p).endsWith(".tmp") && !globalThis.__h) {',
     '    globalThis.__h = true;',
-    '    原删(join(dirname(String(p)), "dsh-waybill-0.7.0-rc.1.tgz"));',
+    '    原删(join(dirname(String(p)), "dsh-waybill-0.8.0-rc.1.tgz"));',
     '  }',
     '  return r;',
     '};',
@@ -1096,13 +1096,13 @@ test("40 P1-02 提交（linkSync）时试用包被改写 → 提交后一致性�
   const 预载 = 建预载(根, "hook40.mjs", [
     'fs.linkSync = function (from, to, ...a) {',
     '  const r = 原链.call(this, from, to, ...a);',
-    '  if (String(to).endsWith("manifest.json")) 原写(join(dirname(String(to)), "dsh-waybill-0.7.0-rc.1.tgz"), "TAMPERED AFTER LINK\\n");',
+    '  if (String(to).endsWith("manifest.json")) 原写(join(dirname(String(to)), "dsh-waybill-0.8.0-rc.1.tgz"), "TAMPERED AFTER LINK\\n");',
     '  return r;',
     '};',
   ]);
   const r = 跑构建(["--rc", "1", "--out", out], { 预载 });
   assert.notEqual(r.状态, 0);
   assert.equal(existsSync(join(out, "manifest.json")), false, "提交后一致性失败必须撤销自己的清单");
-  assert.equal(readFileSync(join(out, "dsh-waybill-0.7.0-rc.1.tgz"), "utf8"), "TAMPERED AFTER LINK\n", "外部改写内容保留");
-  assert.deepEqual(readdirSync(out), ["dsh-waybill-0.7.0-rc.1.tgz"]);
+  assert.equal(readFileSync(join(out, "dsh-waybill-0.8.0-rc.1.tgz"), "utf8"), "TAMPERED AFTER LINK\n", "外部改写内容保留");
+  assert.deepEqual(readdirSync(out), ["dsh-waybill-0.8.0-rc.1.tgz"]);
 });

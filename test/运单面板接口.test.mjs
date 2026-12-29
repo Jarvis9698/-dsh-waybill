@@ -1080,59 +1080,46 @@ async function 起真实加载器环境({ 模块 = 插件 } = {}) {
   return { 根, 根目录, 编辑器, 实际Loader, 工具服务, 记录, 建条目, 停, 处理, 条目项们 };
 }
 
-test("P13 真实 Loader/Entry/ConfigEditor + 模拟 include 父级：完整 Entry.id 匹配运行实例并保留原始绑定 ID", async () => {
-  const 根目录 = 记临时目录(mkdtempSync(join(tmpdir(), "wb-panel-p13-")));
-  const 队列 = join(根目录, "queue");
-  const 工作树 = join(根目录, "wt");
-  mkdirSync(队列, { recursive: true });
-  mkdirSync(工作树, { recursive: true });
-  const 配置 = {
-    queueDir: 队列, sessionId: "session-loader-12345678", worktree: 工作树, expectedBranch: "main",
-    pollMs: 300000, taskTimeoutMs: 60000, convergeWaitMs: 20,
-    coordDir: join(根目录, "coord"), adminDir: join(根目录, "admin"), instanceId: "inst-loader",
-  };
-  const 环 = await 起真实加载器环境({ 模块: 插件 });
-  try {
-    const 完整id = await 环.建条目("waybill-a", 配置);
-    assert.equal(完整id, "include:waybill-a", "真实 Loader 子条目完整 ID 应带 include 前缀");
-    const 条目们 = 环.编辑器.entries();
-    assert.equal(条目们.length, 1);
-    assert.equal(条目们[0].options.id, "waybill-a", "原始对外绑定 ID 不变");
-    assert.equal(条目们[0].id, "include:waybill-a", "Loader Entry.id 为 include:A");
-    let 快照 = null;
-    for (let i = 0; i < 100 && !快照; i++) {
-      for (const 取 of 宿主.取运行快照们(环.根, 宿主.规范化路径(队列))) {
-        const s = 取();
-        if (s && s.条目ID === "include:waybill-a" && s.消费者 === true) { 快照 = s; break; }
+// 0.8 退役文件队列。用真实 Loader 和 ConfigEditor 核对旧条目只读且不会接管。
+for (const 场景 of ["单条目", "同队列多条目", "修改队列目录"]) {
+  test("重构01 DSH profile 保留旧配置但不启动文件消费者 · " + 场景, async () => {
+    const 环 = await 起真实加载器环境();
+    const q = join(环.根目录, "q"), q2 = join(环.根目录, "q2");
+    const 配置 = { queueDir: q, sessionId: "session-loader-12345678", worktree: join(环.根目录, "wt"),
+      coordDir: join(环.根目录, "coord"), adminDir: join(环.根目录, "admin"), pollMs: 500 };
+    for (const dir of [q, q2, 配置.worktree]) mkdirSync(dir);
+    try {
+      assert.equal(await 环.建条目("waybill-a", 配置), "include:waybill-a");
+      if (场景 === "同队列多条目") {
+        await 环.建条目("waybill-b", { ...配置 });
+        环.根.plugin(插件, { ...配置 });
       }
-      if (!快照) await 睡(30);
-    }
-    assert.ok(快照, "真实消费者应登记完整 Entry.id 快照");
-    assert.equal(快照.配置修订, 宿主.配置修订(配置));
-    let 总览 = await 环.处理("/api/waybill/v1/overview");
-    for (let i = 0; i < 60 && !(总览.json.bindings[0] && 总览.json.bindings[0].state === "running"); i++) {
-      await 睡(50);
-      总览 = await 环.处理("/api/waybill/v1/overview");
-    }
-    assert.equal(总览.status, 200);
-    assert.equal(总览.json.bindingCount, 1);
-    const 行 = 总览.json.bindings[0];
-    assert.equal(行.id, "waybill-a", "对外绑定 ID 保留 options.id");
-    assert.equal(行.revision, 宿主.配置修订(配置));
-    assert.equal(行.state, "running", "完整 Entry.id 应精确匹配快照，不得误报 waiting-load");
-    assert.equal(行.reasonCode, null);
-    assert.equal(行.diagnostic, null);
-    const 详情 = await 环.处理("/api/waybill/v1/bindings/waybill-a");
-    assert.equal(详情.status, 200);
-    assert.equal(详情.json.binding.id, "waybill-a");
-    assert.equal(详情.json.binding.state, "running");
-    assert.equal(详情.json.binding.runtime.state, "running");
-    assert.equal(详情.json.binding.runtime.qualified, true);
-    assert.equal(详情.json.binding.runtime.lifecycleValid, true);
-  } finally {
-    await 环.停();
-  }
-});
+      if (场景 === "修改队列目录") {
+        环.编辑器.entries().find(r => r.options.id === "waybill-a").options.config = { ...配置, queueDir: q2 };
+        环.根.plugin(插件, { ...配置, queueDir: q2 });
+      }
+      await 睡(550);
+      const 总览 = await 环.处理();
+      assert.equal(总览.status, 200);
+      assert.equal(总览.json.bindingCount, 场景 === "同队列多条目" ? 2 : 1);
+      for (const row of 总览.json.bindings) {
+        assert.notEqual(row.state, "running");
+        const 详情 = await 环.处理("/api/waybill/v1/bindings/" + row.id);
+        assert.equal(详情.status, 200);
+        assert.equal(详情.json.binding.id, row.id);
+        assert.notEqual(详情.json.binding.runtime?.qualified, true);
+      }
+      for (const dir of [q, q2]) {
+        assert.deepEqual(宿主.取运行快照们(环.根, 宿主.规范化路径(dir)), []);
+        assert.deepEqual(readdirSync(dir), []);
+      }
+      assert.equal(环.工具服务.guards.length, 0);
+      assert.equal(环.记录.resolveAgent, 0);
+      assert.equal(existsSync(配置.coordDir), false);
+      assert.equal(existsSync(配置.adminDir), false);
+    } finally { await 环.停(); }
+  });
+}
 
 
 async function 等C3条件(检查, 超时 = 3500) {
@@ -2780,188 +2767,6 @@ test("P17 面板读取复用：8/16 队列调用次数近线性增长且连续�
 });
 
 
-test("P16 队列目录变更：具名快照仍登记在旧队列时优先识别为等待生效", async () => {
-  const 环 = await 起真实加载器环境({ 模块: 插件 });
-  const 根目录 = 环.根目录;
-  const Q1 = join(根目录, "queue-q1");
-  const Q2 = join(根目录, "queue-q2");
-  const 工作树 = join(根目录, "wt-shared");
-  mkdirSync(Q1, { recursive: true });
-  mkdirSync(Q2, { recursive: true });
-  mkdirSync(工作树, { recursive: true });
-  const 基础 = {
-    sessionId: "session-queue-move-9999", worktree: 工作树, expectedBranch: "main",
-    disableDynamicQuestions: true, pollMs: 300000, taskTimeoutMs: 60000, convergeWaitMs: 20,
-    coordDir: join(根目录, "coord"), adminDir: join(根目录, "admin"), instanceId: "inst-queue-move",
-  };
-  const 配置Q1 = { ...基础, queueDir: Q1 };
-  const 配置Q2 = { ...基础, queueDir: Q2 };
-  assert.equal(宿主.配置修订(配置Q1) === 宿主.配置修订(配置Q2), false);
-  const Q1键 = 宿主.规范化路径(Q1);
-  const Q2键 = 宿主.规范化路径(Q2);
-  let 无名Q1 = null;
-  let 无名Q2 = null;
-  try {
-    const 等快照 = async (描述, 条件) => {
-      for (let i = 0; i < 120; i++) {
-        for (const 取 of 宿主.取全部运行快照(环.根)) {
-          try { const s = 取(); if (s && 条件(s)) return s; } catch { /* ignore */ }
-        }
-        await 睡(25);
-      }
-      throw new Error("等待快照失败 " + 描述);
-    };
-    // 1) Q1 中直接加载无条目 ID 的活跃消费者，使后续 Loader 条目 A 在 Q1 成为被动实例
-    无名Q1 = 环.根.plugin(插件, 配置Q1);
-    const Q1无名快照 = await 等快照("Q1 无名", (s) => !s.条目ID && s.队列 === Q1键 && s.配置修订 === 宿主.配置修订(配置Q1) && s.消费者资格 === true);
-    assert.equal(Q1无名快照.消费者, true);
-    const 完整id = await 环.建条目("waybill-a", { ...配置Q1 });
-    assert.equal(完整id, "include:waybill-a");
-    const A旧快照 = await 等快照("A 具名旧队列", (s) => s.条目ID === "include:waybill-a" && s.队列 === Q1键 && s.配置修订 === 宿主.配置修订(配置Q1));
-    assert.equal(A旧快照.消费者资格, false, "A 在 Q1 应为被动实例");
-    // 2) Q2 直接加载另一个无条目 ID 的活跃消费者，配置与 A 仅 queueDir 不同
-    无名Q2 = 环.根.plugin(插件, 配置Q2);
-    const Q2无名快照 = await 等快照("Q2 无名", (s) => !s.条目ID && s.队列 === Q2键 && s.配置修订 === 宿主.配置修订(配置Q2) && s.消费者资格 === true);
-    assert.equal(Q2无名快照.消费者, true);
-    // 初始 A 在 Q1 为被动
-    const 初总览 = await 环.处理("/api/waybill/v1/overview");
-    assert.equal(初总览.status, 200);
-    const 初行 = 初总览.json.bindings.find((x) => x.id === "waybill-a");
-    assert.ok(初行);
-    assert.equal(初行.state, "passive");
-    // 3) 只把 A 的 queueDir 改为 Q2（新配置与 Q2 无名消费者完全相同），暂不重载
-    const 条目A = 环.编辑器.entries().find((e) => e.options.id === "waybill-a");
-    assert.ok(条目A);
-    assert.equal(条目A.id, "include:waybill-a");
-    条目A.options.config = { ...配置Q2 };
-    // 确认旧具名快照仍在 Q1，且 Q2 无名快照修订与 A 新配置一致（旧实现会误借用）
-    assert.equal(A旧快照.队列, Q1键);
-    assert.equal(Q2无名快照.配置修订, 宿主.配置修订(条目A.options.config));
-    // 4) 总览与详情必须显示 waiting-restart/config-mismatch，不得借用 Q2 消费者资格
-    const 总览 = await 环.处理("/api/waybill/v1/overview");
-    assert.equal(总览.status, 200);
-    const 行 = 总览.json.bindings.find((x) => x.id === "waybill-a");
-    assert.equal(行.id, "waybill-a");
-    assert.equal(行.state, "waiting-restart", "队列变更后不得借用新队列无 ID 快照判 running");
-    assert.equal(行.reasonCode, "config-mismatch");
-    assert.equal(行.diagnostic.code, "config-mismatch");
-    const 详情 = await 环.处理("/api/waybill/v1/bindings/waybill-a");
-    assert.equal(详情.status, 200);
-    const b = 详情.json.binding;
-    assert.equal(b.id, "waybill-a");
-    assert.equal(b.state, "waiting-restart");
-    assert.equal(b.reasonCode, "config-mismatch");
-    assert.ok(b.runtime, "详情应投影 A 的旧具名快照");
-    assert.equal(b.runtime.state, "waiting-restart");
-    assert.equal(b.runtime.qualified, false, "不得借用 Q2 无 ID 消费者的消费者资格");
-    // 5) 移除 Q2 无 ID 消费者后，仍依据 A 的旧具名快照显示等待生效
-    await 无名Q2.dispose();
-    无名Q2 = null;
-    await 睡(80);
-    const 后总览 = await 环.处理("/api/waybill/v1/overview");
-    const 后行 = 后总览.json.bindings.find((x) => x.id === "waybill-a");
-    assert.equal(后行.state, "waiting-restart");
-    assert.equal(后行.reasonCode, "config-mismatch");
-    const 后详情 = await 环.处理("/api/waybill/v1/bindings/waybill-a");
-    assert.equal(后详情.json.binding.state, "waiting-restart");
-    assert.equal(后详情.json.binding.runtime.qualified, false);
-  } finally {
-    if (无名Q2) { try { await 无名Q2.dispose(); } catch { /* ignore */ } }
-    if (无名Q1) { try { await 无名Q1.dispose(); } catch { /* ignore */ } }
-    await 环.停();
-  }
-});
-
-
-test("P15 具名快照优先：无 ID 消费者与 Loader 条目共存时配置变更显示等待生效", async () => {
-  async function 跑场景(名, 覆盖) {
-    const 环 = await 起真实加载器环境({ 模块: 插件 });
-    const 根目录 = 环.根目录;
-    const 队列 = join(根目录, "q-mixed");
-    const 工作树 = join(根目录, "wt-mixed");
-    mkdirSync(队列, { recursive: true });
-    mkdirSync(工作树, { recursive: true });
-    const 基础 = {
-      queueDir: 队列, sessionId: "session-mixed-" + 名, worktree: 工作树, expectedBranch: "next",
-      disableDynamicQuestions: true, pollMs: 300000, taskTimeoutMs: 60000, convergeWaitMs: 20,
-      coordDir: join(根目录, "coord"), adminDir: join(根目录, "admin"), instanceId: "inst-mixed",
-    };
-    const 无名配置 = { ...基础, ...(覆盖.无ID || {}) };
-    const A初始配置 = { ...基础, ...覆盖.初始 };
-    const A新配置 = { ...基础, ...覆盖.修改 };
-    assert.equal(宿主.配置修订(A新配置), 宿主.配置修订(无名配置), 名 + "：修改后的 A 配置修订应与无 ID 快照一致");
-    assert.notEqual(宿主.配置修订(A初始配置), 宿主.配置修订(A新配置), 名 + "：初始 A 配置修订应不同");
-    let 无名 = null;
-    try {
-      // 1) 直接加载无条目 ID 的消费者（非 Loader 挂载），成为活跃消费者
-      无名 = 环.根.plugin(插件, 无名配置);
-      const 队列键 = 宿主.规范化路径(队列);
-      const 等快照 = async (描述, 条件) => {
-        for (let i = 0; i < 120; i++) {
-          for (const 取 of 宿主.取运行快照们(环.根, 队列键)) {
-            try { const s = 取(); if (s && 条件(s)) return s; } catch { /* ignore */ }
-          }
-          await 睡(25);
-        }
-        throw new Error(名 + "：等待快照失败 " + 描述);
-      };
-      const 无名快照 = await 等快照("无名", (s) => !s.条目ID && s.配置修订 === 宿主.配置修订(无名配置) && s.消费者资格 === true);
-      assert.equal(无名快照.条目ID, null);
-      assert.equal(无名快照.消费者资格, true);
-
-      // 2) 通过 Loader 加载条目 A（完整身份 include:A），因锁被无名消费者持有而成为被动实例
-      const 完整id = await 环.建条目("waybill-a", A初始配置);
-      assert.equal(完整id, "include:waybill-a");
-      const A旧快照 = await 等快照("具名 A", (s) => s.条目ID === "include:waybill-a" && s.配置修订 === 宿主.配置修订(A初始配置));
-      assert.equal(A旧快照.消费者资格, false, 名 + "：A 应为被动实例");
-      const 初始总览 = await 环.处理("/api/waybill/v1/overview");
-      assert.equal(初始总览.status, 200);
-      const 初始行 = 初始总览.json.bindings.find((x) => x.id === "waybill-a");
-      assert.ok(初始行);
-      assert.equal(初始行.state, "passive");
-
-      // 3) 仅修改 A 的条目配置，暂不重载（保持旧具名快照仍在、无 ID 快照配置恰好相同）
-      const 条目A = 环.编辑器.entries().find((e) => e.options.id === "waybill-a");
-      assert.ok(条目A);
-      assert.equal(条目A.id, "include:waybill-a");
-      条目A.options.config = A新配置;
-
-      // 4) 总览与详情都必须优先依据具名快照判断为等待生效，不得借用无 ID 快照的资格
-      const 总览 = await 环.处理("/api/waybill/v1/overview");
-      assert.equal(总览.status, 200);
-      const 行 = 总览.json.bindings.find((x) => x.id === "waybill-a");
-      assert.equal(行.id, "waybill-a");
-      assert.equal(行.state, "waiting-restart", 名 + "：存在具名快照时不得借用无 ID 快照判 running");
-      assert.equal(行.reasonCode, "config-mismatch");
-      assert.equal(行.diagnostic.code, "config-mismatch");
-      const 详情 = await 环.处理("/api/waybill/v1/bindings/waybill-a");
-      assert.equal(详情.status, 200);
-      const b = 详情.json.binding;
-      assert.equal(b.id, "waybill-a");
-      assert.equal(b.state, "waiting-restart", 名 + "：详情状态");
-      assert.equal(b.reasonCode, "config-mismatch");
-      assert.ok(b.runtime, 名 + "：详情应投影具名 A 快照");
-      assert.equal(b.runtime.state, "waiting-restart");
-      assert.equal(b.runtime.qualified, false, 名 + "：不得借用无 ID 消费者的资格");
-
-      // 5) 移除无 ID 实例后状态保持等待生效
-      await 无名.dispose();
-      无名 = null;
-      await 睡(80);
-      const 后总览 = await 环.处理("/api/waybill/v1/overview");
-      assert.equal(后总览.json.bindings.find((x) => x.id === "waybill-a").state, "waiting-restart");
-      const 后详情 = await 环.处理("/api/waybill/v1/bindings/waybill-a");
-      assert.equal(后详情.json.binding.state, "waiting-restart");
-      assert.equal(后详情.json.binding.runtime.qualified, false);
-    } finally {
-      if (无名) { try { await 无名.dispose(); } catch { /* ignore */ } }
-      await 环.停();
-    }
-  }
-
-  await 跑场景("分支", { 初始: { expectedBranch: "main" }, 修改: { expectedBranch: "next" } });
-  await 跑场景("动态提问", { 初始: { disableDynamicQuestions: false }, 修改: { disableDynamicQuestions: true } });
-});
 
 test("P14 真实 Loader/Entry/ConfigEditor：无条目 ID 快照的同配置多条目归属歧义与正常匹配对照", async () => {
   const 无操作模块 = { apply() {}, inject: [] };
