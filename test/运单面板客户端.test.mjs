@@ -3550,7 +3550,8 @@ test("C15 剪贴板异步写入挂起期间失权：不尝试备用复制、不�
 });
 
 
-test("C24 使用说明同步可选拆单技巧：文案、离线可读与握手指令复制不变", async () => {
+const 工具握手文案 = "请仅调用一次已配置的 Waybill 工具 waybill_check，使用空参数。工具不可用或检查失败就停止。只报告检查结果，不读取对话、不申请绑定、不派单、不修改配置。";
+test("C24 使用说明同步可选拆单技巧，离线只复制当前工具指令", async () => {
   const 预期握手 = 公开握手文案;
   const 关键词们 = [
     "派单技巧（可选）",
@@ -3562,13 +3563,14 @@ test("C24 使用说明同步可选拆单技巧：文案、离线可读与握手�
     "这只是可选技巧，不增加强制限制",
     "请先拆分任务，这次只派第一项。验收后告诉我结果，等我确认再继续。",
   ];
-  const 校验说明文字 = async () => {
+  const 校验说明文字 = async (新教程 = false) => {
     const 说明 = await 求值("window.__h.找弹窗('使用说明').innerText");
-    const 第三节 = await 求值("(function(){var t=window.__h.找弹窗('使用说明').innerText;var a=t.indexOf('3　回到外部智能体派单');var b=t.indexOf('4　解绑和换绑');return a>=0 && b>a ? t.slice(a,b) : '';})()");
-    assert.ok(第三节.includes("派单技巧（可选）"), "拆单技巧应位于第 3 节");
+    const 标题 = 新教程 ? "3　回到这里批准" : "3　回到外部智能体派单";
+    const 第三节 = 说明.split(标题)[1]?.split("4　解绑和换绑")[0];
+    assert.ok(第三节?.includes("派单技巧（可选）"), "拆单技巧应位于第 3 节");
     for (const 词 of 关键词们) assert.ok(说明.includes(词), "教程应包含新增文案：" + 词);
     const 文案 = await 求值("window.__h.找弹窗('使用说明').querySelector('textarea').value");
-    assert.equal(文案.replace(/\r\n/g, "\n"), 预期握手, "握手指令必须保持原文不变");
+    assert.equal(文案.replace(/\r\n/g, "\n"), 新教程 ? 工具握手文案 : 预期握手);
   };
 
   // 正常页面：新增文案 + 原有复制行为与请求边界
@@ -3587,7 +3589,7 @@ test("C24 使用说明同步可选拆单技巧：文案、离线可读与握手�
   assert.equal(状态.标题查询.length, 前标题查询, "复制握手指令不得发起标题或握手请求");
   assert.equal(异常们.length, 0);
 
-  // 离线/无权限/零绑定：仍可阅读新增文案并复制同一握手指令
+  // 无总览时只引导已安装的工具。明确返回旧版只读响应的样本继续核对旧协议。
   for (const 场景 of [
     { 选项: { 总览模式: "server500" }, 等待文本: "加载失败" },
     { 选项: { 总览模式: "nonowner" }, 等待文本: "权限不足" },
@@ -3597,12 +3599,13 @@ test("C24 使用说明同步可选拆单技巧：文案、离线可读与握手�
     await 打开页(场景.选项);
     await 等待条件("document.querySelector('.wb-root').innerText.includes(" + JSON.stringify(场景.等待文本) + ")", 5000, "离线状态 " + 场景.等待文本);
     await 打开使用说明();
-    await 校验说明文字();
+    const 新教程 = !!场景.选项.总览模式;
+    await 校验说明文字(新教程);
     const 前总览离线 = 状态.计数.overview;
     const 前详情离线 = 状态.计数.detail;
     await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
     await 等待条件("window.__h.找弹窗('使用说明').innerText.includes('已复制握手指令')", 3000, "离线握手指令复制反馈");
-    assert.equal(await 读剪贴板(), 预期握手, "离线复制内容必须保持原握手指令");
+    assert.equal(await 读剪贴板(), 新教程 ? 工具握手文案 : 预期握手);
     assert.equal(状态.计数.overview, 前总览离线, "离线复制不得发起总览请求");
     assert.equal(状态.计数.detail, 前详情离线, "离线复制不得发起详情请求");
     await 点按钮("返回列表", "window.__h.找弹窗('使用说明')");
@@ -3701,22 +3704,49 @@ test("C23 标题按钮边界与焦点框：六种宽度、长短标题换行、�
 });
 
 
-test("C22 说明页公开握手指令复制不被后台刷新失败取消", async () => {
+test("C22 教程跨版本切换不复用旧指令的迟到反馈或备用复制", async () => {
+  for (const 成功 of [true, false]) {
+    await 打开页();
+    await 等待列表();
+    await 安装模拟剪贴板();
+    await 打开使用说明();
+    await 点按钮("复制握手指令");
+    await 等待条件("window.__clip.writes.length === 1");
+    assert.match(await 求值("window.__clip.writes[0]"), /handshake --json/);
+    状态.总览模式 = "nonowner";
+    await 求值("document.dispatchEvent(new Event('visibilitychange'));true");
+    await 等待条件("document.querySelector('.wb-root').innerText.includes('权限不足')");
+    await 求值(成功 ? "window.__clip.resolves[0]();true" : "window.__clip.rejects[0](new Error('denied'));true");
+    await 睡(120);
+    assert.equal(await 求值("window.__clip.execs.length"), 0);
+    assert.doesNotMatch(await 求值("window.__h.找弹窗('使用说明').textContent"), /已复制握手指令|请手动复制选中文字/);
+    await 点按钮("复制握手指令");
+    await 等待条件("window.__clip.writes.length === 2");
+    assert.equal(await 求值("window.__clip.writes[1]"), 工具握手文案);
+    await 求值("window.__clip.resolves[1]();true");
+    await 等待条件("window.__h.找弹窗('使用说明').innerText.includes('已复制握手指令')");
+  }
+});
+
+test("C22 同一版说明页公开握手指令复制不被后台刷新失败取消", async () => {
+  async function 打开公开页() {
+    const d = 直选样本();
+    d.表.invitationMode = "public";
+    await 打开页({ 动态: d, 条目们: [] });
+    await 等待条件("document.querySelector('.wb-empty .wb-primary:enabled')");
+  }
+  // 动态列表失联即清屏，不能沿用旧版静态条目仍保留上次数据的断言。
   const 场景们 = [
     { 模式: "nonowner", 等待说明: "权限不足" },
-    { 模式: "server500", 等待说明: "刷新失败" },
+    { 模式: "server500", 等待说明: "请求失败（HTTP 500）" },
     { 模式: "network", 等待说明: "无法连接宿主管理服务" },
   ];
   for (const 场景 of 场景们) {
-    const 刷新条件 = 场景.模式 === "nonowner"
-      ? "document.querySelector('.wb-root').innerText.includes('权限不足')"
-      : 场景.模式 === "network"
-        ? "document.querySelector('.wb-root').innerText.includes('刷新失败') && document.querySelector('.wb-root').innerText.includes('无法连接宿主管理服务')"
-        : "document.querySelector('.wb-root').innerText.includes('刷新失败')";
+    const 刷新条件 = "!document.querySelector('.wb-empty') && document.querySelector('.wb-root').innerText.includes(" +
+      JSON.stringify(场景.等待说明) + ")";
 
     // 当前公开复制写入成功：后台刷新失败不得阻止成功反馈
-    await 打开页();
-    await 等待列表();
+    await 打开公开页();
     await 安装模拟剪贴板();
     await 打开使用说明();
     await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
@@ -3736,8 +3766,7 @@ test("C22 说明页公开握手指令复制不被后台刷新失败取消", asyn
     assert.equal(异常们.length, 0);
 
     // 首次公开复制成功，第二次挂起；后台刷新失败后第二次写入失败仍应触发备用复制与失败提示
-    await 打开页();
-    await 等待列表();
+    await 打开公开页();
     await 安装模拟剪贴板();
     await 打开使用说明();
     await 点按钮("复制握手指令", "window.__h.找弹窗('使用说明')");
