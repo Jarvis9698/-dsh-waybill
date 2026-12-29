@@ -8,7 +8,7 @@ import sys
 
 import cryptography
 from waybill_entry import _唯一, _答复, 根目录, 读取, 文件检查
-from waybill_mcp import 原申请, 配对入口, 申请
+from waybill_mcp import 原申请, 配对入口, 调用
 
 
 def 读取端口(cfg):
@@ -58,7 +58,7 @@ def 执行(root, params):
             return _答复("not_submitted", reason="service_unavailable")
         if params is None:
             return {"ready": True}
-        return 申请(params, requests, store.取通道)
+        return 调用(params, requests, store.取通道)
     finally:
         db.close()
 

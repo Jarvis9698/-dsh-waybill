@@ -13,6 +13,7 @@ let 保护 = new Set();
 const 选项 = {
   同步绑定: rows => { 保护 = new Set(rows.map(x => x.target)); },
   parent: realpathSync.native("."), storeId: cfg.storeId,
+  目标简称: () => "隔离测试",
   核对安装: x => x === installer, 允许配对: x => x === installer, 核对管理: x => x === owner, 仍有效: () => true,
   核对目标: x => ["fixture", "fixture-b", "fixture-fork"].includes(x.sessionId) && x.createdAt === 1 && x.revision === 1
 };

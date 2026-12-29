@@ -185,6 +185,12 @@ def 验证(codex, node, root):
             r = call("mcpServer/tool/call", 参数(tid, 邀请))
             return json.loads(r["content"][0]["text"])
 
+        def 绑定(tid):
+            r = call("mcpServer/tool/call", dict(threadId=tid, server="waybill", tool="waybill_list", arguments={}))
+            result = json.loads(r["content"][0]["text"])
+            要求(result["status"] == "ok" and result["next"] is None, "未能核对本对话的绑定")
+            return [row["bindingId"] for row in result["items"]]
+
         def 交错核对():
             顺序 = [b, a, a, b, a, b]
             replies = call.批量核对([参数(tid, 邀请 if tid == a else 乙邀请) for tid in 顺序])
@@ -279,13 +285,17 @@ def 验证(codex, node, root):
             with 服务(codex, work, env) as call:
                 call("thread/resume", dict(params, threadId=a))
                 call("thread/resume", dict(params, threadId=b))
+                重开列表 = 绑定(a)
                 关系 = 核对(a)
+                要求(重开列表 == [关系["bindingId"]] and not 绑定(b), "重开后未能独立找回绑定")
                 要求(关系["status"] == "approved" and 关系["clientId"] == 首单["clientId"] and
                    关系.get("bindingId") and 管理(op="protected"), "已批准关系未恢复")
                 重开服务(3)
+                要求(绑定(a) == 重开列表 and not 绑定(b), "新服务没有按原对话恢复绑定")
                 要求(管理(op="protected") and 核对(a) == 关系 and 核对(b) != 关系, "服务换进程后未认回原绑定")
                 要求(管理(op="revoke", inviteId=邀请["inviteId"]) == {"status": "revoked"}, "无法撤销")
                 重开服务(3)
+                要求(not 绑定(a), "撤权后仍然列出绑定")
                 要求(not 管理(op="protected") and 核对(a) == {"status": "revoked"}, "撤权后重启恢复了旧授权")
                 要求(model.count == 9, "绑定状态复查不应触发模型")
             print("通过：重开 Codex 和 WebServer 后认回原绑定，撤权后再次重开未恢复授权")

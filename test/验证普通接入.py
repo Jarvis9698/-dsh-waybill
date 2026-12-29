@@ -101,35 +101,51 @@ def 验证(codex, node, tmp):
                                 arguments=dict(inviteId=model.invite["inviteId"])))
                     return json.loads(data["content"][0]["text"])
 
+                def 列表(thread_id=tid):
+                    data = call("mcpServer/tool/call", dict(threadId=thread_id, server="waybill",
+                                tool="waybill_list", arguments={}))
+                    result = json.loads(data["content"][0]["text"])
+                    要求(result["status"] == "ok" and result["next"] is None, "当前对话列表不可核实")
+                    return result["items"]
+
+                要求(not 列表(), "新对话已有绑定")
                 first = 转发一次(model.invite)
+                要求(not 列表(), "待确认申请提前生效")
                 if 页面:
                     要求(提交(first) == "approved", "界面尚未批准")
+                    [row] = 列表()
                     approved = 核对()
+                    要求(row == dict(bindingId=approved["bindingId"], title="临时示例对话", bindingUntil=None,
+                                  timeoutMinutes=None, actions=["dispatch", "status", "reply"]), "列表和面板不符")
                     要求(approved["status"] == "approved" and approved["clientId"] == first["clientId"]
                        and approved["bindingId"] and model.count == 2, "原对话未能核对批准结果")
                     要求(提交({"verified": True}) == "revoked", "界面尚未解绑")
-                    要求(核对() == {"status": "revoked"} and model.count == 2, "解除后仍有授权或多调用了模型")
+                    要求(not 列表() and 核对() == {"status": "revoked"} and model.count == 2, "解除后仍有授权或多调用了模型")
                     return
                 要求(提交(dict(first, threadId=tid)) == {"verified": True}, "管理端与 Codex 核对不一致")
                 original = 核对()
                 要求(original == {"status": "rejected"} and model.count == 2, "原对话未能直接核对拒绝结果")
                 pending = 转发一次(提交(original))
                 要求(提交(pending) == {"approved": True}, "批准失败")
+                [row] = 列表()
                 approved = 核对()
+                要求(row["bindingId"] == approved["bindingId"] and row["timeoutMinutes"] == 12
+                   and row["bindingUntil"] and row["title"] == "临时示例对话", "改期与面板不符")
                 要求(approved["status"] == "approved" and set(approved) == {"status", "clientId", "bindingId"},
                    "批准回执不符")
                 要求(提交(approved) == {"restored": True} and 核对() == approved, "重载后未认回原关系")
                 other = call("thread/start", dict(cwd=str(work), modelProvider="local-fixture", sandbox="read-only",
                                                  approvalPolicy="never"))["thread"]["id"]
-                要求(other != tid and 核对(other) == {"status": "unavailable"} and 核对() == approved,
+                要求(other != tid and not 列表(other) and 列表() == [row]
+                   and 核对(other) == {"status": "unavailable"} and 核对() == approved,
                    "同进程的另一条对话不能认回原授权")
                 要求(提交(approved) == {"revoked": True}, "解绑失败")
                 revoked = 核对()
-                要求(revoked == {"status": "revoked"}, "解绑后仍有授权")
+                要求(not 列表() and revoked == {"status": "revoked"}, "解绑后仍有授权")
                 pending = 转发一次(提交(revoked))
                 要求(提交(pending) == {"expired": True}, "限时绑定未到期")
                 expired = 核对()
-                要求(expired == {"status": "expired"} and 提交(expired) == {"empty": True}, "过期授权仍可认回")
+                要求(not 列表() and expired == {"status": "expired"} and 提交(expired) == {"empty": True}, "过期授权仍可认回")
                 要求(model.count == 6, "三张邀请各申请和回复一次，核对状态不应再调用模型")
         finally:
             model.shutdown()

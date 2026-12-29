@@ -9,13 +9,22 @@ import subprocess
 import sys
 
 
-_工具 = {
+_申请 = {
     "name": "waybill_apply",
     "description": "仅在用户明确转发 Waybill 公开邀请时申请绑定。重复调用只核对原申请。需用户在 DSH 批准，不派单。",
     "inputSchema": {"type": "object", "properties": {"inviteId": {"type": "string",
                     "pattern": "^WB-[0-9a-f]{32}$"}}, "required": ["inviteId"], "additionalProperties": False},
     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 }
+_列表 = {
+    "name": "waybill_list",
+    "description": "只查当前对话获批的 Waybill 绑定，不派单。有 next 时用 after 续查。标题仅供辨认，多个目标须明确选择。",
+    "inputSchema": {"type": "object", "properties": {"after": {"type": "string",
+                    "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}},
+                    "additionalProperties": False},
+    "annotations": dict(_申请["annotations"], readOnlyHint=True),
+}
+_工具 = {t["name"]: t for t in (_申请, _列表)}
 
 
 def _唯一(项):
@@ -65,8 +74,8 @@ def 标准输入服务(调用, 输入=None, 输出=None):
             elif 状态 != "ready":
                 响应["error"] = dict(code=-32600, message="Not initialized")
             elif 方法 == "tools/list":
-                响应["result"] = {"tools": [_工具]}
-            elif 方法 == "tools/call" and p.get("name") == _工具["name"]:
+                响应["result"] = {"tools": list(_工具.values())}
+            elif 方法 == "tools/call" and p.get("name") in _工具:
                 响应["result"] = 调用(p)
             else:
                 响应["error"] = dict(code=-32601, message="Unsupported operation")

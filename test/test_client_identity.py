@@ -44,6 +44,19 @@ class 安装与建档(unittest.TestCase):
         with self.assertRaises(ValueError):
             身份.准备程序(self.db, self.服务, "other")
 
+    def test_列出本人不建档也不补建丢失档案(self):
+        store = self.打开()
+        self.assertIsNone(store.取通道(self.甲, 允许新建=False))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM profiles").fetchone()[0], 0)
+        client = store.取通道(self.甲)[0]
+        self.assertEqual(store.取通道(self.甲, 允许新建=False)[0], client)
+        原申请(self.db).取得(self.甲, "WB-" + "0"*32, client)
+        self.db.execute("DELETE FROM profiles")
+        self.db.commit()
+        with self.assertRaises(ValueError):
+            store.取通道(self.甲, 允许新建=False)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM profiles").fetchone()[0], 0)
+
     def test_同一来源并发首次调用仅一个档案(self):
         start = threading.Barrier(6)
 

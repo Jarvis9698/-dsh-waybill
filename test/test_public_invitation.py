@@ -129,7 +129,42 @@ class 公开申请(unittest.TestCase):
         self.assertEqual([调用(), 调用()], ["unknown", "unknown"])
         self.assertEqual(已发, ["apply", "check"])
 
-    def test_标准输入只提供申请拒绝未初始化和重复键(self):
+    def test_列表只认本次来源且不得指定档案(self):
+        已查 = []
+        def 通道(source, *, 允许新建):
+            self.assertFalse(允许新建)
+            已查.append(source)
+            return None
+        def 查(args, meta=None):
+            return 收到(mcp.调用(dict(请求(), name="waybill_list", arguments=args,
+                                    _meta=meta or {"threadId": 甲}), self.store, 通道))
+        for args in (None, {"after": None}, {"bindingId": 甲}, {"client": 档案}, {"inviteId": 邀请},
+                     {"after": 甲, "threadId": 乙}, {"after": ""}, {"after": 甲[:8]}):
+            self.assertEqual(查(args)["reason"], "invalid_parameters")
+        self.assertEqual(查({}, {"threadId": 甲, "sessionId": 乙})["reason"], "source_unavailable")
+        self.assertFalse(已查)
+        self.assertEqual(查({}), dict(status="ok", items=[], next=None))
+        self.assertEqual(已查, [("codex", 甲)])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0], 0)
+
+    def test_列表仅返回本页摘要并拒绝错序和额外字段(self):
+        refs = sorted(str(uuid.uuid4()) for _ in range(5))
+        rows = [dict(bindingId=ref, title="示例🧵"*8, actions=["dispatch", "status", "reply"],
+                     bindingUntil=None, timeoutMinutes=35791) for ref in refs]
+        result = dict(status="ok", items=rows[:4], next=refs[3])
+        ok = mcp._列表结果(result, "")
+        self.assertLess(len(json.dumps(ok)), 4000)
+        self.assertEqual(收到(ok), result)
+        self.assertEqual(收到(mcp._列表结果(dict(result, items=rows[4:], next=None), refs[3]))["items"], rows[4:])
+        for change in (dict(next=refs[4]), dict(items=rows), dict(items=rows[:4][::-1]), dict(extra=True)):
+            with self.assertRaises(ValueError):
+                mcp._列表结果(dict(result, **change), "")
+        for change in (dict(sessionId=甲), dict(title=""), dict(title="\x00"), dict(timeoutMinutes=True),
+                       dict(bindingUntil=False), dict(actions=["approve"]), dict(bindingId=refs[1])):
+            with self.assertRaises(ValueError):
+                mcp._列表结果(dict(result, items=[dict(rows[0], **change), *rows[1:4]]), "")
+
+    def test_标准输入只提供申请和本人列表拒绝未初始化和重复键(self):
         def rpc(method, n, params=None):
             r = dict(jsonrpc="2.0", method=method, params=params or {})
             if n is not None:
@@ -148,5 +183,7 @@ class 公开申请(unittest.TestCase):
         self.assertEqual(len(responses), 6)
         for i in (0, 3, 4):
             self.assertIn("error", responses[i])
-        self.assertEqual([x["name"] for x in responses[2]["result"]["tools"]], ["waybill_apply"])
+        tools = responses[2]["result"]["tools"]
+        self.assertEqual([x["name"] for x in tools], ["waybill_apply", "waybill_list"])
+        self.assertTrue(tools[1]["annotations"]["readOnlyHint"])
         self.assertEqual(收到(responses[-1]["result"])["reason"], "not_paired")

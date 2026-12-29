@@ -111,8 +111,57 @@ def 申请(params, 请求库, 取通道):
     return _答复("unknown", next="check_original")
 
 
+def _绑定号(x):
+    return isinstance(x, str) and _对话.fullmatch(x) and uuid.UUID(x).version == 4
+
+
+def _列表结果(r, after):
+    if (not isinstance(r, dict) or set(r) != {"status", "items", "next"} or r["status"] != "ok"
+            or not isinstance(r["items"], list) or len(r["items"]) > 4):
+        raise ValueError()
+    last = after
+    for row in r["items"]:
+        if not isinstance(row, dict) or set(row) != {"bindingId", "title", "actions", "bindingUntil", "timeoutMinutes"}:
+            raise ValueError()
+        ref, name, end, minutes = row["bindingId"], row["title"], row["bindingUntil"], row["timeoutMinutes"]
+        if (not _绑定号(ref) or ref <= last or row["actions"] != ["dispatch", "status", "reply"]
+                or not isinstance(name, str) or not name.strip() or len(name) > 24
+                or re.search(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]", name)
+                or end is not None and (type(end) is not int or not 0 < end <= 253402300799999)
+                or minutes is not None and (type(minutes) is not int or not 1 <= minutes <= 35791)):
+            raise ValueError()
+        last = ref
+    cursor = r["next"]
+    if cursor is not None and (len(r["items"]) != 4 or cursor != last):
+        raise ValueError()
+    return _答复("ok", items=r["items"], next=cursor)
+
+
+def 调用(params, 请求库, 取通道):
+    if params.get("name") != "waybill_list":
+        return 申请(params, 请求库, 取通道)
+    args = params.get("arguments", {})
+    if (set(params) - {"name", "arguments", "_meta"} or not isinstance(args, dict)
+            or set(args) - {"after"} or ("after" in args and not _绑定号(args["after"]))):
+        return _答复("not_submitted", reason="invalid_parameters")
+    来源 = _来源(params.get("_meta"))
+    if not 来源:
+        return _答复("not_submitted", reason="source_unavailable")
+    if not 取通道:
+        return _答复("not_submitted", reason="not_paired")
+    after = args.get("after", "")
+    try:
+        通道 = 取通道(来源, 允许新建=False)
+        if 通道 is None:
+            return _答复("unavailable") if after else _答复("ok", items=[], next=None)
+        _, 发送 = 通道
+        return _列表结果(发送(dict(op="list", after=after, requestId=str(uuid.uuid4()))), after)
+    except Exception:
+        return _答复("unavailable")
+
+
 def 运行(请求库=None, 取通道=None, 输入=None, 输出=None):
-    return 标准输入服务(lambda p: 申请(p, 请求库, 取通道), 输入, 输出)
+    return 标准输入服务(lambda p: 调用(p, 请求库, 取通道), 输入, 输出)
 
 
 def 配对入口(db, 服务, 端口):

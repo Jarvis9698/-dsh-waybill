@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, randomBytes, sign } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { execFileSync } from "node:child_process";
@@ -129,6 +129,52 @@ test("隔离 DSH 网服热重载，旧安装通道失效，程序不换档，申
   assert.equal(b.api.开始安装(installer).提交({ ...record, programKey: pub() }), false);
   assert.equal(b.api.管理(owner, invite.inviteId).status, "open");
   assert.equal((await 请求(web.port)).status, 200);
+  await b.scope.dispose();
+});
+
+test("身份02 热重载后已核准和核准中的任务请求都失效，原对话重新核对后可用", 平台, async t => {
+  const { cfg, installer, owner, 装入, web } = await 场景(t);
+  cfg.同步绑定 = () => {};
+  await 首次准备身份服务(cfg, installer);
+  const a = await 装入(), { 描述, 提交 } = a.api.开始安装(installer);
+  const service = 描述.service.service, iid = randomUUID(), client = randomUUID(), threadId = randomUUID();
+  const program = generateKeyPairSync("ed25519"), profile = generateKeyPairSync("ed25519");
+  const pub = pair => pair.publicKey.export({ type: "spki", format: "der" }).toString("hex");
+  const 编码 = (...args) => Buffer.from(JSON.stringify(["waybill-id-v2", ...args]));
+  const 签名 = (pair, ...args) => sign(null, 编码(...args), pair.privateKey).toString("hex");
+  const source = createHash("sha256").update(编码("source", service, "codex", threadId)).digest("hex");
+  assert.equal(提交({ service, installation: iid, program: "codex", programKey: pub(program) }), true);
+  function 开始(op, ref, id) {
+    const header = [service, iid, source, client, pub(profile), op, ref, id, randomBytes(16).toString("hex")];
+    return { action: "begin", header, signature: 签名(program, "begin", ...header) };
+  }
+  function 完成(msg, { nonce, deadline }) {
+    return { action: "finish", nonce, proof: 签名(profile, "prove", ...msg.header, nonce, deadline) };
+  }
+  const invitation = a.api.生成(owner, target);
+  const apply = 开始("apply", invitation.inviteId, randomUUID());
+  const challenge = JSON.parse((await 请求(web.port, apply)).data);
+  assert.equal((await 请求(web.port, { ...完成(apply, challenge), threadId })).status, 200);
+  assert.equal(a.api.决定(owner, a.api.列出(owner)[0], "approve", () => true).status, "approved");
+  const [{ bindingId }] = a.api.列出(owner);
+  const body = Buffer.from("仅测试授权，无任务执行器"), action = "dispatch";
+  const task = { action, bindingId, body };
+  const begin = () => 开始(action, bindingId, createHash("sha256").update(body).digest("hex"));
+  const proof = (api, msg = begin()) => 完成(msg, api.开始任务(msg));
+  assert.equal((await 请求(web.port, begin())).status, 400);
+  const first = a.api.核对任务(proof(a.api), task);
+  assert.ok(first.复核());
+  const pending = proof(a.api);
+  await a.scope.dispose();
+  assert.equal(first.复核(), false);
+  const b = await 装入();
+  assert.equal(b.api.核对任务(pending, task), null);
+  const current = b.api.核对任务(proof(b.api), task);
+  assert.ok(current.复核());
+  assert.equal(b.api.列出(owner)[0].callCount, 0);
+  assert.ok(b.api.决定(owner, b.api.列出(owner)[0], "revoke", () => true));
+  assert.equal(current.复核(), false);
+  assert.equal(b.api.核对任务(proof(b.api), task), null);
   await b.scope.dispose();
 });
 

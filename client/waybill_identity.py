@@ -14,7 +14,8 @@ from it_master import _保护绑定数据
 
 
 def _编码(用途, *字段):
-    return json.dumps(["waybill-id-v2", 用途, *字段], ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    # 列表回执含目标简称，按服务端 JSON.stringify 的 UTF-8 字节核验。保留原本机档案编码。
+    return json.dumps(["waybill-id-v2", 用途, *字段], ensure_ascii=用途 != "receipt", separators=(",", ":")).encode("utf-8")
 
 
 def _公钥(key):
@@ -118,7 +119,7 @@ class 本机档案:
             raise ValueError("服务或协议不匹配")
         self.验证服务.verify(bytes.fromhex(reply["signature"]), _编码("hello", self.sid, 2, nonce))
 
-    def 取通道(self, 来源):
+    def 取通道(self, 来源, *, 允许新建=True):
         program, thread = 来源
         if (program != self.program or not isinstance(thread, str) or not 1 <= len(thread) <= 256
                 or thread.strip() != thread or not thread.isprintable()):
@@ -133,6 +134,8 @@ class 本机档案:
                 if (self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='requests'").fetchone()
                         and self.db.execute("SELECT 1 FROM requests WHERE program=? AND thread=? LIMIT 1", 来源).fetchone()):
                     raise ValueError("已有申请但档案丢失")
+                if not 允许新建:
+                    return None
                 client = str(uuid.uuid4())
                 key, blob = _新密钥(_编码("profile", iid, source, client))
                 self.db.execute("INSERT INTO profiles VALUES(?,?,?,?,?)", (*来源, client, key, blob))
@@ -148,7 +151,8 @@ class 本机档案:
 
         def 发送(req):
             复核档案()
-            header = [self.sid, iid, source, client, key, req["op"], req["inviteId"], req["requestId"], secrets.token_hex(16)]
+            ref = req["after"] if req["op"] == "list" else req["inviteId"]
+            header = [self.sid, iid, source, client, key, req["op"], ref, req["requestId"], secrets.token_hex(16)]
             签名 = 安装钥.sign(_编码("begin", *header)).hex()
             r = self.交换(dict(action="begin", header=header, signature=签名))
             nonce, deadline = r["nonce"], r["deadline"]

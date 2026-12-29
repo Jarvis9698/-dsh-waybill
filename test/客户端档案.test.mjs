@@ -16,7 +16,8 @@ function 场景(t) {
   const owner = {}, program = 密钥(), profile = 密钥(), service = randomUUID();
   const 时间 = { now: Date.now() };
   const config = { db, service, 服务私钥: 密钥().privateKey, 时钟: () => 时间.now,
-    允许配对: x => x === owner, 核对管理: x => x === owner, 核对目标: () => true };
+    允许配对: x => x === owner, 核对管理: x => x === owner, 核对目标: () => !时间.占用,
+    目标简称: () => "同名示例🧵".repeat(8) };
   const api = 创建身份入口(config);
   const record = { service, installation: randomUUID(), program: "codex", programKey: 导出(program) };
   const { inviteId } = api.生成(owner, { sessionId: "fixture", createdAt: 1, revision: 1 });
@@ -31,7 +32,7 @@ function 场景(t) {
     return { action: "finish", nonce, proof: 签名(key, "prove", ...h, nonce, deadline),
       ...(h[5] === "apply" && { threadId }) };
   }
-  return { api, owner, 时间, config, record, header, 开始, 证明, db, view: () => api.管理(owner, inviteId) };
+  return { api, owner, 时间, config, program, record, header, 开始, 证明, db, view: () => api.管理(owner, inviteId) };
 }
 
 test("只有管理端能配对，同一程序不覆盖原安装，不接受另一服务", t => {
@@ -132,6 +133,163 @@ test("身份02 批准必须持有完整同版快照、有效档案和保护，�
   assert.deepEqual(查(新), { status: "revoked" });
   assert.ok(新.生成(owner, row));
   assert.deepEqual(查(新), { status: "revoked" });
+});
+
+function 任务场景(t) {
+  const env = 待审批(t);
+  const { api, owner, 恢复, header, 证明, program } = env;
+  恢复(api);
+  function 请求头(op, ref, request) {
+    const data = [...header.slice(0, 5), op, ref, request, randomBytes(16).toString("hex")];
+    return { action: "begin", header: data, signature: 签名(program, "begin", ...data) };
+  }
+  function 对话(op, ref) {
+    const msg = 请求头(op, ref, randomUUID());
+    return JSON.parse(api.交换(证明(api.交换(msg), msg.header)).payload);
+  }
+  function 新增(i = 1, 批准 = true) {
+    const { inviteId } = api.生成(owner, { sessionId: "fixture-" + i, createdAt: i, revision: 1 });
+    assert.equal(对话("apply", inviteId).status, "pending");
+    const 原 = () => api.列出(owner).find(x => x.inviteId === inviteId);
+    if (批准) assert.equal(api.决定(owner, 原(), "approve", () => true).status, "approved");
+    return 原();
+  }
+  function 任务(bindingId, action = "dispatch") {
+    const body = Buffer.from("模拟请求"), digest = createHash("sha256").update(body).digest("hex");
+    const msg = 请求头(action, bindingId, digest);
+    const challenge = api.开始任务(msg);
+    const proof = challenge && 证明(challenge, msg.header);
+    return { msg, proof, check: changes => api.核对任务(proof, { bindingId, body, action, ...changes }) };
+  }
+  return { ...env, 任务, 新增, 列表: (after = "") => 对话("list", after) };
+}
+
+test("身份02 本人列表按绑定号续页，同名可区分，未批准、占用、撤销和其他来源不返回", t => {
+  const { api, owner, 时间, db, 新增, 列表 } = 任务场景(t);
+  const empty = { status: "ok", items: [], next: null };
+  assert.deepEqual(列表(), empty);
+  新增(10, false);
+  assert.deepEqual(列表(), empty);
+  const ids = Array.from({ length: 6 }, (_, i) => {
+    时间.now += 20000; // 保留每分钟五次的申请上限。
+    return 新增(i + 1).bindingId;
+  }).sort();
+  const a = 列表(), b = 列表(a.next);
+  assert.equal(a.next, ids[3]);
+  assert.equal(b.next, null);
+  assert.deepEqual([...a.items, ...b.items], ids.map(bindingId => ({
+    bindingId, title: Array.from("同名示例🧵".repeat(8)).slice(0, 24).join(""),
+    bindingUntil: null, timeoutMinutes: null, actions: ["dispatch", "status", "reply"]
+  })));
+  assert.equal(列表(randomUUID()).status, "unavailable");
+  assert.ok(api.列出(owner).filter(x => x.status === "approved").every(x => x.callCount === 0));
+  时间.占用 = true;
+  assert.deepEqual(列表(), empty);
+  时间.占用 = false;
+  const foreign = randomUUID();
+  db.prepare("UPDATE public_invites SET client=? WHERE binding_id=?").run(foreign, a.next);
+  assert.equal(列表(a.next).status, "unavailable");
+  assert.ok(!列表().items.some(x => x.bindingId === a.next));
+  db.exec("UPDATE verified_profiles SET active=0");
+  assert.equal(列表().status, "unavailable");
+});
+
+test("身份02 同程序下另一已批准对话持有原绑定号也不能取得任务许可", t => {
+  const { api, owner, 任务, 新增, 证明, program, header, 列表 } = 任务场景(t);
+  const a = 新增();
+  const threadId = randomUUID(), profile = 密钥();
+  const source = createHash("sha256").update(JSON.stringify(["waybill-id-v2", "source", header[0], "codex", threadId])).digest("hex");
+  const base = [header[0], header[1], source, randomUUID(), 导出(profile)];
+  function begin(op, ref, id) {
+    const header = [...base, op, ref, id, randomBytes(16).toString("hex")];
+    return { action: "begin", header, signature: 签名(program, "begin", ...header) };
+  }
+  const inv = api.生成(owner, { sessionId: "other", createdAt: 5, revision: 1 });
+  const apply = begin("apply", inv.inviteId, randomUUID());
+  assert.equal(JSON.parse(api.交换({ ...证明(api.交换(apply), apply.header, profile), threadId }).payload).status, "pending");
+  const other = () => api.列出(owner).find(x => x.inviteId === inv.inviteId);
+  assert.ok(api.决定(owner, other(), "approve", () => true));
+  const b = other();
+  assert.deepEqual(列表().items.map(x => x.bindingId), [a.bindingId]);
+  assert.equal(列表(b.bindingId).status, "unavailable");
+  for (const row of [a, b]) {
+    const body = Buffer.from("test");
+    const msg = begin("reply", row.bindingId, createHash("sha256").update(body).digest("hex"));
+    const proof = 证明(api.开始任务(msg), msg.header, profile);
+    const grant = api.核对任务(proof, { bindingId: row.bindingId, action: "reply", body });
+    assert.equal(!!grant?.复核(), row === b);
+    assert.equal(!!任务(row.bindingId).check()?.复核(), row === a);
+  }
+});
+
+test("身份02 任务核对限定服务、原始请求、动作和绑定，身份路由不可消费或返回任务许可", t => {
+  const { api, config, 新增, 任务, db, header, 恢复 } = 任务场景(t);
+  assert.equal(任务(randomUUID()).check(), null);
+  assert.equal(任务(header[6]).proof, null);
+  const { bindingId } = 新增();
+  assert.equal(任务(bindingId, "approve").proof, null);
+  for (const changes of [{ body: Buffer.from("不同内容") }, { action: "status" }, { bindingId: randomUUID() }]) {
+    const { check } = 任务(bindingId);
+    assert.equal(check(changes), null);
+    assert.equal(check(), null);
+  }
+  const { msg, proof, check } = 任务(bindingId);
+  assert.equal(api.交换(msg), null);
+  const 新 = 创建身份入口(config);
+  恢复(新);
+  assert.equal(新.核对任务(proof, {}), null);
+  assert.equal(api.交换(proof), null);
+  assert.equal(check(), null);
+  for (const action of ["dispatch", "status", "reply"]) {
+    const x = 任务(bindingId, action);
+    const grant = x.check();
+    assert.equal(x.check(), null);
+    assert.equal(grant.action, action);
+    assert.equal(grant.bindingId, bindingId);
+    assert.equal(grant.clientId, header[3]);
+    assert.ok(Object.isFrozen(grant) && Object.isFrozen(grant.target) && grant.复核());
+    assert.equal(grant.target.sessionId, "fixture-1");
+  }
+  const active = 任务(bindingId).check();
+  db.exec("UPDATE verified_profiles SET active=0");
+  assert.equal(active.复核(), false);
+  assert.equal(任务(bindingId).check(), null);
+});
+
+test("身份02 任务访问按修订和占位复核，短期访问到期可重新核准，撤权或绑定到期不能续", t => {
+  const { api, owner, 新增, 任务, 时间 } = 任务场景(t);
+  const row = 新增(), id = row.bindingId;
+  const original = 任务(id).check();
+  assert.equal(original.deadline, 时间.now + 30000);
+  时间.now += 30000;
+  assert.equal(original.复核(), false);
+  const reopened = 任务(id).check();
+  assert.ok(reopened.复核());
+  时间.占用 = true;
+  assert.equal(reopened.复核(), false);
+  assert.equal(任务(id).check(), null);
+  时间.占用 = false;
+  assert.equal(reopened.复核(), false);
+  const previous = 任务(id).check();
+  const 正在申请 = 任务(id);
+  const bindingUntil = 时间.now + 5900;
+  assert.ok(api.改期(owner, row, { bindingUntil, timeoutMinutes: 17 }));
+  assert.equal(正在申请.check(), null, "旧请求不能套用新的授权修订");
+  assert.equal(previous.复核(), false);
+  const latest = 任务(id).check();
+  assert.equal(latest.timeoutMinutes, 17);
+  assert.equal(latest.deadline, bindingUntil);
+  assert.ok(latest.复核());
+  时间.now = bindingUntil;
+  assert.equal(latest.复核(), false);
+  assert.equal(任务(id).check(), null);
+  const next = 新增();
+  const reissued = 任务(next.bindingId).check();
+  assert.equal(任务(id).check(), null);
+  assert.ok(reissued.复核());
+  assert.ok(api.决定(owner, next, "revoke", () => true));
+  assert.equal(reissued.复核(), false);
+  assert.equal(任务(next.bindingId).check(), null);
 });
 
 test("期限01 已批准关系改期不换号，旧页、到期、时钟回拨均不能恢复旧权限", t => {
