@@ -259,6 +259,10 @@ async function 演练() {
       const grants = await 请求("grants/overview", "POST");
       assert.equal(grants.status, 200);
       const 总表 = await grants.json();
+      if ("invitationMode" in 总表) {
+        assert.equal(总表.invitationMode, existsSync(join(home, "waybill", "profiles", "web", "identity-pin.json")) ? "public" : "unpaired");
+        delete 总表.invitationMode;
+      }
       if (浏览器演练 && "targetView" in 总表) {
         assert.match(总表.targetView, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
         delete 总表.targetView;
@@ -293,7 +297,18 @@ async function 演练() {
           res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(html);
         } });
       const 结束 = once(process, "disconnect");
+      const 配对 = once(process, "message");
       process.send(origin);
+      if ((await Promise.race([配对, 结束]))[0] === "pair") {
+        const { 安装Codex接入 } = await import(pathToFileURL(join(包, "lib/index.js")).href);
+        const { storeId } = ce.load().profile.patches.at(-1).config;
+        await 安装Codex接入(ctx, { 库号: storeId, 核对许可: () => true, async 交付(描述, 提交) {
+          const record = once(process, "message");
+          process.send(描述);
+          assert.equal(提交((await Promise.race([record, 结束]))[0]), true);
+        } });
+        process.send(true);
+      }
       await 结束;
       const config = ce.load().profile.patches.at(-1).config;
       assert.equal(config.mode, "personal-panel");
@@ -533,16 +548,22 @@ async function 演练() {
         await assert.rejects(安装Codex接入(ctx, { ...预检, 库号: randomUUID(), 核对许可: () => true }));
         assert.equal(existsSync(pin), false);
         assert.equal(existsSync(join(fixed, "identity-v1")), false);
-        const 选中 = async (post = 请求) => {
+        const 选中 = async (post = 请求, 公开 = true) => {
           const { items } = await (await post("sessions/list", "POST")).json();
           assert.equal(items.length, 1);
-          const page = await (await post("sessions/preview", "POST", { choiceId: items[0].choiceId })).json();
+          const page = await (await post("sessions/preview", "POST", { choiceId: items[0].choiceId, ...(公开 && { flow: "public" }) })).json();
           assert.ok(page.selectionId);
+          if (公开) {
+            assert.equal(page.flow, "public");
+            assert.equal(page.bindingUntil, null);
+            assert.equal(page.timeoutMinutes, null);
+            assert.ok(!("expiresAt" in page));
+          }
           return { selectionId: page.selectionId };
         };
         const 邀请 = (selection, post = 请求, terms = { bindingUntil: null, timeoutMinutes: null }) =>
           post("sessions/invite", "POST", { ...selection, ...terms });
-        assert.equal((await 邀请(await 选中())).status, 409);
+        assert.equal((await 邀请(await 选中(请求, false))).status, 409);
         await 安装Codex接入(ctx, { 库号: config.storeId, 核对许可: () => true, async 交付(描述, 提交) {
           await assert.rejects(安装Codex接入(ctx, { ...预检, 核对许可: () => true }));
           send(描述);
@@ -559,7 +580,9 @@ async function 演练() {
         });
         // 两个登录页同时选中同一对话，旧入口先发码时，公开邀请也必须让位。
         const reserved = await 选中();
-        const legacy = await 另一登录("invitations/issue", "POST", await 选中(另一登录));
+        const oldSelection = await 选中(另一登录, false);
+        assert.equal((await 邀请(oldSelection, 另一登录)).status, 409);
+        const legacy = await 另一登录("invitations/issue", "POST", oldSelection);
         assert.equal(legacy.status, 200);
         await legacy.body.cancel();
         assert.equal((await 邀请(reserved)).status, 409);
@@ -585,8 +608,12 @@ async function 演练() {
         const 改期 = (row, bindingUntil, timeoutMinutes, post = 请求) =>
           post("sessions/terms", "POST", { actionId: row.publicAction, bindingUntil, timeoutMinutes });
         const 来源 = (row, post = 请求) => post("sessions/source", "POST", { publicView: row.publicView });
-        assert.equal((await 邀请(await 选中())).status, 200);
+        const 指令 = (row, post = 请求) => post("sessions/instruction", "POST", { publicView: row.publicView });
+        const issued = await (await 邀请(await 选中())).json();
         const [first] = await overview(), [next] = await overview();
+        assert.equal(first.publicView, issued.publicView);
+        assert.equal((await 指令(first, 另一登录)).status, 409);
+        assert.equal((await (await 指令(first)).json()).instruction, issued.instruction);
         assert.ok(first.publicView && first.publicView === next.publicView);
         assert.notEqual(first.publicAction, next.publicAction);
         assert.equal((await dismiss(first, "cancel")).status, 409);
@@ -597,6 +624,8 @@ async function 演练() {
         assert.equal((await dismiss(next, "cancel")).status, 409);
         assert.deepEqual(await overview(), []);
         const stale = await 选中(), chosen = await 选中(), concurrent = await 选中(另一登录);
+        assert.equal((await 指令(first)).status, 409);
+        assert.equal((await 请求("invitations/issue", "POST", chosen)).status, 409);
         assert.equal((await 邀请(chosen, 另一登录)).status, 409);
         assert.equal((await 邀请(stale)).status, 409);
         assert.equal((await 邀请({ ...chosen, sessionId: 样本.live.id })).status, 400);
@@ -622,13 +651,16 @@ async function 演练() {
         assert.equal((await 改期(open, null, 13, 另一登录)).status, 409);
         assert.equal((await 改期(open, null, 0)).status, 400);
         assert.equal((await 改期(open, null, 13)).status, 200);
+        assert.equal((await 指令(open)).status, 409);
         const [extended] = await overview();
+        assert.equal((await (await 指令(extended)).json()).instruction, result.instruction);
         assert.equal(extended.deadline, open.deadline);
         assert.equal(extended.bindingUntil, null);
         assert.notEqual(open.publicView, first.publicView);
         assert.equal((await dismiss(next, "cancel")).status, 409);
         send(result);
         const receipt = await receive();
+        assert.equal((await 指令(extended)).status, 409);
         assert.equal((await dismiss(open, "cancel")).status, 409);
         const [initial] = await overview();
         assert.equal(initial.timeoutMinutes, 13);

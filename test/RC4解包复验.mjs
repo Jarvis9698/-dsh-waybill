@@ -109,7 +109,9 @@ export async function 演练({ 场景, 样本, 根, home, 包, patchPath, ce, �
     return x;
   };
   const 空 = async n => {
-    assert.deepEqual(await 调("grants/overview"), { ok: true, bound: [], pending: [] });
+    const { invitationMode, ...总表 } = await 调("grants/overview");
+    if (invitationMode !== undefined) assert.equal(invitationMode, "unpaired");
+    assert.deepEqual(总表, { ok: true, bound: [], pending: [] });
     assert.deepEqual((await 调("grants/indicators")).items, []);
     const { capabilities } = await (await 请求("overview")).json();
     assert.equal(capabilities.dynamicBinding, true);

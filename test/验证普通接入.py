@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import hashlib
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -47,14 +48,34 @@ def 宿主(node, cwd):
         proc.stdin.close()
 
 
+@contextmanager
+def 页面通道():
+    def 读取():
+        return json.loads(input())
+
+    def 提交(msg):
+        print(json.dumps(msg), flush=True)
+        return 读取()
+
+    yield 读取, 提交
+
+
 def 验证(codex, node, tmp):
     root, home, work = tmp / "installer", tmp / "home", tmp / "empty"
     home.mkdir()
     work.mkdir()
     data = 组包(repo / "client")
-    with 宿主(node, tmp) as (读取, 提交), ThreadingHTTPServer(("127.0.0.1", 0), 固定响应) as model:
+    页面 = node == "--browser"
+    with (页面通道() if 页面 else 宿主(node, tmp)) as (读取, 提交), ThreadingHTTPServer(("127.0.0.1", 0), 固定响应) as model:
         首次准备(root, 读取(), 提交, data, hashlib.sha256(data).hexdigest())
-        model.invite = 读取()
+        if 页面:
+            # 仅接收页面内存剪贴板的全文，宿主不得另外提供邀请号或替换指令。
+            text = 提交({"ready": True})
+            ids = re.findall(r"WB-[0-9a-f]{32}", text)
+            要求(len(ids) == 1, "页面指令应仅包含一张邀请")
+            model.invite = dict(instruction=text, inviteId=ids[0])
+        else:
+            model.invite = 读取()
         model.count, model.call_id, model.output = 0, None, None
         env = 隔离环境(home, model.server_port)
         path = home / "config.toml"
@@ -81,6 +102,14 @@ def 验证(codex, node, tmp):
                     return json.loads(data["content"][0]["text"])
 
                 first = 转发一次(model.invite)
+                if 页面:
+                    要求(提交(first) == "approved", "界面尚未批准")
+                    approved = 核对()
+                    要求(approved["status"] == "approved" and approved["clientId"] == first["clientId"]
+                       and approved["bindingId"] and model.count == 2, "原对话未能核对批准结果")
+                    要求(提交({"verified": True}) == "revoked", "界面尚未解绑")
+                    要求(核对() == {"status": "revoked"} and model.count == 2, "解除后仍有授权或多调用了模型")
+                    return
                 要求(提交(dict(first, threadId=tid)) == {"verified": True}, "管理端与 Codex 核对不一致")
                 original = 核对()
                 要求(original == {"status": "rejected"} and model.count == 2, "原对话未能直接核对拒绝结果")
@@ -111,6 +140,8 @@ def 验证(codex, node, tmp):
 if __name__ == "__main__":
     要求(sys.platform == "win32" and len(sys.argv) == 3, "请指定 Codex 和 Node")
     for value, name in zip(sys.argv[1:], ("codex.exe", "node.exe")):
+        if name == "node.exe" and value == "--browser":
+            continue
         p = Path(value)
         要求(p.is_absolute() and p.is_file() and p.name.lower() == name, "入口无效")
     with tempfile.TemporaryDirectory(prefix="waybill-ordinary-") as tmp:
