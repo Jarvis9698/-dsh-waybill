@@ -337,17 +337,20 @@ for (const 变化 of ["解绑", "改期", "到期", "写回前失权"]) {
 }
 
 test("派单01 重复签发相同任务只投一次，领取才计数，重开仍可查原回执", async t => {
-  const { 请求, taskId, 投递, stop, db, config, 恢复 } = 派单场景(t);
+  const { 请求, taskId, 投递, stop, db, config, 恢复, api, owner, bindingId } = 派单场景(t);
   const 原 = "原文 🧵\n 第二行 ";
   const 次数 = () => db.prepare("SELECT sum(calls) n FROM public_invites").get().n;
+  const 显示 = service => service.核实次数(service.列出(owner)).get(bindingId);
   assert.deepEqual(请求(), { taskId, state: "unknown" });
   assert.equal(请求(原).state, "accepted");
   assert.equal(请求(原).state, "accepted");
   assert.equal(请求("改写").state, "conflict");
   assert.equal(次数(), 0);
+  assert.equal(显示(api), 0);
   assert.equal(投递[0].text, 原);
   投递[0].记领取();
   assert.equal(请求().state, "running");
+  assert.equal(显示(api), 1);
   assert.throws(投递[0].记领取);
   stop.resolve("completed");
   await new Promise(setImmediate);
@@ -357,8 +360,67 @@ test("派单01 重复签发相同任务只投一次，领取才计数，重开�
   assert.equal(请求(原, { service }).state, "completed");
   assert.equal(投递.length, 1);
   assert.equal(次数(), 1);
+  assert.equal(显示(service), 1);
   assert.ok(!JSON.stringify(db.prepare("SELECT * FROM public_tasks").all()).includes("原文"));
 });
+
+for (const 结单也失败 of [false, true]) {
+  test("派单01 领取计数写入中断后保留待核实和解绑，重开不补投，结单写入失败=" + 结单也失败, async t => {
+    const { api, owner, bindingId, 请求, 投递, stop, db, config, 恢复, 新增 } = 派单场景(t);
+    const 另一单 = 新增(2);
+    const 读 = service => service.列出(owner).find(x => x.bindingId === bindingId);
+    assert.equal(请求("原文").state, "accepted");
+    const 次数 = service => service.核实次数(service.列出(owner));
+    assert.equal(次数(api).get(bindingId), 0);
+    db.exec("CREATE TRIGGER lost BEFORE UPDATE OF calls ON public_invites BEGIN SELECT RAISE(ABORT,'full'); END");
+    assert.throws(投递[0].记领取, /full/);
+    db.exec("DROP TRIGGER lost");
+    assert.equal(db.prepare("SELECT state FROM public_tasks").get().state, "accepted");
+    assert.equal(次数(api).has(bindingId), false, "已观察领取后不能沿用事务回滚后的零次");
+    if (结单也失败) db.exec("CREATE TRIGGER lost BEFORE UPDATE ON public_tasks BEGIN SELECT RAISE(ABORT,'full'); END");
+    stop.resolve("needs_review");
+    await new Promise(setImmediate);
+    if (结单也失败) db.exec("DROP TRIGGER lost");
+    assert.equal(db.prepare("SELECT state FROM public_tasks").get().state, 结单也失败 ? "accepted" : "needs_review");
+    assert.equal(请求().state, "needs_review");
+    assert.equal(次数(api).has(bindingId), false);
+    assert.ok(api.关系有效(读(api)));
+    const 新 = 创建身份入口(config);
+    恢复(新);
+    const 原页 = 读(新);
+    assert.equal(原页.callCount, 0, "不改动授权快照");
+    assert.equal(次数(新).has(bindingId), false);
+    assert.equal(次数(新).get(另一单.bindingId), 0);
+    assert.equal(db.prepare("SELECT sum(calls) n FROM public_invites").get().n, 0);
+    assert.equal(请求("原文", { service: 新 }).state, "needs_review");
+    assert.equal(投递.length, 1);
+    assert.ok(新.关系有效(原页));
+    assert.equal(新.决定(owner, { ...原页, callCount: 1 }, "revoke", () => true), null);
+    assert.deepEqual(新.改期(owner, 原页, { bindingUntil: null, timeoutMinutes: 5 }),
+      { status: "updated", bindingUntil: null, timeoutMinutes: 5 });
+    assert.equal(新.决定(owner, 原页, "revoke", () => true), null);
+    assert.deepEqual(新.决定(owner, 读(新), "revoke", () => true), { status: "revoked" });
+  });
+}
+
+for (const state of ["not_sent", "expired_unclaimed", "running"]) {
+  test("派单01 重开仍能核对明确的领取次数：" + state, async t => {
+    const { api, owner, bindingId, 请求, 投递, stop, config, 恢复 } = 派单场景(t);
+    assert.equal(请求("原文").state, "accepted");
+    const 已领取 = state === "running";
+    if (已领取) 投递[0].记领取();
+    else stop.resolve(state);
+    await new Promise(setImmediate);
+    const 次数 = service => service.核实次数(service.列出(owner)).get(bindingId);
+    assert.equal(次数(api), 已领取 ? 1 : 0);
+    const 新 = 创建身份入口(config);
+    恢复(新);
+    assert.equal(请求(undefined, { service: 新 }).state, 已领取 ? "needs_review" : state);
+    assert.equal(次数(新), 已领取 ? 1 : 0);
+    stop.resolve("completed");
+    await new Promise(setImmediate);
+  });
+}
 
 test("派单01 字节变化、非法正文、无授权和写盘失败均不调用执行器", t => {
   const { 请求, 投递, taskId, db } = 派单场景(t);

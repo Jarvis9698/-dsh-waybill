@@ -20,7 +20,7 @@ import { 初始化个人面板, 核对个人面板 } from "../lib/panel-reservat
 const 场景 = process.argv[2];
 const 跨代 = 场景.startsWith("B-跨代");
 const 双包 = 场景.startsWith("D-") ? await import("./RC4解包复验.mjs") : null;
-const 同代 = process.send && ["B-同代空闲", "B-同代在途", "B-同代撤权"].includes(场景) ? await import("./同代解包.mjs") : null;
+const 同代 = process.send && ["B-同代空闲", "B-同代在途", "B-同代核查", "B-同代撤权"].includes(场景) ? await import("./同代解包.mjs") : null;
 const 浏览器演练 = !!同代 || (场景 === "B-浏览器" && !!process.send);
 const 页面请求 = 浏览器演练 && once(process, "message");
 const 依赖 = [process.env.DSH_RUNTIME_NODE_MODULES, process.env.DSH_NODE_MODULES,
@@ -171,6 +171,13 @@ async function 启动替身() {
   const 示例 = 浏览器演练 || 重叠 || 场景 === "B-程序安装";
   const header = { id: "session-" + randomUUID(), createdAt: Date.now(), ...(重叠 && { cwd: home }) };
   const live = { id: header.id, header };
+  const 历史 = [];
+  if (场景 === "B-同代核查") {
+    Object.assign(live, { seq: 0, inheritedEventCount: 0,
+      isOwnSeq: seq => seq >= 0 && seq < 历史.length,
+      readEvents: async (from, to) => 历史.slice(from, to) });
+    ctx.provide("jobs", { list: id => { assert.equal(id, live.id); return []; } });
+  }
   ctx.provide("systemPrompt", { tools() {}, section() {}, getSectionOrder: () => 0 });
   ctx.plugin((await 加载("dsh-tools")).ToolsService);
   const messages = [], agents = new Map();
@@ -178,8 +185,11 @@ async function 启动替身() {
     async whenIdle() {},
     followup(msg) {
       messages.push(msg);
-      const 发 = (type, data) => ctx.emit("session/event", live, { type, data,
-        ...(type.endsWith("/message") && { surfaceOp: "append" }) });
+      const 发 = (type, data) => {
+        const event = { type, data, ...(type.endsWith("/message") && { surfaceOp: "append" }) };
+        if (场景 === "B-同代核查") 历史.push({ ...event, seq: live.seq++ });
+        ctx.emit("session/event", live, event);
+      };
       this.status = "running";
       const turn = messages.length;
       发("turn/start", { turn });
@@ -210,7 +220,7 @@ async function 启动替身() {
     return { agent };
   } });
   const 撤回代理 = 场景 !== "B-缺代理" && ctx.provide("agents", agents);
-  ctx.provide("sessions", { flush: s => s === live, get: id => 示例 && id === live.id ? live : undefined });
+  ctx.provide("sessions", { flush: async s => s === live, get: id => 示例 && id === live.id ? live : undefined });
   ctx.provide("sessionQuery", { listSessions: () => 示例 ? [{ header, live: true }] :
     ["B-全新", "B-断线"].includes(场景) ? [] : assert.fail("不应读取对话") });
   ctx.provide("sessionProjections", { getProjections: () => ({ values: { title: "临时示例对话" } }) });
@@ -477,21 +487,39 @@ async function 演练() {
         assert.equal(existsSync(fixed), false);
         assert.equal(readFileSync(join(coord, "locks", "unrelated"), "utf8"), "keep");
       };
-      const 占用 = (待补记 = false) => {
+      const 占用 = (待补记 = false, consumer) => {
         const db = new DatabaseSync(oldDB);
         const bindingId = "23b56beb-814e-45e9-8c57-844729760eb8";
         const entries = JSON.stringify(待补记 ?
           { entries: [], claims: [[bindingId, 1, "8e539db5-0c08-4b36-9467-4317b20ceb8f"]] } :
-          [{ sessionId: "old", bindingId, revision: 1 }]);
+          [{ sessionId: "old", bindingId, revision: 1, consumer }]);
         try {
           db.prepare("UPDATE reservations SET entries=?, checksum=?").run(entries,
             createHash("sha256").update(旧配置.storeId).update(entries).digest("hex"));
         } finally { db.close(); }
       };
       if (场景 === "B-跨代占位" || 场景 === "B-跨代待补记") {
-        占用(场景 === "B-跨代待补记");
-        for (const op of ["status", "preview"]) assert.equal((await 设置(op)).reason, "setup_pending");
-        空闲();
+        async function 核实阻止(consumer, reason = "setup_pending") {
+          占用(场景 === "B-跨代待补记", consumer);
+          const 写入后 = readFileSync(oldDB);
+          for (const op of ["status", "preview"]) {
+            assert.deepEqual(await 设置(op), { status: 409, ok: false, reason });
+            assert.deepEqual(readFileSync(oldDB), 写入后);
+            空闲();
+          }
+        }
+        await 核实阻止();
+        if (场景 === "B-跨代占位") {
+          // 按 RC.8 的字段顺序和物理目录标记构造已投递、尚未确认收尾的对话。
+          const s = fs.lstatSync(coord, { bigint: true });
+          const 标记 = createHash("sha256").update(旧配置.storeId)
+            .update(JSON.stringify([coord, String(s.dev), String(s.ino)])).digest("hex");
+          const consumer = { kind: "session", coord: 标记, life: randomUUID(), token: randomUUID(),
+            pending: { id: randomUUID(), proof: null }, releasing: false };
+          await 核实阻止(consumer);
+          // 外层校验值仍正确，但缺少 RC.8 对话执行所需的 proof 字段。
+          await 核实阻止({ ...consumer, pending: { id: consumer.pending.id } }, "setup_review");
+        }
         return;
       }
       if (场景 === "B-跨代在用") {
@@ -1192,6 +1220,34 @@ async function 演练() {
       assert.equal(列表.ok, true);
       assert.deepEqual(列表.items, []);
       assert.ok(列表.confirmBy > Date.now());
+    }
+    if (场景 === "B-全新" && process.platform === "win32") {
+      // 只测安装前的管理路由。临时包占位和不存在的解释器都不能运行。
+      const { 本机安装环境 } = await import(pathToFileURL(join(包, "lib/identity-panel.js")).href);
+      const 原环境 = 本机安装环境.取得, user = join(根, "临时客户端");
+      mkdirSync(user);
+      const 组件 = join(包, "lib/waybill-codex.pyz");
+      if (!existsSync(组件)) writeFileSync(组件, "", { flag: "wx" });
+      async function 检查目录(CODEX_HOME, reason = "codex_home_missing") {
+        本机安装环境.取得 = () => ({ python: join(user, "unused.exe"),
+          用户环境: { USERPROFILE: user, LOCALAPPDATA: user, CODEX_HOME } });
+        const { installId, invitationMode } = await (await 请求("grants/overview", "POST")).json();
+        assert.equal(invitationMode, "unpaired");
+        const r = await 请求("sessions/install", "POST", { installId });
+        assert.equal(r.status, 409);
+        assert.deepEqual(await r.json(), { ok: false, reason });
+        assert.equal(existsSync(join(fixed, "identity-pin.json")) || existsSync(join(fixed, "identity-v1")), false);
+      }
+      try {
+        await 检查目录();
+        assert.deepEqual(readdirSync(user), []);
+        mkdirSync(join(user, ".codex"));
+        await 检查目录(join(user, "自定义目录"));
+        // 默认目录存在但没有 config.toml，继续到既有的解释器校验，不能误报目录缺失。
+        await 检查目录(undefined, "install_unknown");
+        assert.deepEqual(readdirSync(user), [".codex"]);
+        assert.deepEqual(readdirSync(join(user, ".codex")), []);
+      } finally { 本机安装环境.取得 = 原环境; }
     }
     assert.equal((await 设置("status", { reviewId }, { "X-Test": otherKey })).status, 409);
     assert.equal((await 设置("confirm", x)).status, 409);

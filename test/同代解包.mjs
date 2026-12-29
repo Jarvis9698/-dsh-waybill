@@ -36,7 +36,8 @@ export function 装入(包, index) {
 }
 
 export async function 演练({ 安装, 场景, 样本, 包, 根, home, patchPath, 管理器, 条目, 复核, 请求, 设置, 结束 }) {
-  const 在途 = 场景 === "B-同代在途", 已撤权 = 场景 === "B-同代撤权";
+  const 核查 = 场景 === "B-同代核查";
+  const 在途 = 核查 || 场景 === "B-同代在途", 已撤权 = 场景 === "B-同代撤权";
   const 数量 = 在途 ? 3 : 2;
   const { python, package: 来源文件 } = 安装;
   const local = dirname(来源文件), codex = join(local, "home");
@@ -94,12 +95,22 @@ export async function 演练({ 安装, 场景, 样本, 包, 根, home, patchPath
   assert.equal(!!(await (await 请求("overview")).json()).capabilities.pendingCleanup, 在途);
   检查();
   await 替代确认();
+  const 收尾 = 核查 && once(process, "message");
   process.send({ loaded: true });
+  if (核查) {
+    const [msg] = await Promise.race([收尾, 结束]);
+    assert.deepEqual(msg, { finish: true });
+    检查();
+    样本.agent.finish();
+    assert.equal(样本.agent.status, "idle");
+    assert.equal((await 读表())[0].targetAvailable, false, "原任务结束仍要核查");
+    process.send({ finished: true });
+  }
   await 结束;
   assert.equal(count, 4);
   assert.deepEqual(await 读表(), []);
   assert.deepEqual(快照(), 基线);
   assert.equal(样本.messages.length, 已撤权 ? 2 : 3);
-  assert.equal(样本.agent.status, 在途 ? "running" : "idle");
-  if (在途) 样本.agent.finish();
+  assert.equal(样本.agent.status, 在途 && !核查 ? "running" : "idle");
+  if (在途 && !核查) 样本.agent.finish();
 }

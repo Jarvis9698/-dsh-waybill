@@ -903,7 +903,8 @@ async function 页面申请(宿主, env, 同代) {
     assert.equal(await 求值(次数), "0");
     assert.deepEqual(await 对话("dispatch-two"), { tasks: 2 });
     await 点按钮("刷新");
-    await 等待条件(次数 + " === " + (同代 === "busy" ? "'3'" : "'2'"));
+    const 在途 = 同代 === "busy" || 同代 === "review";
+    await 等待条件(次数 + " === " + (在途 ? "'3'" : "'2'"));
     async function 解绑() {
       await 求值("document.querySelector('tr[data-binding-status=bound] button.wb-title-btn').click()");
       await 点可用按钮("解除绑定");
@@ -922,14 +923,24 @@ async function 页面申请(宿主, env, 同代) {
       const 界面 = 已撤权 ? ".wb-empty .wb-primary:enabled" : "tr[data-binding-status=bound]";
       await 等待条件("!window.__旧页 && document.body.innerText.includes('0.8.0-rc.2') && document.querySelector('" + 界面 + "')", 12000, "实际新版应恢复绑定");
       await 记录页面请求();
-      assert.equal(await 求值(次数 + " ?? null"), 已撤权 ? null : 同代 === "busy" ? "3" : "2");
-      assert.equal((await 页面文本()).includes("核查旧任务"), 同代 === "busy");
+      assert.equal(await 求值(次数 + " ?? null"), 已撤权 ? null : 在途 ? "3" : "2");
+      assert.equal((await 页面文本()).includes("核查旧任务"), 在途);
       await 点按钮("使用说明");
       await 等待条件("!!window.__h.找弹窗('使用说明')");
       await 等待说明按钮("检查 Codex 接入");
       await 点按钮("检查 Codex 接入");
       await 等待条件("document.body.innerText.includes('已更新 Codex 接入组件')", 24000, "真实新版组件未生效");
       assert.deepEqual(await 对话("updated"), { checked: true });
+      if (同代 === "review") {
+        assert.deepEqual(await 安装({ finish: true }), { finished: true });
+        await 点按钮("核查旧任务");
+        await 等待条件("document.querySelector('.wb-cleanup button')?.textContent.includes('临时示例对话')");
+        await 求值("document.querySelector('.wb-cleanup button').click()");
+        await 等待条件("document.body.innerText.includes('确认释放占位')");
+        await 点按钮("确认释放占位");
+        await 等待条件("document.body.innerText.includes('旧占位已释放') && !document.querySelector('.wb-cleanup')");
+        assert.deepEqual(await 对话("released"), { checked: true });
+      }
       await 点按钮("刷新");
       await 等待条件(已撤权 ? "!!document.querySelector('.wb-empty .wb-primary:enabled')" : 次数 + " === '3'");
     }
@@ -953,7 +964,7 @@ async function 记录页面请求() {
 async function 首次使用(配对, 同代) {
   const { NODE_TEST_CONTEXT, ...env } = process.env;
   env.TEMP = env.TMP = env.TMPDIR = 轮次.夹具目录;
-  const 子 = fork(join(此处, "首次准备宿主.mjs"), [同代 ? { idle: "B-同代空闲", busy: "B-同代在途", revoked: "B-同代撤权" }[同代] : "B-浏览器"], {
+  const 子 = fork(join(此处, "首次准备宿主.mjs"), [同代 ? { idle: "B-同代空闲", busy: "B-同代在途", review: "B-同代核查", revoked: "B-同代撤权" }[同代] : "B-浏览器"], {
     execArgv: ["--expose-internals"], env, windowsHide: true, timeout: 同代 ? 155000 : 80000 });
   const 已退出 = once(子, "exit");
   try {
@@ -999,7 +1010,7 @@ test("接入02 同一张邀请从页面复制到 Codex 申请、页面批准、�
   { timeout: 90000, skip: !process.env.WAYBILL_TEST_CODEX && "需指定隔离测试的 Codex 入口" }, () => 首次使用(true));
 
 if (process.env.WAYBILL_TEST_08_OLD || process.env.WAYBILL_TEST_08_NEW) {
-  for (const mode of ["idle", "busy", "revoked"]) test("验收01 同代实包 " + mode, { timeout: 170000 }, async () => {
+  for (const mode of ["idle", "busy", "review", "revoked"]) test("验收01 同代实包 " + mode, { timeout: 170000 }, async () => {
     assert.ok(process.env.WAYBILL_TEST_CODEX && process.env.WAYBILL_TEST_08_OLD && process.env.WAYBILL_TEST_08_NEW);
     await 首次使用(true, mode);
   });
@@ -1558,8 +1569,11 @@ test("派单02 旧任务核查按需展开，取消、响应错位、明确确�
   await 等字("核查旧任务");
   过期 = false;
   await 预览();
+  assert.match(await 页面文本(), /仍有效的绑定可继续使用/);
   await 点按钮("确认释放占位");
   await 等字("旧占位已释放");
+  assert.match(await 页面文本(), /绑定状态和原任务结果未改动/);
+  assert.doesNotMatch(await 页面文本(), /原授权已失效/);
   await 等待条件("!document.querySelector('.wb-cleanup')");
   assert.deepEqual(d.请求().filter(([op]) => op === "cleanup/confirm"),
     Array(3).fill(["cleanup/confirm", { reviewId, confirmed: true }]));
@@ -1714,6 +1728,43 @@ test("派单03 直选默认不限时，预览设限，详情与审批改期独�
 });
 
 const 公开设置 = { bindingUntil: null, timeoutMinutes: null, actions: ["dispatch", "status", "reply"] };
+test("接入01 核对接入期间不接受新增，缺少 Codex 目录时明确未提交", async () => {
+  const d = 直选样本(), installId = crypto.randomUUID();
+  Object.assign(d.表, { invitationMode: "public", installId });
+  d.sessions = () => [409, { ok: false, reason: "codex_home_missing" }];
+  await 打开页({ 动态: d, 条目们: [] });
+  await 等待条件("document.querySelector('.wb-empty .wb-primary:enabled')");
+  await 打开使用说明();
+  await 核对直选弹窗("检查 Codex 接入", "生成邀请");
+  await 求值(`const 原请求 = window.fetch;
+    window.fetch = async (...args) => {
+      if (String(args[0]).endsWith('/sessions/install')) await new Promise(ok => window.放行检查 = ok);
+      return 原请求(...args);
+    }; true`);
+  await 点按钮("检查 Codex 接入");
+  await 等待条件("window.放行检查 && document.querySelector('.wb-empty .wb-primary:disabled')");
+  await 点按钮("＋ 新增绑定");
+  assert.equal(await 求值("!!document.querySelector('dialog[open]')"), false);
+  await 求值("window.放行检查();true");
+  await 等待条件("document.body.innerText.includes('未提交安装') && document.querySelector('.wb-empty .wb-primary:enabled')");
+  assert.match(await 页面文本(), /先启动一次 Codex/);
+  assert.deepEqual(d.请求(), [["sessions/install", { installId }]]);
+});
+
+test("派单01 公开绑定计数不确定时保留详情与解绑入口", async () => {
+  const d = 直选样本();
+  d.表.invitationMode = "public";
+  d.表.bound = [{ ...公开设置, title: "临时测试", sessionShort: "babe1234", targetAvailable: true,
+    program: "codex", clientId: crypto.randomUUID(), publicView: crypto.randomUUID(), publicAction: crypto.randomUUID(),
+    callCount: null, callCountReason: "unverified" }];
+  await 打开页({ 动态: d, 条目们: [] });
+  await 等待条件("document.querySelector('tr[data-binding-status=bound] .wb-num')?.textContent === '—'");
+  assert.match(await 页面文本(), /领取记录待核实/);
+  await 求值("document.querySelector('tr[data-binding-status=bound] button.wb-title-btn').click()");
+  await 核对直选弹窗("领取记录待核实", "解除绑定");
+  assert.deepEqual(d.请求(), []);
+});
+
 test("接入02 新预览拒绝旧码响应，丢失生成回执不重试，两项期限分别提交", async () => {
   const d = 直选样本(), 原 = d.sessions;
   d.表.invitationMode = "public";
@@ -1893,6 +1944,7 @@ test("接入02 批准前复核两项期限，永久绑定可重开和解绑，�
   await 等待条件("document.querySelector('tr[data-binding-status=bound] button.wb-title-btn')");
   await 求值("document.querySelector('tr[data-binding-status=bound] button.wb-title-btn').click()");
   await 核对直选弹窗("绑定详情", "Codex", pending.clientId, "解除绑定");
+  await 核对直选弹窗("明确交代任务", "禁止动态提问");
   await 点按钮("解除绑定");
   await 点按钮("确认解绑");
   await 等待条件("document.body.innerText.includes('已解除绑定')");
@@ -3024,7 +3076,10 @@ test("C4 使用说明可离线：管理数据失败/无权限/零绑定时仍可
     const 说明 = await 求值("window.__h.找弹窗('使用说明').innerText");
     assert.ok(说明.includes("握手"));
     const 文案 = await 求值("window.__h.找弹窗('使用说明').querySelector('textarea').value");
-    assert.ok(文案.includes("handshake --json"));
+    if (场景.总览模式) {
+      assert.match(文案, /waybill_check/);
+      assert.doesNotMatch(文案 + 说明, /DSH_WAYBILL_|handshake --json|8 小时|已配对 Codex/);
+    } else assert.ok(文案.includes("handshake --json"));
     await 点按钮("返回列表", "window.__h.找弹窗('使用说明')");
     await 等待条件("window.__h.找弹窗('使用说明') === null", 3000);
     assert.ok((await 页面文本()).includes(场景.应含), "关闭教程后保留原页面状态");

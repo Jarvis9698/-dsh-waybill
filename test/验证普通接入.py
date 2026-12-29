@@ -250,7 +250,7 @@ def 验证(codex, node, tmp, 前版=None, 同代=None):
                             r = call("mcpServer/tool/call", dict(threadId=tid, server="waybill", tool="waybill_check", arguments={}))
                             return json.loads(r["content"][0]["text"])
                         要求(check() == dict(status="ok", protocol=2, sourceAvailable=True), "必须从原包实际调用")
-                        if 同代 == "busy":
+                        if 同代 in ("busy", "review"):
                             要求(单次(key="ongoing", seconds=0)["status"] == "accepted", "未受理在途单")
                             要求(单次("waybill_status", key="ongoing")["status"] == "running", "未领取在途单")
                         files = [path] + [root / n for n in ("install.json", "config.before", "waybill.py",
@@ -263,7 +263,7 @@ def 验证(codex, node, tmp, 前版=None, 同代=None):
                         if 同代 == "revoked":
                             要求(not 列表() and 核对() == {"status": "revoked"}, "已解绑的对话恢复了权限")
                             要求(单次(key="after")["status"] == "unavailable", "已撤权仍可发送")
-                        elif 同代 == "busy":
+                        elif 同代 in ("busy", "review"):
                             # 公开端不越过遗留占位，状态和历史也须由管理侧核查。
                             要求(列表() == [], "占位期间目标仍列为可用")
                             # 复查原申请时不可用不能推出申请无效，客户端保留原请求号。
@@ -272,6 +272,10 @@ def 验证(codex, node, tmp, 前版=None, 同代=None):
                                 r = 单次(tool, key="ongoing", seconds=1 if tool in ("waybill_wait", "waybill_send") else None)
                                 要求(r == dict(status="unavailable", taskKey="ongoing"), "未保护待核查目标 " + tool)
                             要求(单次("waybill_status")["status"] == "unavailable", "待核查期间可读历史")
+                            if 同代 == "review":
+                                要求(提交({"checked": True}) == "released", "未完成人工核查")
+                                要求(列表() == [row] and 核对() == approved, "仅释放占位不应撤销原绑定")
+                                要求(单次("waybill_status", key="ongoing")["status"] == "needs_review", "释放占位不得改写原单结果")
                         else:
                             要求(列表() == [row] and 核对() == approved, "绑定或来源未恢复")
                             要求(单次("waybill_status") == dict(status="completed", taskKey="demo-1"), "原终态丢失")
@@ -392,7 +396,7 @@ if __name__ == "__main__":
         要求(p.is_absolute() and p.is_file() and p.name.lower() == name, "入口无效")
     with tempfile.TemporaryDirectory(prefix="waybill-ordinary-") as tmp:
         mode = sys.argv[3] if len(sys.argv) == 4 else None
-        if mode in ("idle", "busy", "revoked"):
+        if mode in ("idle", "busy", "review", "revoked"):
             验证(sys.argv[1], sys.argv[2], Path(tmp).resolve(), 同代=mode)
         else:
             验证(sys.argv[1], sys.argv[2], Path(tmp).resolve(), Path(mode) if mode else None)
