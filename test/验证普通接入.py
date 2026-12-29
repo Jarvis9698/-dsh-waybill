@@ -69,7 +69,8 @@ def 验证(codex, node, tmp):
                 要求(model.count == 2 and isinstance(model.output, list), "需要一次工具申请和一次回复")
                 replies = [json.loads(x["text"]) for x in model.output if x.get("text", "").startswith("{")]
                 要求(len(replies) == 1 and replies[0].get("status") == "pending", "未收到待审批结果")
-                要求(提交(replies[0]) == {"verified": True}, "管理端与 Codex 核对不一致")
+                要求("threadId" not in replies[0], "模型回执不应含原生对话号")
+                要求(提交(dict(replies[0], threadId=tid)) == {"verified": True}, "管理端与 Codex 核对不一致")
                 result = call("mcpServer/tool/call", dict(threadId=tid, server="waybill", tool="waybill_apply",
                               arguments=dict(inviteId=model.invite["inviteId"])))
                 original = json.loads(result["content"][0]["text"])

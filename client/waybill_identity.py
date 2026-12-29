@@ -158,7 +158,11 @@ class 本机档案:
                 raise ValueError("核对已失效")
             复核档案()
             proof = 档案钥.sign(_编码("prove", *header, nonce, deadline)).hex()
-            out = self.交换(dict(action="finish", nonce=nonce, proof=proof))
+            # 只在核对原服务后，随申请提供可供本人核对的原生号。查询原回执无需重送。
+            finish = dict(action="finish", nonce=nonce, proof=proof)
+            if req["op"] == "apply" and program == "codex":
+                finish["threadId"] = thread
+            out = self.交换(finish)
             payload = out["payload"]
             self.验证服务.verify(bytes.fromhex(out["signature"]), _编码("receipt", *header, nonce, payload))
             复核档案()

@@ -534,7 +534,9 @@ async function 演练() {
           assert.ok(page.selectionId);
           return { selectionId: page.selectionId };
         };
-        assert.equal((await 请求("sessions/invite", "POST", await 选中())).status, 409);
+        const 邀请 = (selection, post = 请求, terms = { bindingUntil: null, timeoutMinutes: null }) =>
+          post("sessions/invite", "POST", { ...selection, ...terms });
+        assert.equal((await 邀请(await 选中())).status, 409);
         await 安装Codex接入(ctx, { 库号: config.storeId, 核对许可: () => true, async 交付(描述, 提交) {
           await assert.rejects(安装Codex接入(ctx, { ...预检, 核对许可: () => true }));
           send(描述);
@@ -554,25 +556,28 @@ async function 演练() {
         const legacy = await 另一登录("invitations/issue", "POST", await 选中(另一登录));
         assert.equal(legacy.status, 200);
         await legacy.body.cancel();
-        assert.equal((await 请求("sessions/invite", "POST", reserved)).status, 409);
+        assert.equal((await 邀请(reserved)).status, 409);
         const old = await (await 另一登录("invitations/list", "POST")).json();
         assert.equal(old.items.length, 1);
         const cancel = await 另一登录("invitations/cancel", "POST", { actionId: old.items[0].actionId });
         assert.equal((await cancel.json()).ok, true);
-        assert.equal((await 请求("sessions/invite", "POST", reserved)).status, 409);
+        assert.equal((await 邀请(reserved)).status, 409);
         const overview = async (post = 请求) => {
           const data = await (await post("grants/overview", "POST", {})).json();
           assert.equal(data.ok, true);
           assert.deepEqual(data.bound, []);
           for (const item of data.pending) {
-            for (const k of ["inviteId", "requestId", "sessionId", "source", "programKey", "actionId", "applicationView", "inviteView"])
+            for (const k of ["inviteId", "requestId", "sessionId", "source", "threadId", "programKey", "actionId", "applicationView", "inviteView"])
               assert.ok(!(k in item), k);
           }
           return data.pending;
         };
         const dismiss = (row, decision, post = 请求) =>
           post("sessions/dismiss", "POST", { actionId: row.publicAction, decision });
-        assert.equal((await 请求("sessions/invite", "POST", await 选中())).status, 200);
+        const 改期 = (row, bindingUntil, timeoutMinutes, post = 请求) =>
+          post("sessions/terms", "POST", { actionId: row.publicAction, bindingUntil, timeoutMinutes });
+        const 来源 = (row, post = 请求) => post("sessions/source", "POST", { publicView: row.publicView });
+        assert.equal((await 邀请(await 选中())).status, 200);
         const [first] = await overview(), [next] = await overview();
         assert.ok(first.publicView && first.publicView === next.publicView);
         assert.notEqual(first.publicAction, next.publicAction);
@@ -584,13 +589,18 @@ async function 演练() {
         assert.equal((await dismiss(next, "cancel")).status, 409);
         assert.deepEqual(await overview(), []);
         const stale = await 选中(), chosen = await 选中(), concurrent = await 选中(另一登录);
-        assert.equal((await 另一登录("sessions/invite", "POST", chosen)).status, 409);
-        assert.equal((await 请求("sessions/invite", "POST", stale)).status, 409);
-        assert.equal((await 请求("sessions/invite", "POST", { ...chosen, sessionId: 样本.live.id })).status, 400);
-        const result = await (await 请求("sessions/invite", "POST", chosen)).json();
+        assert.equal((await 邀请(chosen, 另一登录)).status, 409);
+        assert.equal((await 邀请(stale)).status, 409);
+        assert.equal((await 邀请({ ...chosen, sessionId: 样本.live.id })).status, 400);
+        assert.equal((await 请求("sessions/invite", "POST", chosen)).status, 400);
+        const end = Date.now() + 86400000;
+        const result = await (await 邀请(chosen, 请求, { bindingUntil: end, timeoutMinutes: 13 })).json();
         assert.ok(result.ok);
+        assert.equal(result.bindingUntil, end);
+        assert.equal(result.timeoutMinutes, 13);
+        assert.deepEqual(result.actions, ["dispatch", "status", "reply"]);
         assert.equal((await 另一登录("invitations/issue", "POST", concurrent)).status, 409);
-        assert.equal((await 请求("sessions/invite", "POST", chosen)).status, 409);
+        assert.equal((await 邀请(chosen)).status, 409);
         const list = await (await 请求("sessions/list", "POST")).json();
         assert.equal(list.items[0].blocked, "pending");
         assert.ok(!list.items[0].choiceId);
@@ -598,12 +608,35 @@ async function 演练() {
         assert.equal((await (await inspect()).json()).status, "open");
         const [open] = await overview();
         assert.equal(open.hasApplication, false);
+        assert.equal(open.bindingUntil, end);
+        assert.equal(open.timeoutMinutes, 13);
+        assert.equal((await 来源(open)).status, 409);
+        assert.equal((await 改期(open, null, 13, 另一登录)).status, 409);
+        assert.equal((await 改期(open, null, 0)).status, 400);
+        assert.equal((await 改期(open, null, 13)).status, 200);
+        const [extended] = await overview();
+        assert.equal(extended.deadline, open.deadline);
+        assert.equal(extended.bindingUntil, null);
         assert.notEqual(open.publicView, first.publicView);
         assert.equal((await dismiss(next, "cancel")).status, 409);
         send(result);
         const receipt = await receive();
         assert.equal((await dismiss(open, "cancel")).status, 409);
+        const [initial] = await overview();
+        assert.equal(initial.timeoutMinutes, 13);
+        assert.equal(initial.bindingUntil, null);
+        assert.equal((await 来源(initial, 另一登录)).status, 409);
+        const source = await (await 来源(initial)).json();
+        assert.ok(source.threadId === receipt.threadId && initial.threadShort === receipt.threadId.slice(-8));
+        const [oldPage] = await overview(另一登录);
+        assert.equal((await 改期(initial, end, null)).status, 200);
+        assert.equal((await 改期(oldPage, null, 5, 另一登录)).status, 409);
+        assert.equal((await 来源(initial)).status, 409);
         const [pending] = await overview();
+        assert.notEqual(pending.publicView, initial.publicView);
+        assert.equal(pending.bindingUntil, end);
+        assert.equal(pending.timeoutMinutes, null);
+        assert.deepEqual(pending.actions, result.actions);
         assert.notEqual(pending.publicView, open.publicView);
         assert.equal(pending.program, "codex");
         assert.equal(pending.targetAvailable, true);
@@ -629,6 +662,7 @@ async function 演练() {
         assert.equal((await dismiss(pending, "reject")).status, 409);
         const [again] = await overview();
         assert.equal(again.comparison, receipt.comparison);
+        assert.ok((await (await 来源(again)).json()).threadId === receipt.threadId);
         assert.notEqual(again.publicView, pending.publicView);
         样本.live.header.createdAt++;
         assert.equal((await inspect()).status, 409);

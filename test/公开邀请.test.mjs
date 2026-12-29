@@ -95,6 +95,59 @@ test("邀请与审批独立计时，到点即失效，目标变化不继续", t 
   assert.ok(签发());
 });
 
+test("永久、限时和单次任务独立，改期不能续窗口，旧审批快照即使改回也失效", t => {
+  const { s, owner, 甲, target, 状态, 新单, 打开 } = 场景(t);
+  const original = { bindingUntil: null, timeoutMinutes: null };
+  for (const bad of [{}, { bindingUntil: 状态.now }, { bindingUntil: 253402300800000 },
+      { timeoutMinutes: 0 }, { timeoutMinutes: 35792 }, { timeoutMinutes: 1.1 }, { actions: [] }]) {
+    assert.equal(s.生成(owner, target, Object.keys(bad).length ? { ...original, ...bad } : bad), null);
+  }
+  const invite = s.生成(owner, target);
+  assert.equal(invite.bindingUntil, null);
+  assert.equal(invite.timeoutMinutes, null);
+  const [open] = s.列出(owner);
+  const end = 状态.now + 90000;
+  const limited = { bindingUntil: end, timeoutMinutes: 35791 };
+  assert.equal(s.改期(甲, open, limited), null);
+  assert.equal(s.改期(owner, open, limited).deadline, end);
+  assert.equal(s.改期(owner, open, original), null);
+  const [short] = s.列出(owner);
+  assert.equal(s.改期(owner, short, original).deadline, end);
+  状态.now += 30000;
+  const req = 新单(invite.inviteId);
+  const receipt = s.处理(甲, req);
+  assert.equal(receipt.confirmBy, 状态.now + 300000);
+  const [first] = s.列出(owner);
+  const later = { bindingUntil: 253402300799999, timeoutMinutes: 1 };
+  assert.equal(s.改期(owner, first, later).deadline, receipt.confirmBy);
+  const [after] = 打开().列出(owner);
+  assert.equal(after.timeoutMinutes, 1);
+  assert.equal(after.bindingUntil, later.bindingUntil);
+  assert.equal(after.comparison, receipt.comparison);
+  assert.equal(s.改期(owner, after, original).deadline, receipt.confirmBy);
+  assert.equal(s.改期(owner, first, limited), null);
+  assert.equal(s.管理(owner, first.inviteId, "reject", first.requestId, first), null);
+  assert.equal(s.改期(owner, s.列出(owner)[0], limited).deadline, end);
+  const [last] = s.列出(owner);
+  状态.now = end;
+  assert.equal(s.改期(owner, last, original), null);
+  assert.deepEqual(s.处理(甲, { ...req, op: "check" }), { status: "expired" });
+  assert.deepEqual(s.列出(owner), []);
+  assert.ok(s.生成(owner, target));
+});
+
+test("签发时限早于邀请与确认截止，写入失败不改变旧设置", t => {
+  const { s, owner, 甲, target, 状态, 新单, db } = 场景(t);
+  const end = 状态.now + 60000;
+  const invite = s.生成(owner, target, { bindingUntil: end, timeoutMinutes: 17 });
+  assert.equal(invite.deadline, end);
+  assert.equal(s.处理(甲, 新单(invite.inviteId)).confirmBy, end);
+  const [before] = s.列出(owner);
+  db.exec("CREATE TRIGGER fail BEFORE UPDATE ON public_invites BEGIN SELECT RAISE(ABORT,'test'); END");
+  assert.throws(() => s.改期(owner, before, { bindingUntil: null, timeoutMinutes: null }));
+  assert.deepEqual(s.列出(owner), [before]);
+});
+
 test("旧入口与公开邀请互斥到各自截止时刻，读取占用不写库", t => {
   const { s, db, owner, 甲, target, 状态, 签发, 新单 } = 场景(t);
   const check = busy => {

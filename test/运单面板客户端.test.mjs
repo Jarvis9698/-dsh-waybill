@@ -1540,11 +1540,89 @@ test("派单03 直选默认不限时，预览设限，详情与审批改期独�
   assert.deepEqual(异常们, []);
 });
 
+const 公开设置 = { bindingUntil: null, timeoutMinutes: null, actions: ["dispatch", "status", "reply"] };
+test("期限01 拒绝夏令时缺失和重复的分钟，关窗不保存", async () => {
+  const d = 直选样本();
+  d.表.pending = [{ ...公开设置, title: "时区测试", sessionShort: "abcd0001", deadline: Date.now() + 240000,
+    hasApplication: false, targetAvailable: true, publicView: crypto.randomUUID(), publicAction: crypto.randomUUID() }];
+  await 发("Emulation.setTimezoneOverride", { timezoneId: "America/New_York" }, sid);
+  try {
+    await 打开页({ 动态: d, 条目们: [] });
+    await 等待条件("document.querySelector('tr[data-binding-status=pending]')");
+    await 点首个待绑定标题();
+    await 等待条件("document.querySelector('.wb-terms select')");
+    await 求值("(()=>{const s=document.querySelector('.wb-terms select');s.value='limit';s.dispatchEvent(new Event('change',{bubbles:true}))})()");
+    await 等待条件("document.querySelector('input[type=datetime-local]')");
+    const sunday = month => 1 + (7 - new Date(Date.UTC(2097, month - 1, 1)).getUTCDay()) % 7;
+    for (const [month, day, hour] of [[3, sunday(3) + 7, 2], [11, sunday(11), 1]]) {
+      const date = new Date(Date.UTC(2097, month - 1, day, hour, 30)).toISOString().slice(0, 16);
+      await 求值("(()=>{const x=document.querySelector('input[type=datetime-local]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(x,'" + date +
+        "');x.dispatchEvent(new Event('input',{bubbles:true}))})()");
+      await 等待条件("document.querySelector('input[type=datetime-local]').value==='" + date + "' && document.body.innerText.includes('不存在或重复')");
+      assert.equal(await 求值("document.querySelector('.wb-terms button').disabled"), true);
+    }
+    await 外点关闭();
+    assert.deepEqual(d.请求(), []);
+  } finally { await 发("Emulation.setTimezoneOverride", { timezoneId: "" }, sid); }
+});
+
+test("期限01 公开邀请核对原对话，限时与任务分别编辑，关窗不写，改期成功后重新核对", async () => {
+  const d = 直选样本(), id = crypto.randomUUID();
+  const row = { ...公开设置, title: "开发测试", sessionShort: "aabb0000", deadline: Date.now() + 280000,
+    hasApplication: true, targetAvailable: true, publicView: crypto.randomUUID(), publicAction: crypto.randomUUID(),
+    program: "codex", threadShort: id.slice(-8), clientId: crypto.randomUUID(), comparison: "004238" };
+  d.表.pending = [row];
+  d.sessions = (op, body) => {
+    if (op === "source") return [200, { ok: true, publicView: body.publicView, threadId: id }];
+    if (op !== "terms") return [400, {}];
+    const { bindingUntil, timeoutMinutes } = body;
+    d.表.pending = [{ ...row, bindingUntil, timeoutMinutes, publicView: crypto.randomUUID(), publicAction: crypto.randomUUID() }];
+    return [200, { ok: true, status: "updated", bindingUntil, timeoutMinutes, deadline: row.deadline }];
+  };
+  const 选择 = async (selector, value) => 求值("(()=>{const s=document.querySelector('" + selector +
+    "');s.value='" + value + "';s.dispatchEvent(new Event('change',{bubbles:true}))})()");
+  const 输入 = async (selector, value) => 求值("(()=>{const x=document.querySelector('" + selector +
+    "');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(x,'" + value +
+    "');x.dispatchEvent(new Event('input',{bubbles:true}))})()");
+  await 打开页({ 动态: d, 条目们: [] });
+  await 等待条件("document.body.innerText.includes('Codex · " + row.threadShort + "')");
+  await 点首个待绑定标题();
+  await 等待条件("document.querySelector('.wb-terms select')?.value==='none'");
+  assert.deepEqual(d.请求(), []);
+  assert.ok(!(await 求值("document.body.innerText")).includes(id));
+  await 点按钮("查看完整对话号");
+  await 等待条件("document.body.innerText.includes('" + id + "')");
+  await 选择(".wb-terms select", "limit");
+  await 等待条件("document.querySelector('.wb-terms input[type=datetime-local]')");
+  await 输入("input[type=datetime-local]", "2020-01-01T01:02");
+  await 等待条件("document.querySelector('input[type=datetime-local]').getAttribute('aria-invalid')==='true'");
+  await 外点关闭();
+  assert.deepEqual(d.请求(), [["sessions/source", { publicView: row.publicView }]]);
+  await 点首个待绑定标题();
+  await 等待条件("document.querySelector('.wb-terms select')?.value==='none'");
+  await 选择(".wb-terms select", "limit");
+  await 等待条件("document.querySelector('input[type=datetime-local]')");
+  await 输入("input[type=datetime-local]", "2097-04-23T11:13");
+  await 选择(".wb-timeout select", "limit");
+  await 等待条件("document.querySelector('.wb-timeout input')");
+  await 输入(".wb-timeout input", "27");
+  await 点按钮("保存时限");
+  await 等待条件("document.body.innerText.includes('时限已保存') && document.querySelector('tr[data-binding-status=pending]')");
+  assert.deepEqual(d.请求()[1], ["sessions/terms", { actionId: row.publicAction,
+    bindingUntil: new Date("2097-04-23T11:13").getTime(), timeoutMinutes: 27 }]);
+  await 点首个待绑定标题();
+  await 等待条件("document.querySelector('.wb-timeout input')?.value==='27'");
+  assert.equal(await 求值("document.querySelector('input[type=datetime-local]').value"), "2097-04-23T11:13");
+  await 核对直选弹窗("绑定时限", "单次任务时限", "拟授予操作", "004238");
+  await 外点关闭();
+  assert.equal(d.请求().length, 2);
+});
+
 test("接入02 公开邀请可整行核对并取消或拒绝，外点、重开和旧码操作互不干扰", async () => {
   const d = 直选样本();
-  const 行 = 待审 => ({ title: "资料整理", sessionShort: "#aabb000011", deadline: Date.now() + 280000,
+  const 行 = 待审 => ({ ...公开设置, title: "资料整理", sessionShort: "#aabb000011", deadline: Date.now() + 280000,
     hasApplication: 待审, targetAvailable: true, publicView: crypto.randomUUID(), publicAction: crypto.randomUUID(),
-    ...(待审 && { program: "codex", clientId: crypto.randomUUID(), comparison: "004237" }) });
+    ...(待审 && { program: "codex", threadShort: "1234abce", clientId: crypto.randomUUID(), comparison: "004237" }) });
   const open = 行(false), pending = 行(true);
   d.表.pending = [open];
   d.sessions = () => {
@@ -1586,7 +1664,7 @@ test("接入02 拒绝申请回执丢失后刷新，页面不重提，传输重�
   const d = 直选样本();
   const row = { title: "原对话暂不可核实", sessionShort: "aabb0000", deadline: Date.now() + 150000,
     hasApplication: true, targetAvailable: false, publicView: crypto.randomUUID(), publicAction: crypto.randomUUID(),
-    program: null, clientId: crypto.randomUUID(), comparison: "012345" };
+    ...公开设置, program: null, threadShort: null, clientId: crypto.randomUUID(), comparison: "012345" };
   d.表.pending = [row];
   d.sessions = () => { d.表.pending = []; return [0]; };
   await 打开页({ 动态: d, 条目们: [] });
