@@ -3,11 +3,11 @@
  * dsh-waybill 离线双版本构建（发布准备 A/B/C 批）。
  *
  * 用法：
- *   preview（默认）：node scripts/build.mjs [--mode preview] --rc <RC序号> --out <仓库外的新绝对目录>
- *   candidate：     node scripts/build.mjs --mode candidate --commit <40位提交号> --preview-sha256 <64位预览清单摘要> --rc <RC序号> --out <仓库外的新绝对目录>
+ *   preview（默认）：node scripts/build.mjs [--mode preview] --rc <RC序号> --codex <配套 pyz 绝对路径> --out <仓库外的新绝对目录>
+ *   candidate：     node scripts/build.mjs --mode candidate --commit <40位提交号> --preview-sha256 <64位预览清单摘要> --rc <RC序号> --codex <配套 pyz 绝对路径> --out <仓库外的新绝对目录>
  *
  * 依据 docs/双构建与试用统计.md 第 2、4 节：
- *   - 从同一份输入快照（白名单 25 个文件 + 试用采集器）在独立临时目录生成两个 staging 目录；
+ *   - 从同一份输入快照（白名单 26 个文件（含配套客户端）+ 试用采集器和接入源码）在独立临时目录生成两个 staging 目录；
  *   - 只把试用包临时 package.json 的 version 换成 <基础版本>-rc.<RC序号>，并换上真实试用采集器；
  *   - 在 staging 内 npm pack --offline --ignore-scripts（不联网、不装、不发布、不跑生命周期脚本）；
  *   - 解析实际 tgz：路径、类型、重复项、内容 SHA-256、两包差异、版本/入口一致性、实际加载能力；
@@ -35,12 +35,15 @@ import { 读tgz } from "./build-tar.mjs";
 const 脚本目录 = dirname(fileURLToPath(import.meta.url));
 const 仓库根 = dirname(脚本目录);
 /** 包内文件白名单（按路径排序；预期清单变更须评审）。 */
-const 白名单 = ["LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client-identity.js", "lib/client.js", "lib/coordinator.js", "lib/identity-host.js", "lib/identity-panel.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-delivery.js", "lib/panel-dialog.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-setup.js", "lib/panel-targets.js", "lib/panel.js", "lib/public-invitations.js", "lib/service-identity.js", "lib/trial-stats.js", "package.json"];
+const 源文件 = ["LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client-identity.js", "lib/client.js", "lib/coordinator.js", "lib/identity-host.js", "lib/identity-panel.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-delivery.js", "lib/panel-dialog.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-setup.js", "lib/panel-targets.js", "lib/panel.js", "lib/public-invitations.js", "lib/service-identity.js", "lib/trial-stats.js", "package.json"];
 /** 试用统计采集器源文件：只进试用包（替换 lib/trial-stats.js），原路径不打包。 */
 const 试用采集器相对 = "trial/trial-stats.js";
 /** 两包允许的差异文件（除 package.json 的 version 字段外，只允许统计模块不同）。 */
 const 允许差异 = new Set(["package.json", "lib/trial-stats.js"]);
-const 客户端相对 = "client/it_master.py";
+const 接入包 = "lib/waybill-codex.pyz";
+const 白名单 = [...源文件, 接入包].sort();
+const 接入源码 = ["build", "desktop", "entry", "identity", "install", "mcp", "runtime", "worker"]
+  .map(k => "client/waybill_" + k + ".py");
 /** 受审的正式版统计空实现（lib/trial-stats.js）的稳定摘要：正式实现必须逐字节等于它，否则拒绝构建。 */
 const 受审空实现摘要 = "56ab0dd68e549014c1b802043b287bd6500a9a5315d08c2d5d33ccd0525af355";
 
@@ -55,7 +58,6 @@ const 规范 = (p) => {
 
 // ── 参数 ─────────────────────────────────────────────────────
 const 合法参数名 = new Set(["--rc", "--out", "--mode", "--commit", "--preview-sha256", "--codex"]);
-const 接入包 = "lib/waybill-codex.pyz";
 let 接入源;
 function 解析参数(参数们) {
   const 值 = new Map();
@@ -151,7 +153,8 @@ function 读快照() {
     const 内容 = readFileSync(接入源);
     表.set(相对, { 内容, 字节数: 内容.length, sha256: sha256(内容) });
   }
-  if (接入源) 核对组件(表);
+  核对组件(表);
+  for (const 路径 of 接入源码) 表.set(路径, 读常规文件(路径, "接入源码"));
   表.set(试用采集器相对, 读常规文件(试用采集器相对, "试用统计采集器"));
   return 表;
 }
@@ -187,8 +190,8 @@ function 读git信息() {
 }
 
 // ── 候选模式：Git 来源与受审输入原始 blob 校验（全部只读） ──────
-/** 候选模式受审输入（按路径排序）：25 个白名单文件 + 试用采集器 + 客户端 + 本项目构建脚本。 */
-const 受审输入们 = [...白名单, 试用采集器相对, 客户端相对, "scripts/build.mjs", "scripts/build-tar.mjs"].sort();
+/** 候选模式受审输入（按路径排序）：25 个仓库文件 + 试用采集器 + 8 个客户端源文件 + 本项目构建脚本。 */
+const 受审输入们 = [...源文件, 试用采集器相对, ...接入源码, "scripts/build.mjs", "scripts/build-tar.mjs"].sort();
 /** 会重定向仓库 / 工作树 / 索引 / 对象库定位或注入 Git 配置的环境变量：候选模式一律拒绝。 */
 const 禁用Git重定向变量 = [
   "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
@@ -285,7 +288,7 @@ function 跑git批blob(oids) {
  *  - 拒绝 Git 环境重定向；
  *  - 仓库根 == Git 工作树根；HEAD == --commit；暂存区/工作树/未跟踪全部干净；
  *  - 候选标签存在且为注释标签、内部名称一致、直接指向该提交；标签对象 ID 构建期间不得变化；
- *  - 29 个受审输入：磁盘（常规文件安全检查）== 指定提交的原始 blob 逐字节 == 用于打包的固定快照；构建期间不得变化。
+ *  - 36 个受审输入：磁盘（常规文件安全检查）== 指定提交的原始 blob 逐字节 == 用于打包的固定快照；构建期间不得变化。
  */
 function 候选来源校验({ commit, 标签名, 对照, 快照, 标签对象 }) {
   校验Git环境();
@@ -312,7 +315,7 @@ function 候选来源校验({ commit, 标签名, 对照, 快照, 标签对象 })
     摘要.set(相对, 盘.sha256);
   }
   if (快照) for (const 相对 of 快照.keys()) {
-    if (接入源 && 相对 === 接入包) {
+    if (相对 === 接入包) {
       if (快照.get("lib/identity-panel.js").sha256 !== 摘要.get("lib/identity-panel.js")) 失败("Codex 核准来源不一致");
       核对组件(快照);
     } else if (!摘要.has(相对)) 失败("固定快照含有未经来源核对的输入：" + 相对);
@@ -727,8 +730,8 @@ function 生成清单({ 模式, 候选, git, npm版本, 基础版本, 试用版�
     npm: npm版本,
     baseVersion: 基础版本,
     rc,
-    client: { path: 客户端相对, bytes: 客户端.字节数, sha256: 客户端.sha256 },
-    inputs: [...白名单, 试用采集器相对].sort().map((相对) => ({ path: 相对, bytes: 快照.get(相对).字节数, sha256: 快照.get(相对).sha256 })),
+    client: { path: 接入包, bytes: 客户端.字节数, sha256: 客户端.sha256 },
+    inputs: [...快照.keys()].sort().map((相对) => ({ path: 相对, bytes: 快照.get(相对).字节数, sha256: 快照.get(相对).sha256 })),
     packages: 产物,
     differences: {
       filesCompared: 白名单.length,
@@ -750,15 +753,8 @@ const 序列化清单 = (清单) => Buffer.from(JSON.stringify(清单, null, 2) 
 // ── 主流程 ───────────────────────────────────────────────────
 async function main() {
   const { 模式, rc文本, out文本, commit文本, 预览摘要文本, codex } = 解析参数(process.argv.slice(2));
-  if (codex !== undefined) {
-    if (!isAbsolute(codex)) 失败("--codex 需要已构建客户端的绝对路径");
-    接入源 = resolve(codex);
-    白名单.push(接入包);
-    白名单.sort();
-    受审输入们.push(...["build", "desktop", "entry", "identity", "install", "mcp", "runtime", "worker"]
-      .map(k => "client/waybill_" + k + ".py"));
-    受审输入们.sort();
-  }
+  if (!codex || !isAbsolute(codex)) 失败("0.8 必须用 --codex 指定配套客户端的绝对路径");
+  接入源 = resolve(codex);
   const 是候选 = 模式 === "candidate";
   const rc = 校验RC(rc文本);
   const out = 校验输出路径(out文本);
@@ -775,7 +771,7 @@ async function main() {
   try { 基础清单 = JSON.parse(快照.get("package.json").内容.toString("utf8")); } catch { 失败("根 package.json 不是合法 JSON"); }
   const 基础版本 = 校验基础版本(基础清单.version);
   if (typeof 基础清单.name !== "string" || !基础清单.name) 失败("根 package.json 缺少插件名称");
-  const 客户端 = 读常规文件(客户端相对, "客户端");
+  const 客户端 = 快照.get(接入包);
   const git = 读git信息();
 
   const 试用版本 = 基础版本 + "-rc." + rc;
@@ -861,13 +857,12 @@ async function main() {
     if (解包试用模.统计实现 !== "local-jsonl") 失败("试用包里统计模块不是 local-jsonl（真实采集器）");
     await 验证统计行为(解包正式模, null, join(临时, "role-home-pkg-release"), "正式包(解包)", false);
     await 验证统计行为(解包试用模, null, join(临时, "role-home-pkg-trial"), "试用包(解包)", true);
-    const 角色结论 = { release: { statsEnabled: false, statsRole: "noop" }, trial: { statsEnabled: true, statsRole: "collector" } };
+    // 区分模块角色与业务启用状态。0.8 不再装配旧队列，试用包中的采集器也没有事件来源。
+    const 角色结论 = { release: { statsEnabled: false, statsRole: "noop" }, trial: { statsEnabled: false, statsRole: "collector" } };
 
     // 6) 构建前后复核：输入、客户端、Git 状态（任何变化都丢弃本次结论）
     const 后快照 = 读快照();
-    for (const 相对 of [...白名单, 试用采集器相对]) if (后快照.get(相对).sha256 !== 快照.get(相对).sha256) 失败("构建期间输入文件发生变化：" + 相对);
-    const 后客户端 = 读常规文件(客户端相对, "客户端");
-    if (后客户端.sha256 !== 客户端.sha256 || 后客户端.字节数 !== 客户端.字节数) 失败("构建期间客户端发生变化：" + 客户端相对);
+    for (const [相对, 输入] of 快照) if (后快照.get(相对)?.sha256 !== 输入.sha256) 失败("构建期间输入文件发生变化：" + 相对);
     const 后git = 读git信息();
     if (后git.head !== git.head) 失败("构建期间 Git HEAD 发生变化");
     if (后git.dirty !== git.dirty) 失败("构建期间工作区变更状态发生变化");
@@ -993,10 +988,10 @@ async function main() {
     输出已写 = true;
 
     if (是候选) {
-      console.log("双版本离线构建完成（candidate 候选包：manifestFormat=3、mode=candidate、eligibleForTrial=true（仅表示试用包满足构建准入，不代表已授权安装或发布）；statsEnabled 按包记录：试用包 true，正式包 false）");
+      console.log("双版本离线构建完成（candidate 候选包：manifestFormat=3、mode=candidate、eligibleForTrial=true（仅表示试用包满足构建准入，不代表已授权安装或发布）；两包均未启用旧队列统计）");
       console.log("  候选标签 " + 标签名 + "  标签对象 " + 候选初.tagObject + "  预览摘要 " + 期望预览摘要);
     } else {
-      console.log("双版本离线构建完成（preview 预览样包：manifestFormat=2、mode=preview、eligibleForTrial=false；statsEnabled 按包记录：试用包 true，正式包 false）");
+      console.log("双版本离线构建完成（preview 预览样包：manifestFormat=2、mode=preview、eligibleForTrial=false；两包均未启用旧队列统计）");
     }
     for (const p of 产物) console.log("  " + p.role + "  " + p.file + "  " + p.bytes + " 字节  sha256 " + p.sha256 + "  statsEnabled=" + p.statsEnabled);
     console.log("  清单 manifest.json");

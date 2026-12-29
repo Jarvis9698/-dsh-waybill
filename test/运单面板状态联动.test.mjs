@@ -21,7 +21,7 @@ const { Context } = await import(pathToFileURL(join(运行时, "@deepseek-ai", "
 const 面板 = await import("../lib/panel.js");
 const 宿主 = await import("../lib/panel-host.js");
 const { 取协调器 } = await import("../lib/coordinator.js");
-const 插件 = await import("../lib/index.js");
+const 插件 = await import("./legacy-index.mjs");
 
 const 所有者 = { principal: { kind: "owner" } };
 

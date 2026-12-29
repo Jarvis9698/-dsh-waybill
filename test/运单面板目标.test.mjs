@@ -1159,7 +1159,7 @@ async function 执行环境(t, 托管 = false, 预设 = true, 额外 = {}) {
       ? { shortCircuit: true, url: 模块地址("dsh-llm") } : next(名, ctx),
   });
   let 内核;
-  try { 内核 = await import("../lib/index.js"); }
+  try { 内核 = await import("./legacy-index.mjs"); }
   finally { hook.deregister(); }
   const 控制器 = { resolveAgent: async id => id === a ? { agent } : { error: "wrong target" } };
   let 卸载控制器;
@@ -1916,7 +1916,7 @@ test("UI3 插件默认入口拒绝写入，个人入口仅对本机登录提供�
   const e = await 旧配置环境(t, true);
   e.撤();
   await e.宿主.关闭();
-  const 插件 = await import("../lib/index.js");
+  const 插件 = await import("./legacy-index.mjs");
   const { 取管理站摘要 } = await import("../lib/panel-host.js");
   const 上线 = async config => {
     const 端 = e.ctx.plugin(插件, config);
@@ -2187,7 +2187,7 @@ test("F1 入口遇到冲突、原库缺失、异库、独占失败不建库不�
   const { ctx, 根, 协调目录 } = e;
   e.撤();
   await e.宿主.关闭();
-  const 插件 = await import("../lib/index.js");
+  const 插件 = await import("./legacy-index.mjs");
   const { 取宿主登记表, 取管理站摘要 } = await import("../lib/panel-host.js");
   const state = join(根, "personal"), 路径 = join(state, "reservations.sqlite");
   const config = await 初始化个人面板(state, 协调目录);
@@ -3836,7 +3836,8 @@ test("D19 路由冲突保留原处理器，默认只读面板不会挂载客户�
   for (let i = 0; i < 150 && !取管理站摘要(ctx).有路由; i++) await 等待(10);
   assert.ok(取管理站摘要(ctx).有路由);
   assert.equal(await 客户连接(t, origin), null);
-  assert.deepEqual(await (await fetch(origin + "/api/waybill/handshake")).json(), { service: "dsh-waybill", protocol: 1 });
+  assert.equal(取管理站摘要(ctx).有握手路由, false, "0.8 默认入口不挂载旧握手");
+  assert.equal((await fetch(origin + "/api/waybill/handshake")).status, 404, "该隔离宿主没有旧握手路由");
 });
 
 async function 任务站(t, 模式) {
@@ -9274,7 +9275,7 @@ for (const 场景 of ["登记代理消失", "工作树换主", "分支变化", "
   });
 }
 
-// 低层用例装配受信入口，回环用例加载真实普通模式插件。目录内没有 Git 仓库或项目规则。
+// 低层用例装配当前对话执行器，旧回环用例仅加载历史插件夹具。目录内没有 Git 仓库或项目规则。
 async function 直接任务站(t, 启用回环 = false, taskTimeoutMs) {
   const 根 = realpathSync.native(mkdtempSync(join(tmpdir(), "wb-session-")));
   const 目录 = join(根, "db"), 协调目录 = join(根, "coord");
@@ -9341,7 +9342,7 @@ async function 直接任务站(t, 启用回环 = false, taskTimeoutMs) {
   if (启用回环) {
     const 登录 = await 本机测试登录(ctx);
     const { 取管理站摘要, 取宿主登记表 } = await import("../lib/panel-host.js");
-    const 插件 = ctx.plugin(内核, await 初始化个人面板(目录, 协调目录));
+    const 插件 = ctx.plugin(await import("./legacy-index.mjs"), await 初始化个人面板(目录, 协调目录));
     t.after(async () => {
       await 插件.dispose();
       for (let i = 0; i < 300 && 取宿主登记表(ctx).个人入口; i++) await 等待(10);
@@ -9767,7 +9768,7 @@ test("派单02 管理通道显式核查旧单，空闲复核失败保留占位�
   assert.equal(次数(), 1);
 });
 
-test("RC6 普通模式真实插件与回环客户端仅向原申请人提供本轮答复", { timeout: 30000 }, async t => {
+test("历史 RC6 普通模式夹具与回环客户端仅向原申请人提供本轮答复", { timeout: 30000 }, async t => {
   const { origin, agents, 次数, api, headers, 管理 } = await 对话回环管理(t);
   const { capabilities: 能力 } = await (await fetch(api + "overview", { headers })).json();
   assert.equal(能力.sessionScope, true);

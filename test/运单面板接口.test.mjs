@@ -822,7 +822,7 @@ test("P8 多宿主隔离：独立根上下文的路由、登记表与快照互�
   await 睡(20);
 });
 
-test("P9 非 Web 宿主：消费者仍可加载；管理条目缺 webServer 不崩溃", async () => {
+test("P9 重构01 无 profile 也不得启动旧消费者、占用目录或拦截工具", async () => {
   const 根 = new Context();
   const 工具服务 = { guards: [], guard(fn) { this.guards.push(fn); return () => { const i = this.guards.indexOf(fn); if (i >= 0) this.guards.splice(i, 1); }; } };
   根.plugin({
@@ -841,7 +841,10 @@ test("P9 非 Web 宿主：消费者仍可加载；管理条目缺 webServer 不�
     coordDir: join(根目录, "coord"), adminDir: join(根目录, "admin"), instanceId: "inst-noweb",
   });
   await 睡(60);
-  assert.ok(工具服务.guards.length >= 1, "消费者应照常注册动态提问拦截");
+  assert.equal(工具服务.guards.length, 0);
+  assert.deepEqual(readdirSync(根目录), []);
+  assert.equal(插件.创建执行接入端, undefined);
+  assert.equal(插件.启动执行宿主, undefined);
   await 纤维.dispose();
   await 睡(40);
   assert.equal(工具服务.guards.length, 0);
@@ -1144,7 +1147,8 @@ function 装C3基础服务(根) {
   });
 }
 
-test("P27 C-3 管理入口自动挂载：严格 panel、重复实例、拥有者交接与卸载清理", async () => {
+const 旧握手夹具 = await import("./legacy-index.mjs");
+test("P27 历史 C-3 管理入口自动挂载：严格 panel、重复实例、拥有者交接与卸载清理", async () => {
   const 根 = new Context();
   const 网服纤维 = 根.plugin(WebServer, { host: "127.0.0.1", port: 0 });
   const 连接纤维 = 根.plugin(连接模块, { trustedHosts: [] });
@@ -1159,7 +1163,7 @@ test("P27 C-3 管理入口自动挂载：严格 panel、重复实例、拥有者
     assert.equal((await fetch(起源 + "/api/waybill/handshake")).status, 401, "未加载管理入口时不得自动挂载握手");
     assert.equal((await fetch(起源 + "/api/waybill/v1/overview")).status, 401);
 
-    管理1 = 根.plugin(插件, { mode: "panel" });
+    管理1 = 根.plugin(旧握手夹具, { mode: "panel" });
     assert.equal(await 等C3条件(() => {
       const d = 宿主.取管理站摘要(根);
       return d.有路由 && d.有握手路由 && d.握手状态 === "mounted";
@@ -1182,7 +1186,7 @@ test("P27 C-3 管理入口自动挂载：严格 panel、重复实例、拥有者
     assert.equal((await fetch(起源 + "/api/waybill/handshake/extra")).status, 401);
 
     // 重复实例：不重复注册握手或管理路由
-    管理2 = 根.plugin(插件, { mode: "panel" });
+    管理2 = 根.plugin(旧握手夹具, { mode: "panel" });
     assert.equal(await 等C3条件(() => 站.成员们.size === 2), true);
     assert.equal(站.拥有者, 拥有者1, "原拥有者保持");
     assert.equal(站.路由撤销, 管理撤1, "重复实例不得重复注册管理路由");
@@ -1226,7 +1230,7 @@ test("P27 C-3 管理入口自动挂载：严格 panel、重复实例、拥有者
   }
 });
 
-test("P28 C-3 路由冲突：握手失败不影响管理接口，管理冲突恢复后再挂载握手", async () => {
+test("P28 历史 C-3 路由冲突：握手失败不影响管理接口，管理冲突恢复后再挂载握手", async () => {
   // 1) 握手路由被占用：仅停用握手，管理接口继续工作；下一次接管时重试
   {
     const 根 = new Context();
@@ -1244,7 +1248,7 @@ test("P28 C-3 路由冲突：握手失败不影响管理接口，管理冲突恢
         kind: "exact", path: "/api/waybill/handshake", auth: "anonymous",
         handler(req, res) { res.statusCode = 418; res.end("foreign-handshake-placeholder"); },
       });
-      管理1 = 根.plugin(插件, { mode: "panel" });
+      管理1 = 根.plugin(旧握手夹具, { mode: "panel" });
       assert.equal(await 等C3条件(() => {
         const d = 宿主.取管理站摘要(根);
         return d.有路由 && d.握手状态 === "failed";
@@ -1261,7 +1265,7 @@ test("P28 C-3 路由冲突：握手失败不影响管理接口，管理冲突恢
       assert.equal(站.握手撤销, null);
 
       // 第二个实例加入但不触发重试；移除占位并交接拥有者后重试成功
-      管理2 = 根.plugin(插件, { mode: "panel" });
+      管理2 = 根.plugin(旧握手夹具, { mode: "panel" });
       assert.equal(await 等C3条件(() => 站.成员们.size === 2), true);
       assert.equal(站.握手状态, "failed");
       外国撤();
@@ -1303,7 +1307,7 @@ test("P28 C-3 路由冲突：握手失败不影响管理接口，管理冲突恢
         kind: "prefix", path: "/api/waybill/v1", auth: "anonymous",
         handler(req, res) { res.statusCode = 418; res.end("foreign-management-placeholder"); },
       });
-      管理 = 根.plugin(插件, { mode: "panel" });
+      管理 = 根.plugin(旧握手夹具, { mode: "panel" });
       assert.equal(await 等C3条件(() => 宿主.取管理站摘要(根).成员数 === 1), true);
       const 站 = 宿主.取宿主登记表(根).管理站;
       assert.equal(宿主.取管理站摘要(根).有路由, false, "管理路由冲突时不得宣称已持有");
@@ -1331,7 +1335,7 @@ test("P28 C-3 路由冲突：握手失败不影响管理接口，管理冲突恢
   }
 });
 
-test("P29 C-3 服务替换：旧握手路由撤销，新 WebServer 自动重新挂载", async () => {
+test("P29 历史 C-3 服务替换：旧握手路由撤销，新 WebServer 自动重新挂载", async () => {
   const 根 = new Context();
   const 连接纤维 = 根.plugin(连接模块, { trustedHosts: [] });
   const 服务纤维 = 装C3基础服务(根);
@@ -1345,7 +1349,7 @@ test("P29 C-3 服务替换：旧握手路由撤销，新 WebServer 自动重新�
     const 旧代理 = 根.get("webServer");
     const 旧起源 = 旧代理.getOrigin();
     const 旧原对象 = 旧代理[Symbol.for("cordis.original")];
-    管理 = 根.plugin(插件, { mode: "panel" });
+    管理 = 根.plugin(旧握手夹具, { mode: "panel" });
     assert.equal(await 等C3条件(() => {
       const d = 宿主.取管理站摘要(根);
       return d.有路由 && d.有握手路由 && d.握手状态 === "mounted";
@@ -1390,7 +1394,7 @@ test("P29 C-3 服务替换：旧握手路由撤销，新 WebServer 自动重新�
 });
 
 
-test("P30 宿主未提供握手撤销函数时，不报告成功且残留回调不可用", () => {
+test("P30 历史握手的宿主未提供握手撤销函数时，不报告成功且残留回调不可用", () => {
   let 残留, 清理, 管理已撤 = false;
   const 服 = {
     host: "127.0.0.1", port: 34567, protocol: "http:",
@@ -1401,7 +1405,7 @@ test("P30 宿主未提供握手撤销函数时，不报告成功且残留回调�
     },
   };
   const ctx = { get: (k) => k === "webServer" ? 服 : undefined, effect(fn) { 清理 = fn(); } };
-  面板.应用管理入口(ctx, { mode: "panel" });
+  面板.应用管理入口(ctx, { mode: "panel" }, { 自动挂载握手: true });
   try {
     const 站 = 宿主.取管理站摘要(ctx);
     assert.equal(站.有路由, true);
@@ -1425,7 +1429,8 @@ test("P31 等待标题时原 owner Peer 被释放，新 owner 不能接续旧请
   const 管理 = 环.根.plugin(插件, { mode: "panel" });
   let 当前;
   try {
-    assert.ok(await 等C3条件(() => 宿主.取管理站摘要(环.根).有握手路由 && 环.根.get("connection")));
+    assert.ok(await 等C3条件(() => 宿主.取管理站摘要(环.根).有路由 && 环.根.get("connection")));
+    assert.equal(宿主.取管理站摘要(环.根).有握手路由, false);
     const 起源 = 环.根.get("webServer").getOrigin();
     const 新建 = () => 环.根.get("connection").createPeer({ principal: { kind: "owner" } });
     环.根.get("connection.authentication").register({ authenticate: () => 当前 });
@@ -1452,7 +1457,7 @@ test("P31 等待标题时原 owner Peer 被释放，新 owner 不能接续旧请
       assert.equal(新请求.status, 200);
       const 数据 = await 新请求.json();
       if (路径 === "overview") {
-        assert.equal(数据.capabilities.handshake, true);
+        assert.equal(数据.capabilities.handshake, false);
         assert.equal(数据.capabilities.dynamicBinding, false);
       }
     }

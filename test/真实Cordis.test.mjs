@@ -1,3 +1,4 @@
+// 历史队列专用；0.8 宿主入口由首次准备、打包声明和面板接口专项验证。
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
@@ -22,7 +23,7 @@ function 找运行时() {
 const 运行时 = 找运行时();
 const { Context } = await import(pathToFileURL(join(运行时, "@deepseek-ai", "cordis", "lib", "index.js")).href);
 const { ToolsService } = await import(pathToFileURL(join(运行时, "@deepseek-ai", "dsh-tools", "lib", "index.js")).href);
-const 插件 = await import("../lib/index.js");
+const 插件 = await import("./legacy-index.mjs");
 
 function 起根(选项 = {}) {
   const 根 = new Context();

@@ -30,12 +30,12 @@ function 装加载器() {
   if (变体 === "noop") {
     const 目标 = pathToFileURL(join(仓库根, "lib", "trial-stats.js")).href;
     const 文件 = join(mkdtempSync(join(tmpdir(), "wb-wait-loader-")), "loader.mjs");
-    writeFileSync(文件, 'export async function resolve(s, c, n) { if (s === "./trial-stats.js" && String(c?.parentURL ?? "").endsWith("/lib/index.js")) return { url: ' + JSON.stringify(目标) + ', shortCircuit: true }; return n(s, c); }\n');
+    writeFileSync(文件, 'export async function resolve(s, c, n) { if (s === "../lib/trial-stats.js" && String(c?.parentURL ?? "").endsWith("/test/legacy-index.mjs")) return { url: ' + JSON.stringify(目标) + ', shortCircuit: true }; return n(s, c); }\n');
     register(pathToFileURL(文件).href);
   } else {
     const 目标 = pathToFileURL(join(仓库根, "trial", "trial-stats.js")).href;
     const 文件 = join(mkdtempSync(join(tmpdir(), "wb-wait-loader-")), "loader.mjs");
-    writeFileSync(文件, 'export async function resolve(s, c, n) { if (s === "./trial-stats.js" && String(c?.parentURL ?? "").endsWith("/lib/index.js")) return { url: ' + JSON.stringify(目标) + ', shortCircuit: true }; return n(s, c); }\n');
+    writeFileSync(文件, 'export async function resolve(s, c, n) { if (s === "../lib/trial-stats.js" && String(c?.parentURL ?? "").endsWith("/test/legacy-index.mjs")) return { url: ' + JSON.stringify(目标) + ', shortCircuit: true }; return n(s, c); }\n');
     register(pathToFileURL(文件).href);
   }
 }
@@ -157,7 +157,7 @@ if (模式 === "collector-spin") {
   const 文件2 = join(mkdtempSync(join(tmpdir(), "wb-wait-llm-")), "loader.mjs");
   writeFileSync(文件2, 'export async function resolve(s, c, n) { if (s === "@deepseek-ai/dsh-llm") return { url: ' + JSON.stringify(桩) + ', shortCircuit: true }; return n(s, c); }\n');
   register(pathToFileURL(文件2).href);
-  const 插件 = await import(pathToFileURL(join(仓库根, "lib", "index.js")).href);
+  const 插件 = await import(pathToFileURL(join(仓库根, "test", "legacy-index.mjs")).href);
   const 根 = new Context();
   根.plugin({ name: "服务", apply(ctx) {
     ctx.provide("systemPrompt", { tools() {}, section() {}, getSectionOrder: () => 0 });
@@ -191,7 +191,7 @@ if (模式 === "collector-spin") {
   const 文件2 = join(mkdtempSync(join(tmpdir(), "wb-wait-llm-")), "loader.mjs");
   writeFileSync(文件2, 'export async function resolve(s, c, n) { if (s === "@deepseek-ai/dsh-llm") return { url: ' + JSON.stringify(桩) + ', shortCircuit: true }; return n(s, c); }\n');
   register(pathToFileURL(文件2).href);
-  const 插件 = await import(pathToFileURL(join(仓库根, "lib", "index.js")).href);
+  const 插件 = await import(pathToFileURL(join(仓库根, "test", "legacy-index.mjs")).href);
   const 根 = new Context();
   根.plugin({ name: "服务", apply(ctx) {
     ctx.provide("systemPrompt", { tools() {}, section() {}, getSectionOrder: () => 0 });

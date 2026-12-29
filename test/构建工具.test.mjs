@@ -1,3 +1,4 @@
+import { 接入源码, 接入包, 配套路径, 配套参数 } from "./构建配套.mjs";
 // 构建工具（发布准备 A 批）自动化测试：只读仓库输入，产物只写独立临时目录。
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -14,7 +15,7 @@ import { 读tgz } from "../scripts/build-tar.mjs";
 const 此处 = dirname(fileURLToPath(import.meta.url));
 const 仓库根 = join(此处, "..");
 const 构建脚本 = join(仓库根, "scripts", "build.mjs");
-const 白名单 = ["LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client-identity.js", "lib/client.js", "lib/coordinator.js", "lib/identity-host.js", "lib/identity-panel.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-delivery.js", "lib/panel-dialog.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-setup.js", "lib/panel-targets.js", "lib/panel.js", "lib/public-invitations.js", "lib/service-identity.js", "lib/trial-stats.js", "package.json"];
+const 白名单 = ["LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client-identity.js", "lib/client.js", "lib/coordinator.js", "lib/identity-host.js", "lib/identity-panel.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-delivery.js", "lib/panel-dialog.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-setup.js", "lib/panel-targets.js", "lib/panel.js", "lib/public-invitations.js", "lib/service-identity.js", "lib/trial-stats.js", 接入包, "package.json"];
 const 试用采集器相对 = "trial/trial-stats.js";
 const 允许差异 = new Set(["package.json", "lib/trial-stats.js"]);
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
@@ -29,7 +30,7 @@ test.after(() => { for (const d of 临时们) { try { rmSync(d, { recursive: tru
 
 function 跑构建(参数们, 选项 = {}) {
   const 前 = 选项.预载 ? ["--import", pathToFileURL(选项.预载).href] : [];
-  const r = spawnSync(process.execPath, [...前, 选项.脚本 ?? 构建脚本, ...参数们], {
+  const r = spawnSync(process.execPath, [...前, 选项.脚本 ?? 构建脚本, ...配套参数(参数们)], {
     cwd: 选项.cwd ?? 仓库根, encoding: "utf8", timeout: 180000,
     env: { ...process.env, ...(选项.env ?? {}) },
   });
@@ -67,7 +68,7 @@ function 包内容(tgz路径) {
   }
   return 表;
 }
-const 文件们 = ["package.json", "LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client-identity.js", "lib/client.js", "lib/coordinator.js", "lib/identity-host.js", "lib/identity-panel.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-delivery.js", "lib/panel-dialog.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-setup.js", "lib/panel-targets.js", "lib/panel.js", "lib/public-invitations.js", "lib/service-identity.js", "lib/trial-stats.js", "trial/trial-stats.js", "client/it_master.py", "scripts/build.mjs", "scripts/build-tar.mjs"];
+const 文件们 = ["package.json", "LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client-identity.js", "lib/client.js", "lib/coordinator.js", "lib/identity-host.js", "lib/identity-panel.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-delivery.js", "lib/panel-dialog.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-setup.js", "lib/panel-targets.js", "lib/panel.js", "lib/public-invitations.js", "lib/service-identity.js", "lib/trial-stats.js", "trial/trial-stats.js", ...接入源码, "scripts/build.mjs", "scripts/build-tar.mjs"];
 function 复制项目(目标, 选项 = {}) {
   for (const 相对 of 文件们) {
     if (选项.跳过?.includes(相对)) continue;
@@ -85,6 +86,14 @@ function 建git(目录) {
   g("commit", "-qm", "init");
   return g;
 }
+
+test("重构01 缺少配套客户端时禁止生成残缺预览包", () => {
+  const out = join(建临时("wb-incomplete-"), "out");
+  const r = spawnSync(process.execPath, [构建脚本, "--rc", "1", "--out", out], { encoding: "utf8" });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /--codex/);
+  assert.equal(existsSync(out), false);
+});
 
 test("接入01 配套两包包含相同的核准客户端，不采信旁边的摘要", () => {
   const root = 建临时("wb-codex-"), src = join(root, "src"), out = join(root, "out");
@@ -130,12 +139,12 @@ test("01 正常双版本构建：3 个产物、白名单、清单字段、实际
   assert.equal(typeof m.git.dirty, "boolean");
   assert.match(m.node, /^v\d+\./);
   assert.match(m.npm, /^\d+\.\d+\.\d+/);
-  assert.equal(m.client.path, "client/it_master.py");
-  assert.equal(m.client.sha256, sha256(readFileSync(join(仓库根, "client", "it_master.py"))));
+  assert.equal(m.client.path, 接入包);
+  assert.equal(m.client.sha256, sha256(readFileSync(配套路径())));
 
-  assert.deepEqual(m.inputs.map((x) => x.path), [...白名单, 试用采集器相对].sort());
+  assert.deepEqual(m.inputs.map((x) => x.path), [...白名单, 试用采集器相对, ...接入源码].sort());
   for (const 项 of m.inputs) {
-    const 内容 = readFileSync(join(仓库根, ...项.path.split("/")));
+    const 内容 = readFileSync(项.path === 接入包 ? 配套路径() : join(仓库根, ...项.path.split("/")));
     assert.equal(项.sha256, sha256(内容), "输入摘要：" + 项.path);
     assert.equal(项.bytes, 内容.length);
   }
@@ -172,7 +181,7 @@ test("01 正常双版本构建：3 个产物、白名单、清单字段、实际
   assert.ok(!文本.includes("dsh-waybill-build-"), "清单含临时目录名");
   assert.ok(!文本.includes("?? "), "清单含原始 git 状态");
   assert.ok(!/[A-Za-z]:\\\\/.test(文本), "清单含盘符路径");
-  assert.equal(m.differences.filesCompared, 25);
+  assert.equal(m.differences.filesCompared, 26);
   assert.deepEqual(m.differences.differentFiles, ["package.json", "lib/trial-stats.js"]);
   assert.deepEqual(m.differences.statsModule, {
     path: "lib/trial-stats.js",
@@ -182,7 +191,7 @@ test("01 正常双版本构建：3 个产物、白名单、清单字段、实际
   });
   assert.equal(m.packages[0].statsRole, "collector");
   assert.equal(m.packages[1].statsRole, "noop");
-  assert.equal(m.packages[0].statsEnabled, true);
+  assert.equal(m.packages[0].statsEnabled, false);
   assert.equal(m.packages[1].statsEnabled, false);
   // 正式包统计模块 == 源码空实现；试用包统计模块 == 真实采集器源文件
   assert.equal(m.packages[1].files.find((f) => f.path === "lib/trial-stats.js").sha256,
@@ -239,7 +248,7 @@ test("03 中文和空格路径（含嵌套新目录）构建成功；副本里�
   const 头前 = g("rev-parse", "HEAD").trim();
   const 索引前 = g("ls-files", "-s");
   const 状态前 = g("status", "--porcelain");
-  const 输入前 = Object.fromEntries(白名单.map((p) => [p, sha256(readFileSync(join(项目, ...p.split("/"))))]));
+  const 输入前 = Object.fromEntries(白名单.map((p) => [p, sha256(readFileSync(p === 接入包 ? 配套路径() : join(项目, ...p.split("/"))))]));
 
   const out = join(根, "输出 结果", "包 目录");            // 父目录不存在 → 工具负责创建
   const r = 跑构建(["--rc", "3", "--out", out], { cwd: 项目, 脚本: join(项目, "scripts", "build.mjs") });
@@ -267,7 +276,7 @@ test("03 中文和空格路径（含嵌套新目录）构建成功；副本里�
   assert.equal(g("rev-parse", "HEAD").trim(), 头前);
   assert.equal(g("ls-files", "-s"), 索引前);
   assert.equal(g("status", "--porcelain"), 状态前);
-  for (const p of 白名单) assert.equal(sha256(readFileSync(join(项目, ...p.split("/")))), 输入前[p]);
+  for (const p of 白名单) assert.equal(sha256(readFileSync(p === 接入包 ? 配套路径() : join(项目, ...p.split("/")))), 输入前[p]);
   assert.equal(existsSync(join(项目, "输出 结果")), false);
 });
 
@@ -336,7 +345,7 @@ test("06 非法基础版本（副本改 package.json）→ 拒绝", () => {
 });
 
 test("07 缺少必要文件 / 输入是符号链接 → 拒绝", () => {
-  for (const 缺 of ["lib/atomic.js", "LICENSE", "client/it_master.py", "package.json"]) {
+  for (const 缺 of ["lib/atomic.js", "LICENSE", "client/waybill_mcp.py", "package.json"]) {
     const 根 = 建临时("wb-07-");
     const 项目 = join(根, "proj");
     mkdirSync(项目, { recursive: true });
@@ -490,7 +499,7 @@ test("12 构建前后源文件 / .git/index 原始字节 / 暂存条目 / 引用
     索引: g("ls-files", "-s"),
     状态: g("status", "--porcelain"),
     索引字节: sha256(readFileSync(索引文件)),
-    输入: Object.fromEntries(白名单.map((p) => [p, sha256(readFileSync(join(仓库根, ...p.split("/"))))])),
+    输入: Object.fromEntries(白名单.map((p) => [p, sha256(readFileSync(p === 接入包 ? 配套路径() : join(仓库根, ...p.split("/"))))])),
   };
   const out = join(建临时("wb-12-"), "out");
   assert.equal(跑构建(["--rc", "1", "--out", out]).状态, 0);
@@ -499,7 +508,7 @@ test("12 构建前后源文件 / .git/index 原始字节 / 暂存条目 / 引用
   assert.equal(g("ls-files", "-s"), 前.索引);
   assert.equal(g("status", "--porcelain"), 前.状态);
   assert.equal(sha256(readFileSync(索引文件)), 前.索引字节, ".git/index 原始字节不应被构建刷新");
-  for (const p of 白名单) assert.equal(sha256(readFileSync(join(仓库根, ...p.split("/")))), 前.输入[p], p);
+  for (const p of 白名单) assert.equal(sha256(readFileSync(p === 接入包 ? 配套路径() : join(仓库根, ...p.split("/")))), 前.输入[p], p);
 });
 
 test("13 实际包加载验证：从构建产物解包加载的是包内模块", async () => {
@@ -524,8 +533,8 @@ test("13 实际包加载验证：从构建产物解包加载的是包内模块",
   assert.equal(模块.name, "dsh-it-master");
   assert.deepEqual(模块.inject, ["sessionController", "sessions", "tools"]);
   assert.equal(typeof 模块.apply, "function");
-  assert.equal(typeof 模块.算审计摘要, "function");          // 0.8.0 才有的导出，证明确实来自构建产物
-  assert.equal(模块.审计版本, 2);
+  assert.equal(typeof 模块.启动对话执行宿主, "function");
+  for (const key of ["算审计摘要", "审计版本", "创建执行接入端", "启动执行宿主"]) assert.equal(key in 模块, false);
 });
 
 // ── 第二验收轮新增：输出独占（P0-01）、输入祖先目录联接（P1-01）、tar 结构（P1-02）、来源完整性（P1-03） ──
@@ -550,7 +559,7 @@ function 造坏npm(目录, 名, 前置线 = [], 后置线 = []) {
 
 function 起构建(参数们, 选项 = {}) {
   return new Promise((resolve) => {
-    const 子 = spawn(process.execPath, [选项.脚本 ?? 构建脚本, ...参数们], {
+    const 子 = spawn(process.execPath, [选项.脚本 ?? 构建脚本, ...配套参数(参数们)], {
       cwd: 选项.cwd ?? 仓库根, env: { ...process.env, ...(选项.env ?? {}) },
     });
     let 出 = "";
@@ -705,7 +714,7 @@ test("20 P1-02 tar 结构损坏（校验和 / 截断 / 非法大小 / 异常结�
 });
 
 test("21 P1-03 构建期间客户端 / 包内输入被修改 → 构建失败、不生成成功清单", () => {
-  for (const [名, 相对] of [["客户端", "client/it_master.py"], ["输入文件", "README.md"]]) {
+  for (const [名, 相对] of [["客户端", "client/waybill_mcp.py"], ["输入文件", "README.md"]]) {
     const 根 = 建临时("wb-21-");
     const 项目 = join(根, "proj");
     mkdirSync(项目);

@@ -1,4 +1,4 @@
-// 用「实际解包后的插件 lib」跑 P0-1 回归：6 个恢复工作区场景 + 135 历史任务场景。
+// 用「0.7 实际解包后的插件 lib」跑 P0-1 回归：6 个恢复工作区场景 + 135 历史任务场景。
 // 用法：node 解包实验子进程.mjs <解包 lib 目录> [history]
 import { register, syncBuiltinESMExports } from "node:module";
 import fs, { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, unlinkSync } from "node:fs";
@@ -20,7 +20,7 @@ writeFileSync(加载器, [
   '  if (specifier === "@deepseek-ai/dsh-llm") return { url: ' + JSON.stringify(pathToFileURL(join(此处, "stubs", "dsh-llm.mjs")).href) + ', shortCircuit: true };',
   '  const parent = String(context?.parentURL ?? "");',
   '  if (parent.endsWith("/test/helpers.mjs") || parent.endsWith("test/helpers.mjs")) {',
-  '    if (specifier === "../lib/index.js") return { url: ' + JSON.stringify(pathToFileURL(join(解包lib, "index.js")).href) + ', shortCircuit: true };',
+  '    if (specifier === "./legacy-index.mjs") return { url: ' + JSON.stringify(pathToFileURL(join(解包lib, "index.js")).href) + ', shortCircuit: true };',
   '    if (specifier === "../lib/coordinator.js") return { url: ' + JSON.stringify(pathToFileURL(join(解包lib, "coordinator.js")).href) + ', shortCircuit: true };',
   '  }',
   '  return nextResolve(specifier, context);',

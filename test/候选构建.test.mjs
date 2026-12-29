@@ -1,3 +1,4 @@
+import { 接入源码, 接入包, 配套路径, 配套参数 } from "./构建配套.mjs";
 // C 批候选构建自动化测试：全部 Git 提交、标签与异常模拟都只在测试自建的临时仓库里进行。
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -11,7 +12,7 @@ import { fileURLToPath } from "node:url";
 const 此处 = dirname(fileURLToPath(import.meta.url));
 const 仓库根 = join(此处, "..");
 const 真npm = join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
-const 文件们 = ["package.json", "LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client-identity.js", "lib/client.js", "lib/coordinator.js", "lib/identity-host.js", "lib/identity-panel.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-delivery.js", "lib/panel-dialog.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-setup.js", "lib/panel-targets.js", "lib/panel.js", "lib/public-invitations.js", "lib/service-identity.js", "lib/trial-stats.js", "trial/trial-stats.js", "client/it_master.py", "scripts/build.mjs", "scripts/build-tar.mjs"];
+const 文件们 = ["package.json", "LICENSE", "README.md", "cordis.patch.yml", "lib/atomic.js", "lib/client-identity.js", "lib/client.js", "lib/coordinator.js", "lib/identity-host.js", "lib/identity-panel.js", "lib/index.js", "lib/panel-access.js", "lib/panel-admission.js", "lib/panel-approval.js", "lib/panel-delivery.js", "lib/panel-dialog.js", "lib/panel-host.js", "lib/panel-invitations.js", "lib/panel-reservations.js", "lib/panel-setup.js", "lib/panel-targets.js", "lib/panel.js", "lib/public-invitations.js", "lib/service-identity.js", "lib/trial-stats.js", "trial/trial-stats.js", ...接入源码, "scripts/build.mjs", "scripts/build-tar.mjs"];
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
 
 /** 宿主可能继承的 Git 配置注入/重定向变量：测试子进程统一清除，避免影响临时仓库定位或触发候选构建保护。 */
@@ -60,7 +61,7 @@ function 建git(目录) {
 function 跑构建(参数们, 选项 = {}) {
   const 项目 = 选项.项目 ?? 仓库根;
   const 前 = 选项.预载 ? 预载参(选项.预载) : [];
-  const r = spawnSync(process.execPath, [...前, 选项.脚本 ?? join(项目, "scripts", "build.mjs"), ...参数们], {
+  const r = spawnSync(process.execPath, [...前, 选项.脚本 ?? join(项目, "scripts", "build.mjs"), ...配套参数(参数们)], {
     cwd: 选项.cwd ?? 项目, encoding: "utf8", timeout: 180000,
     env: { ...测试环境(), ...(选项.env ?? {}) },
   });
@@ -69,7 +70,7 @@ function 跑构建(参数们, 选项 = {}) {
 const 读清单 = (out) => JSON.parse(readFileSync(join(out, "manifest.json"), "utf8"));
 const 预载参 = (路径) => ["--import", "file:///" + 路径.replace(/\\/g, "/")];
 
-/** 准备一个独立临时仓库：复制 29 个受审输入 → git init/commit → 预览 → 注释标签。 */
+/** 准备一个独立临时仓库：复制 36 个受审输入 → git init/commit → 预览 → 注释标签。 */
 function 备仓库(选项 = {}) {
   const rc = 选项.rc ?? 1;
   const 根 = 建临时("wb-cand-" + (选项.名 ?? "t") + "-");
@@ -202,10 +203,6 @@ test("A1 无 --mode 与显式 --mode preview 输出完全一致；脏工作区�
 test("接入01 临时仓库配套客户端从预览到候选仍核对受审源码和相同二进制", () => {
   const 根 = 建临时("wb-cand-client-"), 项目 = join(根, "repo"), pyz = join(根, "fixture.pyz");
   复制项目(项目);
-  for (const k of ["build", "desktop", "entry", "identity", "install", "mcp", "runtime", "worker"]) {
-    const rel = "client/waybill_" + k + ".py";
-    copyFileSync(join(仓库根, rel), join(项目, rel));
-  }
   const data = Buffer.from("fixture");
   writeFileSync(pyz, data);
   const file = join(项目, "lib/identity-panel.js");
@@ -248,8 +245,8 @@ test("B1 临时仓库：preview → 注释标签 → candidate 成功；格式 3
   assert.deepEqual(m.git, { head: 仓.head, dirty: false });
   assert.match(m.node, /^v\d+\./);
   assert.match(m.npm, /^\d+\.\d+\.\d+/);
-  assert.equal(m.client.path, "client/it_master.py");
-  assert.equal(m.client.sha256, sha256(readFileSync(join(仓.项目, "client", "it_master.py"))));
+  assert.equal(m.client.path, 接入包);
+  assert.equal(m.client.sha256, sha256(readFileSync(配套路径())));
   for (const k of ["git", "node", "npm", "baseVersion", "rc", "client", "inputs", "packages", "differences"]) {
     assert.deepEqual(m[k], 预览m[k], "候选与同一输入的预览清单字段应一致：" + k);
   }
@@ -434,7 +431,7 @@ test("C2 Git 来源负例：HEAD 不符 / 脏（未暂存、已暂存、未跟�
     assert.match(r.输出, /标签内部名称与预期不一致/);
     assert.equal(existsSync(out), false);
   }
-  for (const 相对 of ["README.md", "client/it_master.py"]) {
+  for (const 相对 of ["README.md", "client/waybill_mcp.py"]) {
     const 仓 = 复制仓(模板仓(1), "c2-hidden");
     writeFileSync(join(仓.项目, ...相对.split("/")), readFileSync(join(仓.项目, ...相对.split("/")), "utf8") + "\n/* hidden local change */\n");
     仓.g("update-index", "--assume-unchanged", 相对);
@@ -492,8 +489,8 @@ test("D1 错误预览摘要 / 不同 RC / 不同提交 / 客户端改变 / 工�
   }
   {
     const 仓 = 复制仓(模板仓(1), "d1-client");
-    writeFileSync(join(仓.项目, "client", "it_master.py"), readFileSync(join(仓.项目, "client", "it_master.py"), "utf8") + "\n# client changed\n");
-    仓.g("add", "client/it_master.py");
+    writeFileSync(join(仓.项目, "client", "waybill_mcp.py"), readFileSync(join(仓.项目, "client", "waybill_mcp.py"), "utf8") + "\n# client changed\n");
+    仓.g("add", "client/waybill_mcp.py");
     仓.g("commit", "-qm", "client change");
     const 新头 = 仓.g("rev-parse", "HEAD").trim();
     仓.g("tag", "-d", "v0.8.0-rc.1");

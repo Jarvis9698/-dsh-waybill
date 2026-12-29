@@ -13,7 +13,7 @@ export const 仓库根 = join(此处, "..");
 // 只重定向 @deepseek-ai/dsh-llm 到 test/stubs/dsh-llm.mjs —— 仓库的 node_modules 一个字节都不写
 register(new URL("./loader.mjs", import.meta.url));
 
-export const { apply } = await import("../lib/index.js");
+export const { apply } = await import("./legacy-index.mjs");
 export const { 清空协调器缓存 } = await import("../lib/coordinator.js");
 
 // ── 临时目录登记与清理 ─────────────────────────────────────────
@@ -218,4 +218,4 @@ export async function 拨快时钟(毫秒, 动作) {
 }
 
 // 管理目录文件名（按队列身份隔离）——与插件内部一致
-export const { 管理命名键, 人工解除决定文件名, 拒绝归档文件名, 采集账本文件名, 采集意图文件名, 采集暂存文件名, 算审计摘要, 取审计字段 } = await import("../lib/index.js");
+export const { 管理命名键, 人工解除决定文件名, 拒绝归档文件名, 采集账本文件名, 采集意图文件名, 采集暂存文件名, 算审计摘要, 取审计字段 } = await import("./legacy-index.mjs");
