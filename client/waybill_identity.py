@@ -171,7 +171,13 @@ class 本机档案:
                 finish["threadId"] = thread
             if task:
                 finish["body"] = base64.urlsafe_b64encode(req["body"]).rstrip(b"=").decode("ascii")
-            out = 交换(finish)
+            if req["op"] == "status" and len(req["body"]) == 40:
+                ms = int.from_bytes(req["body"][36:], "big")
+                if not 1 <= ms <= 20000:
+                    raise ValueError()
+                out = self.交换(finish, 任务=True, 等待毫秒=ms)
+            else:
+                out = 交换(finish)
             payload = out["payload"]
             self.验证服务.verify(bytes.fromhex(out["signature"]), _编码("receipt", *header, nonce, payload))
             复核档案()

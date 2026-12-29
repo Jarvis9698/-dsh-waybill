@@ -7,6 +7,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 
 
 _申请 = {
@@ -26,10 +27,12 @@ _列表 = {
 }
 _定位 = {"bindingId": _列表["inputSchema"]["properties"]["after"],
        "taskKey": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"}}
+_时长 = {"type": "integer", "minimum": 1, "maximum": 28800, "default": 900}
 _发送 = {
     "name": "waybill_send",
-    "description": "仅在用户另有派单授权时向选定绑定发送一次指令，最多 16384 UTF-8 字节。每单取唯一短号 taskKey。accepted 只表示受理。结果不明用原号查状态，禁止换号重发。",
-    "inputSchema": {"type": "object", "properties": dict(_定位, instruction={"type": "string", "minLength": 1}),
+    "description": "仅在用户另有派单授权时向指定绑定发送一次，指令最多 16384 UTF-8 字节。每单取唯一短号。默认等 900 秒，只返回状态。waitSeconds=0 立即返回。超时用 waybill_wait 续等，结果不明查原号，禁止换号重发。",
+    "inputSchema": {"type": "object", "properties": dict(_定位, instruction={"type": "string", "minLength": 1},
+                                                       waitSeconds=dict(_时长, minimum=0)),
                     "required": [*_定位, "instruction"], "additionalProperties": False},
     "annotations": dict(_申请["annotations"], destructiveHint=True, openWorldHint=True),
 }
@@ -39,7 +42,23 @@ _状态 = {
     "inputSchema": {"type": "object", "properties": _定位, "required": list(_定位), "additionalProperties": False},
     "annotations": _列表["annotations"],
 }
-_工具 = {t["name"]: t for t in (_申请, _列表, _发送, _状态)}
+_等待 = {
+    "name": "waybill_wait",
+    "description": "按原绑定和原短号等待终态，默认 900 秒。等待到期可原号续等。不中断任务、不重投、不读正文。不要用状态查询循环代替。",
+    "inputSchema": {"type": "object", "properties": dict(_定位, waitSeconds=_时长),
+                    "required": list(_定位), "additionalProperties": False},
+    "annotations": _列表["annotations"],
+}
+_工具 = {t["name"]: t for t in (_申请, _列表, _发送, _状态, _等待)}
+
+
+def 等待秒数(params):
+    if not params or params.get("name") not in ("waybill_send", "waybill_wait"):
+        return 0
+    args = params.get("arguments")
+    value = args.get("waitSeconds", _时长["default"]) if isinstance(args, dict) else None
+    minimum = 0 if params["name"] == "waybill_send" else 1
+    return value if type(value) is int and minimum <= value <= _时长["maximum"] else None
 
 
 def _唯一(项):
@@ -55,9 +74,84 @@ def _答复(status, **字段):
                 content=[dict(type="text", text=json.dumps(data, separators=(",", ":")))])
 
 
-def 标准输入服务(调用, 输入=None, 输出=None):
+class _本次等待:
+    """取消只针对本次本地客户端进程，不向 DSH 发取消命令。"""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.child = None
+        self.cancelled = False
+
+    def 停止(self):
+        with self.lock:
+            self.cancelled = True
+            if self.child is not None and self.child.poll() is None:
+                self.child.kill()
+
+    def 运行(self, command, data, timeout, options):
+        with self.lock:
+            if self.cancelled:
+                raise RuntimeError()
+            self.child = subprocess.Popen(command, stdin=subprocess.PIPE, **options)
+        with self.child as child:
+            try:
+                # 保持管道，入口若意外退出，工作进程也不能持续续等。
+                child.stdin.write(data + b"\n")
+                child.stdin.flush()
+                if child.wait(timeout=timeout):
+                    raise RuntimeError()
+                return child.stdout.read(4097)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
+
+def 标准输入服务(调用, 输入=None, 输出=None, *, 长调用=None):
     输入 = sys.stdin.buffer if 输入 is None else 输入
     输出 = sys.stdout.buffer if 输出 is None else 输出
+    lock = threading.Lock()
+    pending = {}
+
+    def 写(msg):
+        输出.write(json.dumps(msg, separators=(",", ":")).encode("ascii") + b"\n")
+        输出.flush()
+
+    def 等完(i, params, control):
+        try:
+            result = 长调用(params, control)
+        except Exception:
+            result = _答复("unknown", next="check_original")
+        with lock:
+            pending.pop(i)
+            if not control.cancelled:
+                写(dict(jsonrpc="2.0", id=i, result=result))
+
+    def 受理(i, params):
+        with lock:
+            if i in pending or len(pending) >= 4:
+                return False
+            control = _本次等待()
+            thread = threading.Thread(target=等完, args=(i, params, control))
+            pending[i] = (control, thread)
+            thread.start()
+            return True
+
+    def 取消(i):
+        with lock:
+            if type(i) in (int, str) and i in pending:
+                pending[i][0].停止()
+
+    try:
+        _消息循环(调用, 输入, 写, lock, 受理 if 长调用 else None, 取消)
+    finally:
+        with lock:
+            remaining = list(pending.values())
+            for control, _ in remaining:
+                control.停止()
+        for _, thread in remaining:
+            thread.join()
+
+
+def _消息循环(调用, 输入, 写, lock, 受理, 取消):
     状态 = "new"
     while True:
         raw = 输入.readline(65537)
@@ -72,6 +166,8 @@ def 标准输入服务(调用, 输入=None, 输出=None):
             if "id" not in msg:
                 if 方法 == "notifications/initialized" and 状态 == "initializing":
                     状态 = "ready"
+                elif 方法 == "notifications/cancelled" and isinstance(msg.get("params"), dict):
+                    取消(msg["params"].get("requestId"))
                 continue
             if type(msg["id"]) not in (int, str):
                 raise ValueError()
@@ -91,13 +187,18 @@ def 标准输入服务(调用, 输入=None, 输出=None):
             elif 方法 == "tools/list":
                 响应["result"] = {"tools": list(_工具.values())}
             elif 方法 == "tools/call" and p.get("name") in _工具:
-                响应["result"] = 调用(p)
+                if 受理 and 等待秒数(p):
+                    if 受理(msg["id"], p):
+                        continue
+                    响应["result"] = _答复("not_submitted", reason="wait_capacity")
+                else:
+                    响应["result"] = 调用(p)
             else:
                 响应["error"] = dict(code=-32601, message="Unsupported operation")
         except (ValueError, RecursionError, TypeError):
             响应["error"] = dict(code=-32600, message="Invalid request")
-        输出.write(json.dumps(响应, separators=(",", ":")).encode("ascii") + b"\n")
-        输出.flush()
+        with lock:
+            写(响应)
 
 
 def 读取(path, limit):
@@ -151,29 +252,35 @@ def 选择(root):
     return cfg, 包路径(root, cfg["current"])
 
 
-def 单次(path, digest, params):
+def 单次(path, digest, params, control=None):
     env = {k: v for k, v in os.environ.items() if k.upper() in
            {"SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA"}}
-    data = json.dumps(dict(build=digest, protocol=2, params=params), separators=(",", ":")).encode("ascii")
-    r = subprocess.run([sys.executable, "-I", "-B", str(path)], input=data, cwd=path.parent, env=env,
-                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True)
-    if len(r.stdout) > 4096:
+    data = json.dumps(dict(build=digest, protocol=2, params=params, watch=control is not None),
+                      separators=(",", ":")).encode("ascii")
+    command = [sys.executable, "-I", "-B", str(path)]
+    options = dict(cwd=path.parent, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    timeout = 15 + (等待秒数(params) or 0)
+    if control is not None:
+        raw = control.运行(command, data, timeout, options)
+    else:
+        raw = subprocess.run(command, input=data, timeout=timeout, check=True, **options).stdout
+    if len(raw) > 4096:
         raise ValueError()
-    out = json.loads(r.stdout, object_pairs_hook=_唯一)
+    out = json.loads(raw, object_pairs_hook=_唯一)
     if (not isinstance(out, dict) or out.get("build") != digest or out.get("protocol") != 2
             or not isinstance(out.get("result"), dict)):
         raise ValueError()
     return out["result"]
 
 
-def 调用当前版(root, params):
+def 调用当前版(root, params, control=None):
     try:
         cfg, path = 选择(root)
     except (ValueError, TypeError, OSError, RuntimeError):
         return _答复("not_submitted", reason="entry_unavailable")
     try:
-        return 单次(path, cfg["current"], params)
+        return 单次(path, cfg["current"], params, control)
     except (ValueError, TypeError, OSError, RuntimeError, subprocess.SubprocessError):
         # 子进程异常退出时不能断言未提交。
         return _答复("unknown", next="check_original")
@@ -182,4 +289,5 @@ def 调用当前版(root, params):
 if __name__ == "__main__":
     if sys.argv[1:] != ["stdio"] or not sys.flags.isolated:
         sys.exit(2)
-    标准输入服务(lambda p: 调用当前版(Path(__file__).parent, p))
+    root = Path(__file__).parent
+    标准输入服务(lambda p: 调用当前版(root, p), 长调用=lambda p, c: 调用当前版(root, p, c))

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import fs from "node:fs";
@@ -86,7 +87,7 @@ async function 启动替身() {
         this.status = "idle";
       };
       if (turn === 2) this.finish = finish;
-      else finish();
+      else setTimeout(finish, 31500);
     } };
   ctx.provide("sessionController", { resolveAgent(id) {
     assert.equal(场景, "B-程序安装");
@@ -808,10 +809,34 @@ async function 演练() {
         send({ restored: true });
         assert.deepEqual(await receive(), approved);
         assert.equal(样本.messages.length, 1);
-        send({ verified: true });
-        assert.deepEqual(await receive(), { running: true });
-        assert.equal(样本.messages.length, 2);
-        assert.equal(样本.agent.status, "running");
+        // 只观察本临时宿主的 HTTP 生命周期，不读取报文。先确认已阻塞，再要求断开。
+        const 请求开始 = channel("http.server.request.start"), 活跃 = new Map();
+        function 观察({ request, response }) {
+          if (request.url !== "/waybill/task") return;
+          活跃.set(response, Date.now());
+          response.once("close", () => 活跃.delete(response));
+        }
+        const 已等待 = () => 等到(() => [...活跃.values()].some(t => Date.now() - t > 150), "未收到阻塞等待");
+        请求开始.subscribe(观察);
+        try {
+          send({ verified: true });
+          for (const mode of ["cancel", "eof"]) {
+            assert.deepEqual(await receive(), { checking: mode });
+            await 已等待();
+            send({ waiting: true });
+            assert.deepEqual(await receive(), { closed: true });
+            await 等到(() => !活跃.size, "停止等待后连接仍在");
+            assert.equal(样本.agent.status, "running");
+            send({ disconnected: true });
+          }
+          assert.deepEqual(await receive(), { running: true });
+          assert.equal(样本.messages.length, 2);
+          assert.equal(样本.agent.status, "running");
+          send({ revoking: true });
+          await 已等待();
+        } finally {
+          请求开始.unsubscribe(观察);
+        }
         assert.equal((await decide(await bound(2), "revoke")).status, 200);
         assert.ok(ask());
         assert.ok((await (await 请求("sessions/list", "POST")).json()).items[0].blocked);

@@ -97,13 +97,13 @@ def 服务(codex, work, env):
                 结果[i] = 消息["result"]
         return [结果[i] for i in 请求号]
 
-    def 调用(method, params, 通知=False):
+    def 调用(method, params, 通知=False, *, 限秒=12):
         发送(method, params, 通知)
         if 通知:
             return
         压缩 = method == "thread/compact/start"
         已压缩 = False
-        截止 = time.monotonic() + 12
+        截止 = time.monotonic() + 限秒
         while True:
             消息 = 信箱.get(timeout=max(0, 截止 - time.monotonic()))
             要求(消息 is not None and time.monotonic() <= 截止, "宿主退出或超时")

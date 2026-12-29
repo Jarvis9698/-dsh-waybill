@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import threading
 
 import cryptography
 from waybill_entry import _唯一, _答复, 根目录, 读取, 文件检查
@@ -32,7 +33,7 @@ def 读取端口(cfg):
     return current["port"]
 
 
-def 执行(root, params):
+def 执行(root, params, 断开=None):
     # 只重开原库，避免文件丢失后生成新身份或遗忘旧请求。
     path = root / "requests.sqlite"
     db = None
@@ -46,7 +47,7 @@ def 执行(root, params):
         db.execute("SELECT program,thread,invite,client,request FROM requests LIMIT 0")
         db.execute("SELECT program,thread,short,client,binding,task,digest FROM tasks LIMIT 0")
         db.execute("SELECT program,thread,client,public,sealed FROM profiles LIMIT 0")
-        store = 配对入口(db, cfg["service"], port)
+        store = 配对入口(db, cfg["service"], port, 断开=断开)
         requests = 原申请(db)
     except Exception:
         if db is not None:
@@ -68,11 +69,19 @@ def main():
     path = Path(sys.argv[0])
     root = 根目录(path.parent)
     digest = hashlib.sha256(读取(path, 2**20)).hexdigest()
-    msg = json.loads(sys.stdin.buffer.read(512 * 1024), object_pairs_hook=_唯一)
+    msg = json.loads(sys.stdin.buffer.readline(512 * 1024), object_pairs_hook=_唯一)
     if (not sys.flags.isolated or len(sys.argv) != 1 or path.name != "waybill-" + digest + ".pyz"
             or msg.get("build") != digest or msg.get("protocol") != 2 or cryptography.__version__ != "49.0.0"):
         sys.exit(2)
-    result = 执行(root, msg["params"])
+    closed = threading.Event()
+    if msg.get("watch") is True:
+        def 看管道():
+            try:
+                os.read(0, 1)
+            finally:
+                closed.set()
+        threading.Thread(target=看管道, daemon=True).start()
+    result = 执行(root, msg["params"], closed)
     print(json.dumps(dict(build=digest, protocol=2, result=result), separators=(",", ":")))
 
 

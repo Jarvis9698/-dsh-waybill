@@ -4,13 +4,14 @@ import json
 import re
 import sqlite3
 import sys
+import time
 import uuid
 
 if __name__ == "__main__" and sys.flags.isolated:
     # 兼容开发脚本的未配对自检。安装版从已核对的 pyz 内导入。
     from pathlib import Path
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from waybill_entry import _唯一, _答复, 标准输入服务
+from waybill_entry import _唯一, _答复, 标准输入服务, 等待秒数
 
 
 _对话 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
@@ -175,8 +176,11 @@ _状态集 = {"accepted", "running", "completed", "failed", "interrupted", "time
 def 任务(params, 请求库, 取通道):
     args = params.get("arguments")
     派单 = params["name"] == "waybill_send"
+    秒数 = 等待秒数(params)
     fields = {"bindingId", "taskKey", "instruction"} if 派单 else {"bindingId", "taskKey"}
-    if (set(params) - {"name", "arguments", "_meta"} or not isinstance(args, dict) or set(args) != fields
+    if params["name"] != "waybill_status" and isinstance(args, dict) and "waitSeconds" in args:
+        fields.add("waitSeconds")
+    if (秒数 is None or set(params) - {"name", "arguments", "_meta"} or not isinstance(args, dict) or set(args) != fields
             or not _绑定号(args["bindingId"]) or not isinstance(args["taskKey"], str)
             or not re.fullmatch("[a-z0-9][a-z0-9_-]{0,31}", args["taskKey"])):
         return _答复("not_submitted", reason="invalid_parameters")
@@ -201,17 +205,31 @@ def 任务(params, 请求库, 取通道):
     except Exception:
         return _答复("not_submitted", reason="profile_unavailable")
     try:
-        body = task.encode("ascii") + (text if op == "dispatch" else b"")
-        r = 发送(dict(op=op, bindingId=binding, body=body, requestId=hashlib.sha256(body).hexdigest()))
-        if set(r) == {"taskId", "state"} and r["taskId"] == task and r["state"] in _状态集:
-            return _答复(r["state"], taskKey=short)
+        until = time.monotonic() + 秒数
+        while True:
+            # 只有首次可带正文。每段由同一档案重新签名，等待不跨越单次许可的 30 秒窗口。
+            start = time.monotonic()
+            ms = min(20000, max(1, int((until - start) * 1000))) if 秒数 and op == "status" else 0
+            body = task.encode("ascii") + (text if op == "dispatch" else ms.to_bytes(4, "big") if ms else b"")
+            r = 发送(dict(op=op, bindingId=binding, body=body, requestId=hashlib.sha256(body).hexdigest()))
+            if set(r) != {"taskId", "state"} or r["taskId"] != task or r["state"] not in _状态集:
+                raise ValueError()
+            if not 秒数 or r["state"] not in ("accepted", "running"):
+                return _答复(r["state"], taskKey=short)
+            now = time.monotonic()
+            if now >= until or (ms and until - now < 0.002):
+                return _答复("wait_elapsed", taskKey=short, progress=r["state"], canResume=True)
+            if ms and (now - start) * 1000 + 5 < ms:
+                # 不支持阻塞的服务不可降级为高频短查询。
+                raise ValueError()
+            op = "status"
     except Exception:
         pass
     return _答复("unknown", taskKey=short, next="check_original")
 
 
 def 调用(params, 请求库, 取通道):
-    if params.get("name") in ("waybill_send", "waybill_status"):
+    if params.get("name") in ("waybill_send", "waybill_status", "waybill_wait"):
         return 任务(params, 请求库, 取通道)
     if params.get("name") != "waybill_list":
         return 申请(params, 请求库, 取通道)
@@ -239,7 +257,7 @@ def 运行(请求库=None, 取通道=None, 输入=None, 输出=None):
     return 标准输入服务(lambda p: 调用(p, 请求库, 取通道), 输入, 输出)
 
 
-def 配对入口(db, 服务, 端口):
+def 配对入口(db, 服务, 端口, *, 断开=None):
     """服务与端口由安装组件核对。仅从本次 MCP 调用识别对话。"""
     from http.client import HTTPConnection
     from waybill_identity import 本机档案
@@ -247,11 +265,15 @@ def 配对入口(db, 服务, 端口):
     if type(端口) is not int or not 1 <= 端口 <= 65535:
         raise ValueError("配对服务不可用")
 
-    def 交换(msg, *, 任务=False):
+    def 交换(msg, *, 任务=False, 等待毫秒=0):
+        if 断开 is not None and 断开.is_set():
+            raise ConnectionError()
         conn = HTTPConnection("127.0.0.1", 端口, timeout=3)
         try:
             conn.request("POST", "/waybill/task" if 任务 else "/waybill/identity", json.dumps(msg, separators=(",", ":")),
                          {"Content-Type": "application/json"})
+            if 等待毫秒:
+                conn.sock.settimeout(3 + 等待毫秒 / 1000)
             r = conn.getresponse()
             if r.status != 200:
                 raise ValueError("服务不可用")

@@ -60,7 +60,8 @@ class 公开申请(unittest.TestCase):
         self.assertEqual(送(dict(原, bindingId=甲))["status"], "conflict")
         self.assertEqual(送(dict(原, instruction="另一条"))["status"], "conflict")
         self.assertEqual([x["op"] for x in log], ["dispatch", "status", "status"])
-        self.assertEqual(log[1]["body"], log[0]["body"][:36])
+        self.assertEqual(log[1]["body"], log[0]["body"][:36] + (20000).to_bytes(4, "big"))
+        self.assertEqual(log[2]["body"], log[0]["body"][:36])
         self.assertEqual(log[0]["body"][36:], 原["instruction"].encode())
         self.assertNotIn("测试".encode(), self.path.read_bytes())
 
@@ -105,6 +106,64 @@ class 公开申请(unittest.TestCase):
         self.db.execute("DELETE FROM tasks")
         self.db.commit()
         self.assertEqual(self.store.原任务(*args), original)
+
+    def test_程序等待分段核对默认发送和原号续等(self):
+        pos = dict(bindingId=乙, taskKey="slow")
+        calls = []
+        clock = [0.0]
+
+        def 发送(msg):
+            calls.append(msg)
+            body = msg["body"]
+            if msg["op"] == "status":
+                self.assertEqual(len(body), 40)
+                self.assertEqual(body[:36], calls[0]["body"][:36])
+                clock[0] += int.from_bytes(body[36:], "big") / 1000
+            state = "completed" if clock[0] >= 920 else "running"
+            return dict(state=state, taskId=body[:36].decode())
+
+        def 工具(name, args):
+            with patch.object(mcp.time, "monotonic", side_effect=lambda: clock[0]):
+                return 收到(mcp.调用(dict(请求(), name=name, arguments=args), self.store, lambda *a, **kw: (档案, 发送)))
+
+        self.assertEqual(工具("waybill_wait", pos)["status"], "unknown")
+        self.assertFalse(calls)
+        r = 工具("waybill_send", dict(pos, instruction="原文"))
+        self.assertEqual(r, dict(status="wait_elapsed", progress="running", canResume=True, taskKey="slow"))
+        self.assertEqual(clock[0], 900)
+        self.assertEqual(工具("waybill_wait", dict(pos, waitSeconds=28800)), dict(status="completed", taskKey="slow"))
+        self.assertEqual([m["op"] for m in calls], ["dispatch"] + ["status"] * 46)
+
+    def test_等待参数不接受模型改来源改指令或越界(self):
+        pos = dict(bindingId=乙, taskKey="demo")
+        reads = []
+        for op, args in [("waybill_wait", dict(pos, waitSeconds=x)) for x in (None, True, -1, 0, 1.5, 28801, "1")] + [
+                ("waybill_status", dict(pos, waitSeconds=1)), ("waybill_wait", dict(pos, instruction="a")),
+                ("waybill_wait", dict(pos, client=另档)), ("waybill_send", dict(pos, waitSeconds=False, instruction="a"))]:
+            r = 收到(mcp.调用(dict(请求(), name=op, arguments=args), self.store, lambda *a, **kw: reads.append(a)))
+            self.assertEqual(r["reason"], "invalid_parameters")
+        self.assertFalse(reads)
+
+    def test_状态通道异常或不阻塞时不循环不补派(self):
+        for index, error in enumerate(("short", "lost", "wrong", "body")):
+            calls = []
+            def 网络(msg):
+                calls.append(msg["op"])
+                r = dict(taskId=msg["body"][:36].decode(), state="accepted")
+                if len(calls) == 1:
+                    return r
+                if error == "lost":
+                    raise ConnectionError()
+                if error == "wrong":
+                    r["taskId"] = 甲
+                if error == "body":
+                    r["reply"] = "不能随终态返回"
+                return r
+            args = dict(bindingId=乙, taskKey="demo-" + str(index), instruction="test")
+            r = 收到(mcp.调用(dict(请求(), name="waybill_send", arguments=args), self.store,
+                          lambda *a, **kw: (档案, 网络)))
+            self.assertEqual(r, dict(status="unknown", next="check_original", taskKey=args["taskKey"]))
+            self.assertEqual(calls, ["dispatch", "status"])
 
     def test_模型不可指定来源或传旧码(self):
         with patch.dict("os.environ", CODEX_THREAD_ID=甲):
@@ -234,7 +293,36 @@ class 公开申请(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mcp._列表结果(dict(result, items=[dict(rows[0], **change), *rows[1:4]]), "")
 
-    def test_标准输入只提供申请和本人列表拒绝未初始化和重复键(self):
+    def test_入口长等待有上限且短调用可以先返回(self):
+        继续 = threading.Event()
+        已接 = []
+
+        def 阻塞(params, control):
+            已接.append(params["arguments"]["taskKey"])
+            继续.wait(3)
+            return mcp._答复("completed")
+
+        def 短查(params):
+            继续.set()
+            return mcp._答复("ok")
+
+        def 请求行(i, name):
+            return dict(id=i, method="tools/call", params=dict(name=name, arguments=dict(bindingId=乙, taskKey=str(i))))
+
+        items = [dict(id=1, method="initialize", params=dict(protocolVersion="2025-06-18")),
+                 dict(method="notifications/initialized"), *(请求行(i, "waybill_wait") for i in range(2, 6)),
+                 请求行(6, "waybill_send"), 请求行(7, "waybill_status")]
+        items[-2]["params"]["arguments"]["instruction"] = "满载时不得提交"
+        输入 = io.BytesIO(b"".join(json.dumps(dict(jsonrpc="2.0", **q)).encode() + b"\n" for q in items))
+        输出 = io.BytesIO()
+        mcp.标准输入服务(短查, 输入, 输出, 长调用=阻塞)
+        replies = [json.loads(x) for x in 输出.getvalue().splitlines()]
+        self.assertEqual(sorted(已接), ["2", "3", "4", "5"])
+        self.assertEqual(replies[1]["id"], 6)
+        self.assertEqual(收到(replies[1]["result"]), dict(status="not_submitted", reason="wait_capacity"))
+        self.assertEqual([收到(r["result"]) for r in replies if r["id"] == 7], [dict(status="ok")])
+
+    def test_标准输入提供受限工具拒绝未初始化和重复键(self):
         def rpc(method, n, params=None):
             r = dict(jsonrpc="2.0", method=method, params=params or {})
             if n is not None:
@@ -254,6 +342,7 @@ class 公开申请(unittest.TestCase):
         for i in (0, 3, 4):
             self.assertIn("error", responses[i])
         tools = responses[2]["result"]["tools"]
-        self.assertEqual([x["name"] for x in tools], ["waybill_apply", "waybill_list", "waybill_send", "waybill_status"])
+        self.assertEqual([x["name"] for x in tools],
+                         ["waybill_apply", "waybill_list", "waybill_send", "waybill_status", "waybill_wait"])
         self.assertTrue(tools[1]["annotations"]["readOnlyHint"])
         self.assertEqual(收到(responses[-1]["result"])["reason"], "not_paired")

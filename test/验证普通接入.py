@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import ThreadingHTTPServer
 
 repo = Path(__file__).resolve().parents[1]
@@ -21,7 +22,7 @@ from waybill_install import 首次准备, 组包, Codex配置
 def 宿主(node, cwd):
     proc = subprocess.Popen([node, str(repo / "test/首次准备宿主.mjs"), "B-程序安装"], cwd=cwd,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
-    timer = threading.Timer(65, proc.kill)
+    timer = threading.Timer(100, proc.kill)
     timer.start()
     try:
         def 读取():
@@ -58,6 +59,48 @@ def 页面通道():
         return 读取()
 
     yield 读取, 提交
+
+
+def 核对等待退出(root, tid, other, binding, 提交):
+    # 另起同一临时安装的 stdio，精确控制 MCP 取消和关闭，随后由原 Codex 续等。
+    proc = subprocess.Popen([sys.executable, "-I", "-B", str(root / "waybill.py"), "stdio"], cwd=root,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    timer = threading.Timer(15, proc.kill)
+    timer.start()
+    try:
+        def 写(method, params, i=None):
+            msg = dict(jsonrpc="2.0", method=method, params=params)
+            if i is not None:
+                msg["id"] = i
+            proc.stdin.write(json.dumps(msg).encode("ascii") + b"\n")
+            proc.stdin.flush()
+
+        写("initialize", dict(protocolVersion="2025-06-18"), 1)
+        要求(json.loads(proc.stdout.readline())["id"] == 1, "临时入口未初始化")
+        写("notifications/initialized", {})
+        for i, mode in [(2, "cancel"), (4, "eof")]:
+            写("tools/call", dict(name="waybill_wait", _meta=dict(threadId=tid),
+                                arguments=dict(bindingId=binding, taskKey="demo-2")), i)
+            要求(提交(dict(checking=mode)) == {"waiting": True}, "未进入等待")
+            if mode == "cancel":
+                写("tools/call", dict(name="waybill_list", _meta=dict(threadId=other), arguments={}), 3)
+                reply = json.loads(proc.stdout.readline())
+                要求(reply["id"] == 3 and json.loads(reply["result"]["content"][0]["text"]) ==
+                   dict(status="ok", items=[], next=None), "等待阻塞其他对话或串档")
+                写("notifications/cancelled", dict(requestId=i))
+            else:
+                proc.stdin.close()
+                要求(proc.wait(5) == 0 and not proc.stdout.read(), "退出后残留回复")
+            要求(提交(dict(closed=True)) == {"disconnected": True}, "等待未断开")
+    finally:
+        timer.cancel()
+        timer.join()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(5)
+        proc.stdout.close()
+        proc.stdin.close()
 
 
 def 验证(codex, node, tmp):
@@ -133,15 +176,21 @@ def 验证(codex, node, tmp):
                    and row["bindingUntil"] and row["title"] == "临时示例对话", "改期与面板不符")
                 要求(approved["status"] == "approved" and set(approved) == {"status", "clientId", "bindingId"},
                    "批准回执不符")
-                def 单次(tool="waybill_send", who=tid, text="只接收一次。\n第二行", key="demo-1"):
+                def 单次(tool="waybill_send", who=tid, text="只接收一次。\n第二行", key="demo-1", seconds=None):
                     args = dict(bindingId=row["bindingId"], taskKey=key)
                     if tool == "waybill_send":
                         args["instruction"] = text
-                    result = call("mcpServer/tool/call", dict(threadId=who, server="waybill", tool=tool, arguments=args))
+                    if seconds is not None:
+                        args["waitSeconds"] = seconds
+                    result = call("mcpServer/tool/call", dict(threadId=who, server="waybill", tool=tool,
+                                  arguments=args), 限秒=45)
                     return json.loads(result["content"][0]["text"])
 
-                要求(单次() == dict(status="accepted", taskKey="demo-1"), "未能受理原任务")
                 完成 = dict(status="completed", taskKey="demo-1")
+                start = time.monotonic()
+                要求(单次() == 完成 and time.monotonic() - start >= 30, "默认等待未跨过 30 秒许可窗口")
+                要求(model.count == 4, "等待中新增模型请求")
+                print("通过：一次 Codex 工具调用跨 30 秒，自动核对后只回终态，等待未调用模型", flush=True)
                 要求(单次("waybill_status") == 完成, "领取或收尾未能核实")
                 要求(单次(text="另一条")["status"] == "conflict", "不得更改已提交的指令")
                 要求(提交(approved) == {"restored": True} and 核对() == approved, "重载后未认回原关系")
@@ -153,11 +202,18 @@ def 验证(codex, node, tmp):
                    "同进程的另一条对话不能认回原授权")
                 要求(单次(who=other)["status"] == "unavailable", "其他对话不能借用原身份")
                 要求(提交(approved) == {"verified": True}, "意外重复执行")
-                要求(单次(key="demo-2")["status"] == "accepted", "第二单未受理")
-                要求(单次(key="demo-2")["status"] == "running", "重复原单未返回领取状态")
-                要求(单次(key="busy")["status"] in ("accepted", "not_sent"), "未收到忙时回执")
+                要求(单次(key="demo-2", seconds=0)["status"] == "accepted", "第二单未受理")
+                要求(单次(key="demo-2", seconds=0)["status"] == "running", "重复原单未返回领取状态")
+                核对等待退出(root, tid, other, row["bindingId"], 提交)
+                续等 = dict(status="wait_elapsed", taskKey="demo-2", progress="running", canResume=True)
+                要求(单次("waybill_wait", key="demo-2", seconds=1) == 续等, "等待截止未保留原任务")
+                要求(单次(key="busy")["status"] == "not_sent", "未收到忙时回执")
                 要求(单次("waybill_status", key="busy")["status"] == "not_sent", "同一目标不得并发执行")
-                要求(提交({"running": True}) == {"revoked": True}, "解绑失败")
+                要求(提交({"running": True}) == {"revoking": True}, "未进入解绑测试")
+                start = time.monotonic()
+                要求(单次("waybill_wait", key="demo-2") == dict(status="unavailable", taskKey="demo-2")
+                   and 0.1 < time.monotonic() - start < 8, "在途解绑未及时结束原等待")
+                要求(读取() == {"revoked": True}, "解绑失败")
                 要求(单次("waybill_status", key="demo-2")["status"] == "unavailable", "失权后仍可查在途任务")
                 要求(单次("waybill_status")["status"] == "unavailable", "解绑后仍可读任务")
                 revoked = 核对()

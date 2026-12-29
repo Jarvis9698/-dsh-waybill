@@ -173,18 +173,69 @@ function 派单场景(t) {
     投递.push({ 许可, text, 记领取 });
     return stop.promise;
   };
-  function 请求(text, { service = api, ref = bindingId, id = taskId, 修改 } = {}) {
-    const body = Buffer.concat([Buffer.from(id), Buffer.from(text ?? "")]);
+  function 请求(text, { service = api, ref = bindingId, id = taskId, 修改, ms, signal } = {}) {
+    const tail = Buffer.from(text ?? "");
+    const body = Buffer.concat([Buffer.from(id), tail, ...(ms === undefined ? [] : [Buffer.alloc(4)])]);
+    if (ms !== undefined) body.writeUInt32BE(ms, body.length - 4);
     const begin = 请求头(text === undefined ? "status" : "dispatch", ref, createHash("sha256").update(body).digest("hex"));
-    const call = msg => service.处理任务(msg, 发送, () => true);
+    const call = msg => service.处理任务(msg, 发送, () => true, signal);
     assert.equal(service.交换(begin), null);
     const proof = 证明(call(begin), begin.header);
     const finish = { ...proof, body: (修改 ?? body).toString("base64url") };
     const result = call(finish);
     assert.equal(call(finish), null);
+    if (result instanceof Promise) return result.then(read => JSON.parse(read().payload));
     return result && JSON.parse(result.payload);
   }
   return { ...env, bindingId, taskId, 请求, 投递, stop };
+}
+
+test("派单01 等待到期、断开和并发续等互不影响，只在结单后返回原号与状态", async t => {
+  const { 请求, taskId, 投递, stop } = 派单场景(t);
+  const wait = (ms, signal) => 请求(undefined, { ms, signal });
+  assert.equal(wait(100).state, "unknown");
+  assert.equal(请求("原文").state, "accepted");
+  assert.equal(wait(0), null);
+  assert.equal(wait(20001), null);
+  assert.equal(请求(undefined, { ms: 5, 修改: Buffer.concat([Buffer.from(taskId), Buffer.from([0, 0, 0, 4])]) }), null);
+  const controller = new AbortController();
+  const first = wait(5000, controller.signal);
+  const second = wait(5000);
+  controller.abort();
+  assert.equal((await first).state, "unavailable");
+  assert.deepEqual(await wait(10), { taskId, state: "accepted" });
+  投递[0].记领取();
+  assert.deepEqual(await wait(10), { taskId, state: "running" });
+  const more = Array.from({ length: 7 }, () => wait(5000));
+  assert.equal(wait(1000).state, "unavailable");
+  stop.resolve("completed");
+  for (const r of await Promise.all([second, ...more])) assert.deepEqual(r, { taskId, state: "completed" });
+  assert.deepEqual(wait(5000), { taskId, state: "completed" });
+  assert.equal(投递.length, 1);
+});
+
+for (const 变化 of ["解绑", "改期", "到期", "写回前失权"]) {
+  test("派单01 等待中" + 变化 + "不能带出旧状态", { timeout: 1500 }, async t => {
+    const { api, owner, 时间, 新增, 请求, 投递, stop, bindingId, taskId } = 派单场景(t);
+    const row = () => api.列出(owner).find(x => x.bindingId === bindingId);
+    assert.equal(请求("原文").state, "accepted");
+    const waiting = 请求(undefined, { ms: 5000 });
+    新增(2);
+    if (变化 === "改期") assert.ok(api.改期(owner, row(), { bindingUntil: null, timeoutMinutes: 5 }));
+    else if (变化 === "到期") {
+      时间.now += 30000;
+      stop.resolve("completed");
+    } else {
+      if (变化 === "写回前失权") {
+        stop.resolve("completed");
+        await Promise.resolve();
+      }
+      assert.ok(api.决定(owner, row(), "revoke", () => true));
+    }
+    assert.deepEqual(await waiting, { taskId, state: "unavailable" });
+    stop.resolve("completed");
+    assert.equal(投递.length, 1);
+  });
 }
 
 test("派单01 重复签发相同任务只投一次，领取才计数，重开仍可查原回执", async t => {

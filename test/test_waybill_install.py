@@ -37,6 +37,7 @@ class 入口(unittest.TestCase):
         self.assertTrue(cfg.startswith(before))
         self.assertNotIn(self.digest, cfg)
         self.assertNotIn("DSH_WAYBILL", cfg)
+        self.assertIn("tool_timeout_sec = 28830", cfg)
         self.assertEqual(install.Codex配置(self.root, cfg), cfg)
         with self.assertRaises(ValueError):
             install.Codex配置(self.root, '[mcp_servers.waybill]\ncommand="somewhere"')

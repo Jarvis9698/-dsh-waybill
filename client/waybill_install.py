@@ -114,7 +114,8 @@ def Codex配置(root, original):
     entry = root / "waybill.py"
     if 读取(entry, 2**20) != 读取(Path(__file__).with_name("waybill_entry.py"), 2**20):
         raise ValueError("固定入口不匹配")
-    spec = dict(command=sys.executable, args=["-I", "-B", str(entry), "stdio"], enabled=True, required=False)
+    spec = dict(command=sys.executable, args=["-I", "-B", str(entry), "stdio"], enabled=True, required=False,
+                tool_timeout_sec=28830)
     servers = tomllib.loads(original).get("mcp_servers", {})
     if "waybill" in servers:
         if servers["waybill"] != spec:
