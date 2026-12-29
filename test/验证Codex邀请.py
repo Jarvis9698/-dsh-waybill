@@ -104,13 +104,14 @@ class 固定响应(BaseHTTPRequestHandler):
             item = dict(type="message", role="assistant", id="summary",
                         content=[dict(type="output_text", text="Fixture summary")])
         elif s.call_id is None:
-            if not any(x.get("name") == "mcp__waybill" and "waybill_apply" in str(x) for x in body["tools"]):
+            tool = "waybill_check" if s.invite.get("probe") else "waybill_apply"
+            if not any(x.get("name") == "mcp__waybill" and tool in str(x) for x in body["tools"]):
                 return self.send_error(400)
             if s.invite["instruction"] not in str(body["input"]):
                 return self.send_error(400)
             s.call_id = "fixture" + str(i)
-            item = dict(type="function_call", namespace="mcp__waybill", name="waybill_apply", call_id=s.call_id,
-                        arguments=json.dumps(dict(inviteId=s.invite["inviteId"])))
+            item = dict(type="function_call", namespace="mcp__waybill", name=tool, call_id=s.call_id,
+                        arguments=json.dumps({} if s.invite.get("probe") else dict(inviteId=s.invite["inviteId"])))
         elif s.output is None:
             out, = [x for x in body["input"] if x.get("type") == "function_call_output" and x.get("call_id") == s.call_id]
             s.output = out["output"]
@@ -223,7 +224,7 @@ def 验证(codex, node, root):
                 active.write_bytes(old)
                 src = root / "upgrade"
                 src.mkdir()
-                for name in ("waybill_worker.py", "waybill_entry.py", "waybill_identity.py", "waybill_mcp.py", "it_master.py"):
+                for name in ("waybill_worker.py", "waybill_entry.py", "waybill_identity.py", "waybill_mcp.py"):
                     shutil.copyfile(repo / "client" / name, src / name)
                 with (src / "waybill_worker.py").open("ab") as f:
                     f.write(b"\n# second isolated build\n")

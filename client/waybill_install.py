@@ -21,7 +21,7 @@ def 组包(src, 依赖清单=None):
         if 依赖清单 is not None:
             out.writestr(ZipInfo("waybill_runtime.py"), 读取(src / "waybill_runtime.py", 2**20))
             out.writestr(ZipInfo("runtime.json"), 依赖清单)
-        for name in ("waybill_worker.py", "waybill_entry.py", "waybill_mcp.py", "waybill_identity.py", "it_master.py"):
+        for name in ("waybill_worker.py", "waybill_entry.py", "waybill_mcp.py", "waybill_identity.py"):
             data = 读取(src / name, 2**20)
             if name == "waybill_worker.py" and 依赖清单 is not None:
                 data = b"from waybill_runtime import activate\nactivate()\n" + data

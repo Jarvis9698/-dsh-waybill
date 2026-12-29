@@ -9,7 +9,7 @@ import threading
 
 import cryptography
 from waybill_entry import _唯一, _答复, 根目录, 读取, 文件检查
-from waybill_mcp import 原申请, 配对入口, 调用
+from waybill_mcp import 原申请, 配对入口, 调用, 握手
 
 
 def 读取端口(cfg):
@@ -40,6 +40,8 @@ def 执行(root, params, 断开=None):
     try:
         cfg = json.loads(读取(root / "endpoint.json", 2048).decode("utf-8"), object_pairs_hook=_唯一)
         port = 读取端口(cfg)
+        if isinstance(params, dict) and params.get("name") == "waybill_check":
+            return 握手(params, cfg["service"], port, 断开)
         if 文件检查(path).st_size == 0:
             raise ValueError()
         db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=2)

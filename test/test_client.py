@@ -308,7 +308,7 @@ class 公开帮助测试(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.脚本 = 仓库根 / "client" / "it_master.py"
-        cls.客户端版本 = json.loads((仓库根 / "package.json").read_text(encoding="utf-8"))["version"]
+        cls.客户端版本 = "0.7.0"  # 旧脚本独立留存，不随 0.8 插件版本更新。
         cls.可选建议 = "获得派单授权后，建议每次只派一个可独立验收的目标，相关改动和测试可同单交付。"
 
     def 运行(self, args, *, 脚本=None, cwd=None, env=None):

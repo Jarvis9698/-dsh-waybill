@@ -88,6 +88,7 @@ async function 安装演练(request, 库号, pin, 请求) {
       await 原安装({ 库号, 核对许可: () => true, async 交付(描述, 提交) {
         await assert.rejects(原安装({ 库号, 核对许可: () => true, 交付: () => assert.fail() }));
         assert.equal(描述.service.service, record.service);
+        assert.equal(提交({ ...record, installation: randomUUID() }), false);
         assert.equal(提交(record), true);
         assert.equal(提交(record), false);
       } });
@@ -95,6 +96,50 @@ async function 安装演练(request, 库号, pin, 请求) {
       db.close();
     }
     assert.deepEqual(readFileSync(config), installed);
+    // 从真实管理路由恢复本机配置。测试只提供隔离目录、本人确认和受信解释器。
+    const { 本机安装环境 } = await import(pathToFileURL(join(包, "lib/identity-panel.js")).href);
+    const 原环境 = 本机安装环境.取得;
+    const 检查 = async () => {
+      const { installId } = await (await 请求("grants/overview", "POST")).json();
+      const 提交 = () => 请求("sessions/install", "POST", { installId });
+      const r = await 提交();
+      assert.equal((await 提交()).status, 409);
+      return r.json();
+    };
+    const changed = Buffer.concat([before, Buffer.from("# keep other changes\n")]);
+    const archive = join(包, "lib/waybill-codex.pyz");
+    writeFileSync(archive, readFileSync(request.package), { flag: "wx" });
+    const 原件 = ["config.before", "install.json", "requests.sqlite", "active.json", "endpoint.json"];
+    const 身份原件 = () => 原件.map(f => readFileSync(join(root, f)));
+    const 旧值 = 身份原件();
+    let 同意 = false;
+    本机安装环境.取得 = () => ({ python: params.python, 用户环境: params.用户环境,
+      本人确认: preview => 允许(true)(preview) && 同意 });
+    try {
+      writeFileSync(config, changed);
+      assert.deepEqual(await 检查(), { ok: true, status: "cancelled" });
+      assert.deepEqual(readFileSync(config), changed);
+      同意 = true;
+      assert.deepEqual(await 检查(), { ok: true, status: "repaired" });
+      const repaired = readFileSync(config);
+      assert.deepEqual(repaired, Buffer.concat([changed, installed.subarray(before.length)]));
+      assert.deepEqual(readFileSync(join(root, "config.before-" + createHash("sha256").update(changed).digest("hex"))), changed);
+      assert.deepEqual(await 检查(), { ok: true, status: "verified" });
+      assert.deepEqual(readFileSync(config), repaired);
+      const conflict = Buffer.from("[mcp_servers.waybill]\ncommand='elsewhere'\n");
+      writeFileSync(config, conflict);
+      assert.equal((await 检查()).ok, false);
+      assert.deepEqual(readFileSync(config), conflict);
+      writeFileSync(config, installed);
+      assert.deepEqual(身份原件(), 旧值);
+      // 宿主已有配对时，原程序目录丢失也禁止重新建档。
+      renameSync(root, root + ".original");
+      try {
+        assert.equal((await 检查()).ok, false);
+        assert.equal(existsSync(root), false);
+      } finally { renameSync(root + ".original", root); }
+      assert.deepEqual(身份原件(), 旧值);
+    } finally { 本机安装环境.取得 = 原环境; }
   }
   return result;
 }
@@ -392,10 +437,8 @@ async function 演练() {
       const 总表 = await grants.json();
       if ("invitationMode" in 总表) {
         assert.equal(总表.invitationMode, existsSync(join(home, "waybill", "profiles-v8", "web", "identity-pin.json")) ? "public" : "unpaired");
-        if (总表.invitationMode === "unpaired") {
-          assert.match(总表.installId, /^[0-9a-f-]{36}$/);
-          delete 总表.installId;
-        } else assert.equal(总表.installId, undefined);
+        assert.match(总表.installId, /^[0-9a-f-]{36}$/);
+        delete 总表.installId;
         delete 总表.invitationMode;
       }
       if (浏览器演练 && "targetView" in 总表) {
@@ -538,13 +581,13 @@ async function 演练() {
         本机安装环境.取得 = () => ({ python, 用户环境: { LOCALAPPDATA: local, USERPROFILE: codex, CODEX_HOME: codex },
           本人确认: x => {
             assert.deepEqual(x, { config: join(codex, "config.toml"), root: join(local, "Waybill-Codex"),
-              store: storeId, existing: false });
-            return ++count === 2;
+              store: storeId, existing: count >= 2 });
+            return ++count >= 2;
           } });
         writeFileSync(join(包, "lib/waybill-codex.pyz"), readFileSync(来源), { flag: "wx" });
         process.send({ staged: true });
         await 结束;
-        assert.equal(count, 2);
+        assert.equal(count, 3);
       }
       await 结束;
       const config = ce.load().profile.patches.at(-1).config;

@@ -58,7 +58,13 @@ _读取 = {
                     "required": list(_定位), "additionalProperties": False},
     "annotations": _列表["annotations"],
 }
-_工具 = {t["name"]: t for t in (_申请, _列表, _发送, _状态, _等待, _读取)}
+_握手 = {
+    "name": "waybill_check",
+    "description": "只检查当前 Waybill 工具、服务、协议及对话来源是否可用。不读绑定、不申请、不发任务。",
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    "annotations": _列表["annotations"],
+}
+_工具 = {t["name"]: t for t in (_申请, _列表, _发送, _状态, _等待, _读取, _握手)}
 
 
 def 等待秒数(params):

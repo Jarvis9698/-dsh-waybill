@@ -132,12 +132,12 @@ def 验证(codex, node, tmp):
                                                  approvalPolicy="never"))["thread"]["id"]
                 def 已发现():
                     items = live("mcpServerStatus/list", dict(threadId=old))["data"]
-                    return any(s["name"] == "waybill" and "waybill_list" in s["tools"] for s in items)
+                    return any(s["name"] == "waybill" and "waybill_check" in s["tools"] for s in items)
                 要求(not 已发现(), "空环境已有客户端")
                 install()
                 listed = 已发现()
                 def 试用():
-                    return live("mcpServer/tool/call", dict(threadId=old, server="waybill", tool="waybill_list", arguments={}))
+                    return live("mcpServer/tool/call", dict(threadId=old, server="waybill", tool="waybill_check", arguments={}))
                 refreshed = False
                 try:
                     reply = 试用()
@@ -149,8 +149,20 @@ def 验证(codex, node, tmp):
                     refreshed = True
                     要求(已发现(), "已启动的 Codex 未识别工具")
                     reply = 试用()
-                要求(json.loads(reply["content"][0]["text"]) == dict(status="ok", items=[], next=None),
+                要求(json.loads(reply["content"][0]["text"]) == dict(status="ok", protocol=2, sourceAvailable=True),
                    "安装前已打开的对话无法调用新入口")
+                # 不使用邀请、不枚举绑定。要用已打开的原对话真实走一轮工具调用，不能只查工具列表。
+                model.count, model.call_id, model.output = 0, None, None
+                model.invite = dict(instruction="Waybill check only", probe=True)
+                live("turn/start", dict(threadId=old, input=[dict(type="text", text=model.invite["instruction"])]))
+                replies = [json.loads(x["text"]) for x in model.output or [] if x.get("text", "").startswith("{")]
+                要求(model.count == 2 and replies == [dict(status="ok", protocol=2, sourceAvailable=True)],
+                   "刷新后的原对话未收到握手")
+                import sqlite3
+                from contextlib import closing
+                with closing(sqlite3.connect((root / "requests.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+                    for table in ("profiles", "requests", "tasks"):
+                        要求(db.execute("SELECT count(*) FROM " + table).fetchone() == (0,), "握手不应创建档案或申请")
                 print("通过：已打开的对话，自动列出", listed, "调用前需要刷新", refreshed, flush=True)
         要求((root / "config.before").read_bytes() == before and path.read_bytes().startswith(before), "未保留配置")
         if 页面:

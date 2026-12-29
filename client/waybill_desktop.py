@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from zipfile import ZipFile
@@ -79,8 +80,9 @@ def _确认(预览):
     message = user32.MessageBoxW
     message.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
     message.restype = ctypes.c_int
-    text = ("允许为本机 Codex 安装 Waybill 并与当前 DSH 配对吗？\n"
-            "会备份原配置并登记工具。不会读取对话、授权绑定或发送任务。\n\n"
+    action = ("核对本机 Codex 接入并补回缺失的 Waybill 工具配置吗？\n不会更换程序身份，也不会恢复其他设置。"
+              if 预览.get("repair") else "允许为本机 Codex 安装 Waybill 并与当前 DSH 配对吗？")
+    text = (action + "\n写入前会备份原配置。不会读取对话、授权绑定或发送任务。\n\n"
             "DSH 库号：" + 预览["store"] + "\n安装目录：" + 预览["root"] + "\n配置：" + 预览["config"])
     return message(None, text, "Waybill · 一次性接入 Codex", 0x104 | 0x20 | 0x10000) == 6
 
@@ -105,7 +107,30 @@ def 恢复配置(root, path):
     _提交(path, current, original)
 
 
-def _安装(root, path, before, after, cfg, archive, 配对, 首次):
+def _核对入口(root, entry, after):
+    # 仅在刚核验过的固定入口上运行空参数握手。不可从用户配置取得执行命令。
+    path = root / "waybill.py"
+    if 读取(path, 2**20) != entry or 拟配置(path, after.decode("utf-8"), 独立=True).encode() != after:
+        raise ValueError("接入配置不匹配")
+    messages = [dict(id=1, method="initialize", params=dict(protocolVersion="2025-06-18")),
+                dict(method="notifications/initialized"), dict(id=2, method="tools/list"),
+                dict(id=3, method="tools/call", params=dict(name="waybill_check", arguments={}))]
+    raw = b"".join(json.dumps(dict(jsonrpc="2.0", **m)).encode("ascii") + b"\n" for m in messages)
+    out = subprocess.run([sys.executable, "-I", "-B", "-S", str(path), "stdio"], input=raw,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, cwd=root,
+                         creationflags=subprocess.CREATE_NO_WINDOW, timeout=22).stdout
+    replies = [json.loads(line, object_pairs_hook=_唯一) for line in out.splitlines()]
+    if ([r["id"] for r in replies] != [1, 2, 3] or replies[0]["result"]["serverInfo"]["name"] != "waybill"
+            or {t["name"] for t in replies[1]["result"]["tools"]} != {
+                "waybill_apply", "waybill_list", "waybill_send", "waybill_wait", "waybill_reply", "waybill_status",
+                "waybill_check"}
+            or replies[2]["result"]["isError"] is not False
+            or json.loads(replies[2]["result"]["content"][0]["text"], object_pairs_hook=_唯一)
+            != {"status": "ok", "protocol": 2, "sourceAvailable": False}):
+        raise ValueError("本机入口握手失败")
+
+
+def _安装(root, path, before, after, cfg, archive, 配对, 首次, 修复=False):
     info = json.loads(archive.read("manifest.json"), object_pairs_hook=_唯一)
     entry, data = archive.read("waybill_entry.py"), archive.read("worker.pyz")
     digest = info["worker"]
@@ -121,9 +146,11 @@ def _安装(root, path, before, after, cfg, archive, 配对, 首次):
         package = _放包(root, data, digest)
     else:
         receipt = _记录(root)
+        original = _现有(root / "config.before")
+        expected = 拟配置(root / "waybill.py", (original or b"").decode(), 独立=True).encode()
         if (receipt["config"] != str(path) or receipt["worker"] != digest
-                or receipt["after"] != _摘要(after) or receipt["before"] != _摘要(_现有(root / "config.before"))
-                or _摘要(before) not in (receipt["before"], receipt["after"])
+                or receipt["after"] != _摘要(expected) or receipt["before"] != _摘要(original)
+                or (not 修复 and (after != expected or before not in (original, expected)))
                 or 读取(root / "waybill.py", 2**20) != entry
                 or json.loads(读取(root / "endpoint.json", 2048), object_pairs_hook=_唯一) != cfg):
             raise ValueError("原安装、服务或配置不匹配")
@@ -156,6 +183,13 @@ def _安装(root, path, before, after, cfg, archive, 配对, 首次):
         _替换(root / "active.json", dict(format=1, protocol=2, current=digest, previous=None))
     if 选择(root)[1] != package:
         raise ValueError("当前入口不匹配")
+    _核对入口(root, entry, after)
+    if 修复 and before != after and before is not None and before != original:
+        # 仅追加核准的工具段，保留用户后来修改的其他配置，不拿旧备份覆盖当前文件。
+        backup = root / ("config.before-" + _摘要(before))
+        if _现有(backup) is None:
+            _写入(backup, before)
+        _核对(backup, before)
     _提交(path, before, after)
 
 
@@ -184,8 +218,11 @@ def main():
         raise ValueError("原安装丢失")
     preview = dict(root=str(root), config=str(path), existing=not 首次)
     mode = _交换(dict(preview=preview))
+    修复 = mode.get("repair") is True
+    if 修复 and 首次:
+        raise ValueError("原程序缺失，不重新登记")
     if mode.get("native") is True:
-        许可 = _确认(dict(preview, store=mode["store"]))
+        许可 = _确认(dict(preview, store=mode["store"], repair=修复))
     else:
         许可 = mode.get("approved") is True
     if not 许可:
@@ -200,7 +237,7 @@ def main():
     fd = os.open(root / "install.lock", os.O_CREAT | os.O_EXCL | os.O_TEMPORARY | os.O_RDWR)
     try:
         with ZipFile(sys.argv[0]) as archive:
-            _安装(root, path, before, after, cfg, archive, lambda rec: _交换(dict(record=rec)), 首次)
+            _安装(root, path, before, after, cfg, archive, lambda rec: _交换(dict(record=rec)), 首次, 修复)
     finally:
         os.close(fd)
     print(json.dumps(dict(installed=True, changed=before != after)), flush=True)

@@ -30,6 +30,31 @@ def 收到(result):
     return json.loads(result["content"][0]["text"])
 
 
+class 无目标握手(unittest.TestCase):
+    def test_只用公开服务描述不读取档案(self):
+        import waybill_worker as worker
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            service = dict(service=档案, serverKey="fixture")
+            (root / "endpoint.json").write_text(json.dumps(dict(port=12345, service=service)))
+            params = dict(name="waybill_check", arguments={})
+            with patch.object(sqlite3, "connect", side_effect=AssertionError("握手不打开数据库")) as db, \
+                    patch("waybill_identity._取公钥"), patch("waybill_identity.核对服务证明") as check:
+                for meta, expected in (({}, False), ({"threadId": 甲}, True),
+                                       ({"threadId": 甲, "thread_id": 乙}, False)):
+                    self.assertEqual(收到(worker.执行(root, dict(params, _meta=meta))),
+                                     dict(status="ok", protocol=2, sourceAvailable=expected))
+                self.assertEqual(check.call_count, 3)
+                for extra in (dict(arguments={"threadId": 乙}), dict(inviteId=邀请), dict(arguments=None)):
+                    result = 收到(worker.执行(root, dict(params, **extra)))
+                    self.assertEqual(result, dict(status="not_submitted", reason="invalid_parameters"))
+                self.assertEqual(check.call_count, 3)
+                check.side_effect = ValueError("服务不匹配")
+                self.assertEqual(收到(worker.执行(root, params)), dict(status="not_submitted", reason="service_unavailable"))
+                db.assert_not_called()
+                self.assertEqual([p.name for p in root.iterdir()], ["endpoint.json"])
+
+
 class 公开申请(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -402,6 +427,6 @@ class 公开申请(unittest.TestCase):
             self.assertIn("error", responses[i])
         tools = responses[2]["result"]["tools"]
         self.assertEqual([x["name"] for x in tools],
-                         ["waybill_apply", "waybill_list", "waybill_send", "waybill_status", "waybill_wait", "waybill_reply"])
+                         ["waybill_apply", "waybill_list", "waybill_send", "waybill_status", "waybill_wait", "waybill_reply", "waybill_check"])
         self.assertTrue(tools[1]["annotations"]["readOnlyHint"])
         self.assertEqual(收到(responses[-1]["result"])["reason"], "not_paired")

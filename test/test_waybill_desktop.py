@@ -48,6 +48,9 @@ class 接入(unittest.TestCase):
                                 for p in self.manifest["dependencies"]))
             with ZipFile(io.BytesIO(z.read("worker.pyz"))) as worker:
                 self.assertEqual(worker.read("runtime.json"), z.read("runtime.json"))
+                self.assertEqual(set(worker.namelist()), {"runtime.json", "waybill_runtime.py", "__main__.py",
+                                 "waybill_entry.py", "waybill_mcp.py", "waybill_identity.py"})
+                self.assertNotIn("it_master.py", z.namelist())
 
     def _运行(self, content):
         package = self.parent / "installer.pyz"
@@ -115,6 +118,18 @@ with zipfile.ZipFile(sys.argv[1]) as z:
         (self.home / "linked").hardlink_to(self.path)
         with self.assertRaises(ValueError):
             app._现有(self.path)
+
+    def test_修复无原程序或残缺记录不能重新安装(self):
+        self.path.write_bytes(self.before)
+        data = b'{"repair":true,"approved":true}\n'
+        self.assertNotEqual(self._运行(data).returncode, 0)
+        self.assertFalse(self.root.exists())
+        self.root.mkdir()
+        (self.root / "waybill.py").write_bytes(b"partial")
+        self.assertNotEqual(self._运行(data).returncode, 0)
+        self.assertEqual(self.path.read_bytes(), self.before)
+        self.assertEqual([p.name for p in self.root.iterdir()], ["waybill.py"])
+        self.assertEqual((self.root / "waybill.py").read_bytes(), b"partial")
 
     def _模拟已装(self, original):
         self.root.mkdir()

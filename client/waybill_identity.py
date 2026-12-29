@@ -11,7 +11,31 @@ from contextlib import contextmanager
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_der_public_key
 
-from it_master import _保护绑定数据
+
+def _保护绑定数据(data, 解开=False):
+    # 仅用当前 Windows 用户的 DPAPI，不弹出对话框，不回退到明文。
+    import ctypes as c
+
+    class Blob(c.Structure):
+        _fields_ = [("size", c.c_uint32), ("ptr", c.c_void_p)]
+
+    api = c.WinDLL("crypt32.dll", winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+    处理 = api.CryptUnprotectData if 解开 else api.CryptProtectData
+    处理.argtypes = [c.POINTER(Blob), c.c_void_p, c.POINTER(Blob), c.c_void_p, c.c_void_p, c.c_uint32, c.POINTER(Blob)]
+    释放 = c.WinDLL("kernel32.dll", winmode=0x800).LocalFree
+    释放.argtypes, 释放.restype = [c.c_void_p], c.c_void_p
+    输入 = c.create_string_buffer(data)
+    原 = Blob(len(data), c.addressof(输入))
+    结果 = Blob()
+    try:
+        if not 处理(c.byref(原), None, None, None, None, 1, c.byref(结果)):
+            raise ValueError()
+        return c.string_at(结果.ptr, 结果.size)
+    finally:
+        c.memset(原.ptr, 0, 原.size)
+        if 结果.ptr:
+            c.memset(结果.ptr, 0, 结果.size)
+            释放(结果.ptr)
 
 
 def _编码(用途, *字段):
@@ -94,6 +118,15 @@ def 准备程序(db, 服务, 程序):
     return dict(service=sid, installation=iid, program=程序, programKey=pub)
 
 
+def 核对服务证明(sid, 验证服务, 交换):
+    nonce = secrets.token_hex(32)
+    reply = 交换(dict(action="hello", nonce=nonce))
+    if (not isinstance(reply, dict) or type(reply.get("protocol")) is not int
+            or reply["protocol"] != 2 or reply.get("service") != sid):
+        raise ValueError("服务或协议不匹配")
+    验证服务.verify(bytes.fromhex(reply["signature"]), _编码("hello", sid, 2, nonce))
+
+
 class 本机档案:
     def __init__(self, db, 服务, 程序, 交换):
         self.db, self.交换 = db, 交换
@@ -113,12 +146,7 @@ class 本机档案:
 
     def 核对服务(self):
         self._复核()
-        nonce = secrets.token_hex(32)
-        reply = self.交换(dict(action="hello", nonce=nonce))
-        if (not isinstance(reply, dict) or type(reply.get("protocol")) is not int
-                or reply["protocol"] != 2 or reply.get("service") != self.sid):
-            raise ValueError("服务或协议不匹配")
-        self.验证服务.verify(bytes.fromhex(reply["signature"]), _编码("hello", self.sid, 2, nonce))
+        核对服务证明(self.sid, self.验证服务, self.交换)
 
     def 取通道(self, 来源, *, 允许新建=True):
         program, thread = 来源

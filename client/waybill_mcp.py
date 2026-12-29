@@ -304,10 +304,8 @@ def 运行(请求库=None, 取通道=None, 输入=None, 输出=None):
     return 标准输入服务(lambda p: 调用(p, 请求库, 取通道), 输入, 输出)
 
 
-def 配对入口(db, 服务, 端口, *, 断开=None):
-    """服务与端口由安装组件核对。仅从本次 MCP 调用识别对话。"""
+def _本机交换(端口, 断开):
     from http.client import HTTPConnection
-    from waybill_identity import 本机档案
 
     if type(端口) is not int or not 1 <= 端口 <= 65535:
         raise ValueError("配对服务不可用")
@@ -332,7 +330,25 @@ def 配对入口(db, 服务, 端口, *, 断开=None):
         finally:
             conn.close()
 
-    return 本机档案(db, 服务, "codex", 交换)
+    return 交换
+
+
+def 配对入口(db, 服务, 端口, *, 断开=None):
+    """服务与端口由安装组件核对。仅从本次 MCP 调用识别对话。"""
+    from waybill_identity import 本机档案
+    return 本机档案(db, 服务, "codex", _本机交换(端口, 断开))
+
+
+def 握手(params, 服务, 端口, 断开):
+    # 不打开档案库。只验证安装时固定的服务、协议和宿主随本次调用提供的来源格式。
+    from waybill_identity import 核对服务证明, _取公钥
+    if set(params) - {"name", "arguments", "_meta"} or params.get("arguments", {}) != {}:
+        return _答复("not_submitted", reason="invalid_parameters")
+    try:
+        核对服务证明(服务["service"], _取公钥(服务["serverKey"]), _本机交换(端口, 断开))
+    except Exception:
+        return _答复("not_submitted", reason="service_unavailable")
+    return _答复("ok", protocol=2, sourceAvailable=bool(_来源(params.get("_meta"))))
 
 
 def 运行已配对(db, 服务, 端口, *, 输入=None, 输出=None):
