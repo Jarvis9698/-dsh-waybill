@@ -560,6 +560,19 @@ test("RC6-A 其他来源的中断不冒充超时操作的确认", async t => {
   assert.deepEqual(e.操作, ["标记", "刷新", "取消"]);
 });
 
+for (const 已领取 of [false, true]) {
+  test("派单03 公开绑定已失效时不得按时取消或摘除，已领取=" + 已领取, async t => {
+    const e = 模拟(t, 400);
+    e.进度.可按时收尾 = () => false;
+    e.代理.followup = m => { if (已领取) e.开始(m); else e.inbox.nextTurn.push(m); };
+    e.代理.cancel = () => { e.操作.push("取消"); };
+    await assert.rejects(e.运行());
+    assert.equal(e.内核.复核(e.范围), null);
+    assert.equal(e.inbox.nextTurn.length, 已领取 ? 0 : 1);
+    assert.deepEqual(e.操作, ["标记", "刷新"]);
+  });
+}
+
 test("RC6-A 到期遇到已撤权的任务不取消对话，保留待核查", async t => {
   const e = 模拟(t, 400);
   e.代理.followup = m => { e.开始(m); e.条件.有效 = false; };

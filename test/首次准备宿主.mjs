@@ -82,15 +82,24 @@ async function 启动替身() {
       发("user/message", msg);
       const finish = () => {
         发("assistant/message", { turn, step: 1, message: { role: "assistant", source: { kind: "model" },
-          content: [{ type: "text", text: "仅按需读取的答复" }] } });
+          content: [{ type: "reasoning", text: "不可回传" },
+            { type: "text", text: turn === 1 ? "汉🧵".repeat(9363) : "下一轮公开答复" }] } });
         发("turn/end", { turn, reason: { kind: "completed" } });
         this.status = "idle";
       };
-      if (turn === 2) this.finish = finish;
-      else setTimeout(finish, 31500);
+      if (turn === 4) {
+        this.cancel = (reason, options) => {
+          assert.deepEqual(options, { keepInbox: true });
+          assert.equal(this.status, "running");
+          this.cancelled = (this.cancelled ?? 0) + 1;
+          发("turn/end", { turn, reason: { kind: "aborted", reason } });
+          this.status = "idle";
+        };
+      } else if (turn === 3) this.finish = finish;
+      else setTimeout(finish, !浏览器演练 && turn === 1 ? 31500 : 20);
     } };
   ctx.provide("sessionController", { resolveAgent(id) {
-    assert.equal(场景, "B-程序安装");
+    assert.ok(浏览器演练 || 场景 === "B-程序安装");
     assert.equal(id, live.id);
     agents.set(id, agent);
     return { agent };
@@ -796,9 +805,9 @@ async function 演练() {
         const approved = await receive();
         assert.equal(approved.status, "approved");
         assert.equal(approved.clientId, ready.clientId);
-        assert.equal(样本.messages.length, 1);
+        assert.equal(样本.messages.length, 2);
         assert.ok(样本.messages[0].content[0].text.endsWith("\n\n只接收一次。\n第二行"));
-        const afterTask = await bound(1);
+        const afterTask = await bound(2);
         await ce.edit(条目(), () => 声明.config);
         await 复核(声明.config, 原);
         assert.ok(ask());
@@ -808,7 +817,7 @@ async function 演练() {
         assert.equal((await decide(updated, "revoke")).status, 409);
         send({ restored: true });
         assert.deepEqual(await receive(), approved);
-        assert.equal(样本.messages.length, 1);
+        assert.equal(样本.messages.length, 2);
         // 只观察本临时宿主的 HTTP 生命周期，不读取报文。先确认已阻塞，再要求断开。
         const 请求开始 = channel("http.server.request.start"), 活跃 = new Map();
         function 观察({ request, response }) {
@@ -830,21 +839,21 @@ async function 演练() {
             send({ disconnected: true });
           }
           assert.deepEqual(await receive(), { running: true });
-          assert.equal(样本.messages.length, 2);
+          assert.equal(样本.messages.length, 3);
           assert.equal(样本.agent.status, "running");
           send({ revoking: true });
           await 已等待();
         } finally {
           请求开始.unsubscribe(观察);
         }
-        assert.equal((await decide(await bound(2), "revoke")).status, 200);
+        assert.equal((await decide(await bound(3), "revoke")).status, 200);
         assert.ok(ask());
         assert.ok((await (await 请求("sessions/list", "POST")).json()).items[0].blocked);
         assert.deepEqual(await indicators(), []);
         assert.deepEqual(await overview(), []);
         send({ revoked: true });
         assert.deepEqual(await receive(), { status: "revoked" });
-        assert.equal(样本.messages.length, 2);
+        assert.equal(样本.messages.length, 3);
         样本.agent.finish();
         await 等到(() => !ask(), "撤权后确认原任务已收尾才解除保护");
         assert.deepEqual(await overview(), []);
@@ -855,7 +864,12 @@ async function 演练() {
         assert.equal(lastRow.comparison, last.comparison);
         assert.equal((await decide(lastRow, "approve")).status, 200);
         assert.ok(ask());
-        const third = await bound();
+        assert.equal((await 改期(await bound(), null, 1)).status, 200);
+        send({ timed: true });
+        assert.deepEqual(await receive(), { timedOut: true });
+        assert.equal(样本.agent.cancelled, 1);
+        assert.equal(样本.messages.length, 4);
+        const third = await bound(1);
         const limit = Date.now() + 1800;
         assert.equal((await 改期(third, limit, null)).status, 200);
         await 等到(() => !ask(), "限时授权到期后恢复提问");

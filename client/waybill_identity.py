@@ -152,7 +152,7 @@ class 本机档案:
 
         def 发送(req):
             复核档案()
-            task = req["op"] in ("dispatch", "status")
+            task = req["op"] in ("dispatch", "status", "reply")
             ref = req["bindingId"] if task else req["after"] if req["op"] == "list" else req["inviteId"]
             交换 = (lambda msg: self.交换(msg, 任务=True)) if task else self.交换
             header = [self.sid, iid, source, client, key, req["op"], ref, req["requestId"], secrets.token_hex(16)]
@@ -171,7 +171,9 @@ class 本机档案:
                 finish["threadId"] = thread
             if task:
                 finish["body"] = base64.urlsafe_b64encode(req["body"]).rstrip(b"=").decode("ascii")
-            if req["op"] == "status" and len(req["body"]) == 40:
+            if req["op"] == "reply":
+                out = self.交换(finish, 任务=True, 读取=True)
+            elif req["op"] == "status" and len(req["body"]) == 40:
                 ms = int.from_bytes(req["body"][36:], "big")
                 if not 1 <= ms <= 20000:
                     raise ValueError()

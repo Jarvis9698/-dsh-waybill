@@ -173,11 +173,16 @@ function 派单场景(t) {
     投递.push({ 许可, text, 记领取 });
     return stop.promise;
   };
-  function 请求(text, { service = api, ref = bindingId, id = taskId, 修改, ms, signal } = {}) {
-    const tail = Buffer.from(text ?? "");
+  function 请求(text, { service = api, ref = bindingId, id = taskId, 修改, ms, signal, offset, limit = 2048 } = {}) {
+    const read = offset !== undefined;
+    const tail = read ? Buffer.alloc(8) : Buffer.from(text ?? "");
+    if (read) {
+      tail.writeUInt32BE(offset, 0);
+      tail.writeUInt32BE(limit, 4);
+    }
     const body = Buffer.concat([Buffer.from(id), tail, ...(ms === undefined ? [] : [Buffer.alloc(4)])]);
     if (ms !== undefined) body.writeUInt32BE(ms, body.length - 4);
-    const begin = 请求头(text === undefined ? "status" : "dispatch", ref, createHash("sha256").update(body).digest("hex"));
+    const begin = 请求头(read ? "reply" : text === undefined ? "status" : "dispatch", ref, createHash("sha256").update(body).digest("hex"));
     const call = msg => service.处理任务(msg, 发送, () => true, signal);
     assert.equal(service.交换(begin), null);
     const proof = 证明(call(begin), begin.header);
@@ -188,6 +193,99 @@ function 派单场景(t) {
     return result && JSON.parse(result.payload);
   }
   return { ...env, bindingId, taskId, 请求, 投递, stop };
+}
+
+test("派单01 长任务仅显式读取原单，签名覆盖字节范围，撤权和重开不恢复正文", async t => {
+  const { 请求, api, owner, taskId, 投递, stop, 时间, db, config, 恢复, 新增 } = 派单场景(t);
+  const read = (offset = 0, opts) => 请求(undefined, { offset, limit: 5, ...opts });
+  assert.equal(read().state, "unknown");
+  assert.equal(请求("一").state, "accepted");
+  投递[0].记领取();
+  assert.deepEqual(read(), { taskId, state: "running" });
+  时间.now += 31000;
+  assert.equal(投递[0].许可.复核(), false);
+  stop.resolve({ state: "completed", 答复: { text: "首🧵本单", truncated: false } });
+  await new Promise(setImmediate);
+  assert.deepEqual(请求(), { taskId, state: "completed" });
+  assert.deepEqual(请求("一"), 请求());
+  assert.equal(read(0, { ref: 新增(2).bindingId }).state, "unknown");
+  assert.equal(read(0, { 修改: Buffer.concat([Buffer.from(taskId), Buffer.alloc(8)]) }), null);
+  assert.equal(read(1).state, "invalid_offset");
+  assert.equal(read(13).state, "invalid_offset");
+  for (const limit of [3, 8193]) assert.equal(read(0, { limit }), null);
+  assert.equal(read(65536), null);
+  const first = read();
+  assert.equal(Buffer.from(first.body, "base64url").toString(), "首");
+  assert.ok(first.more && !first.truncated && first.nextOffset === 3);
+  assert.deepEqual(read(), first);
+  assert.equal(Buffer.from(read(3).body, "base64url").toString(), "🧵");
+  assert.equal(投递.length, 1);
+  assert.ok(!JSON.stringify(db.prepare("SELECT * FROM public_tasks").all()).includes("本单"));
+  const service = 创建身份入口(config);
+  恢复(service);
+  assert.deepEqual(read(0, { service }), { taskId, state: "reply_missing" });
+  const row = api.列出(owner).find(x => x.bindingId === 投递[0].许可.bindingId);
+  assert.ok(api.决定(owner, row, "revoke", () => true));
+  assert.deepEqual(read(3), { taskId, state: "unavailable" });
+});
+
+test("派单01 完成无正文、失败及超限答复分别处理，读取不增加领取", async t => {
+  for (const [state, text, expected] of [
+    ["completed", " ", "reply_missing"], ["failed", "不公开", "failed"],
+    ["completed", "文".repeat(22000), "completed"]
+  ]) {
+    const { 请求, 投递, stop } = 派单场景(t);
+    请求("任务");
+    投递[0].记领取();
+    stop.resolve({ state, 答复: { text, truncated: false } });
+    await new Promise(setImmediate);
+    const page = 请求(undefined, { offset: 65532 });
+    assert.equal(page.state, expected);
+    if (expected === "completed") {
+      assert.ok(page.truncated && !page.more && page.nextOffset === 65535);
+      assert.equal(Buffer.from(page.body, "base64url").toString(), "文");
+    } else assert.ok(!("body" in page));
+    assert.equal(投递.length, 1);
+  }
+});
+
+test("派单01 超过 128 份淘汰最早的答复，仍能核对原单", async t => {
+  const { 请求, 投递, stop } = 派单场景(t);
+  const ids = Array.from({ length: 129 }, () => randomUUID());
+  stop.resolve({ state: "completed", 答复: { text: "完成", truncated: false } });
+  for (const id of ids) {
+    assert.equal(请求("执行", { id }).state, "accepted");
+    投递.at(-1).记领取();
+    await new Promise(setImmediate);
+  }
+  assert.equal(请求(undefined, { id: ids[0] }).state, "completed");
+  assert.equal(请求(undefined, { id: ids[0], offset: 0 }).state, "reply_missing");
+  for (const id of [ids[1], ids[128]]) assert.ok(请求(undefined, { id, offset: 0 }).body);
+  assert.equal(投递.length, 129);
+});
+
+for (const 情形 of ["改期", "撤权", "归档", "绑定到期", "占位账目变化"]) {
+  test("派单03 原单到期收尾独立于投递凭据，仍核对原关系和任务：" + 情形, async t => {
+    const { 请求, 投递, stop, 时间, api, owner, bindingId, db } = 派单场景(t);
+    const row = () => api.列出(owner).find(x => x.bindingId === bindingId);
+    assert.ok(api.改期(owner, row(), { bindingUntil: 时间.now + 120000, timeoutMinutes: 1 }));
+    assert.equal(请求("限时").state, "accepted");
+    const { 许可, 记领取 } = 投递[0];
+    记领取();
+    时间.now += 61000;
+    assert.equal(许可.复核(), false);
+    assert.equal(许可.可按时收尾(), true);
+    if (情形 === "撤权") assert.ok(api.决定(owner, row(), "revoke", () => true));
+    if (情形 === "改期") assert.ok(api.改期(owner, row(), { bindingUntil: null, timeoutMinutes: null }));
+    if (情形 === "归档") 时间.占用 = true;
+    if (情形 === "绑定到期") 时间.now += 60000;
+    if (情形 === "占位账目变化") db.exec("UPDATE public_tasks SET state='needs_review'");
+    assert.equal(许可.可按时收尾(), 情形 === "改期");
+    assert.equal(许可.timeoutMinutes, 1);
+    stop.resolve("needs_review");
+    await new Promise(setImmediate);
+    assert.equal(许可.可按时收尾(), false);
+  });
 }
 
 test("派单01 等待到期、断开和并发续等互不影响，只在结单后返回原号与状态", async t => {
@@ -278,8 +376,9 @@ test("派单01 收尾写盘失败不假报成功或永久运行，不再投递",
   assert.equal(请求("原文").state, "accepted");
   投递[0].记领取();
   db.exec("CREATE TRIGGER lost BEFORE UPDATE ON public_tasks BEGIN SELECT RAISE(ABORT,'full'); END");
-  stop.resolve("completed");
+  stop.resolve({ state: "completed", 答复: { text: "未落盘", truncated: false } });
   await new Promise(setImmediate);
+  assert.equal(请求(undefined, { offset: 0 }).state, "needs_review");
   assert.equal(请求().state, "needs_review");
   assert.equal(请求("原文").state, "needs_review");
   assert.equal(投递.length, 1);

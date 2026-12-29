@@ -833,6 +833,12 @@ async function 页面申请(宿主, env) {
     await 点可用按钮("确认批准");
     await 等待条件("document.querySelector('tr[data-binding-status=bound] button.wb-title-btn')");
     assert.deepEqual(await 对话("approved"), { verified: true });
+    const 次数 = "document.querySelector('tr[data-binding-status=bound] .wb-num')?.textContent";
+    assert.equal(await 求值(次数), "0");
+    assert.deepEqual(await 对话("dispatch-two"), { tasks: 2 });
+    await 点按钮("刷新");
+    await 等待条件(次数 + " === '2'");
+    assert.doesNotMatch(await 页面文本(), /下一轮公开答复|汉🧵|demo-1/);
     await 求值("document.querySelector('tr[data-binding-status=bound] button.wb-title-btn').click()");
     await 点可用按钮("解除绑定");
     await 点可用按钮("确认解绑");
@@ -892,7 +898,7 @@ async function 首次使用(配对) {
 }
 
 test("RC6-B 真实浏览器首次准备后缺少配对时停在新入口，不签发旧码", { timeout: 60000 }, () => 首次使用(false));
-test("接入02 同一张邀请从页面复制到 Codex 申请、页面批准、原对话认回和解绑",
+test("接入02 同一张邀请从页面复制到 Codex 申请、页面批准、原对话认回、两单按需读取和解绑",
   { timeout: 90000, skip: !process.env.WAYBILL_TEST_CODEX && "需指定隔离测试的 Codex 入口" }, () => 首次使用(true));
 
 async function 选项目(i = 0) {

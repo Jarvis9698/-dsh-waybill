@@ -22,7 +22,7 @@ from waybill_install import 首次准备, 组包, Codex配置
 def 宿主(node, cwd):
     proc = subprocess.Popen([node, str(repo / "test/首次准备宿主.mjs"), "B-程序安装"], cwd=cwd,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
-    timer = threading.Timer(100, proc.kill)
+    timer = threading.Timer(175, proc.kill)
     timer.start()
     try:
         def 读取():
@@ -151,6 +151,16 @@ def 验证(codex, node, tmp):
                     要求(result["status"] == "ok" and result["next"] is None, "当前对话列表不可核实")
                     return result["items"]
 
+                def 单次(tool="waybill_send", who=tid, text="只接收一次。\n第二行", key="demo-1", seconds=None, **options):
+                    args = dict(bindingId=row["bindingId"], taskKey=key, **options)
+                    if tool == "waybill_send":
+                        args["instruction"] = text
+                    if seconds is not None:
+                        args["waitSeconds"] = seconds
+                    result = call("mcpServer/tool/call", dict(threadId=who, server="waybill", tool=tool,
+                                  arguments=args), 限秒=75)
+                    return json.loads(result["content"][0]["text"])
+
                 要求(not 列表(), "新对话已有绑定")
                 first = 转发一次(model.invite)
                 要求(not 列表(), "待确认申请提前生效")
@@ -162,7 +172,14 @@ def 验证(codex, node, tmp):
                                   timeoutMinutes=None, actions=["dispatch", "status", "reply"]), "列表和面板不符")
                     要求(approved["status"] == "approved" and approved["clientId"] == first["clientId"]
                        and approved["bindingId"] and model.count == 2, "原对话未能核对批准结果")
-                    要求(提交({"verified": True}) == "revoked", "界面尚未解绑")
+                    # 另收测试驱动的任务授权。目标只能来自本对话列表，无额外邀请或绑定参数。
+                    要求(提交({"verified": True}) == "dispatch-two", "未获演练授权")
+                    for key in ("demo-1", "next"):
+                        要求(单次(key=key, text=key) == dict(status="completed", taskKey=key), "未收到精简终态")
+                    要求(单次("waybill_reply", key="next")["text"] == "下一轮公开答复", "次单答复错误")
+                    要求(单次("waybill_reply", limit=7)["text"] == "汉🧵" and model.count == 2, "首单答复错误")
+                    要求(提交({"tasks": 2}) == "revoked", "界面尚未解绑")
+                    要求(单次("waybill_reply") == dict(status="unavailable", taskKey="demo-1"), "解绑后仍能读取")
                     要求(not 列表() and 核对() == {"status": "revoked"} and model.count == 2, "解除后仍有授权或多调用了模型")
                     return
                 要求(提交(dict(first, threadId=tid)) == {"verified": True}, "管理端与 Codex 核对不一致")
@@ -176,37 +193,42 @@ def 验证(codex, node, tmp):
                    and row["bindingUntil"] and row["title"] == "临时示例对话", "改期与面板不符")
                 要求(approved["status"] == "approved" and set(approved) == {"status", "clientId", "bindingId"},
                    "批准回执不符")
-                def 单次(tool="waybill_send", who=tid, text="只接收一次。\n第二行", key="demo-1", seconds=None):
-                    args = dict(bindingId=row["bindingId"], taskKey=key)
-                    if tool == "waybill_send":
-                        args["instruction"] = text
-                    if seconds is not None:
-                        args["waitSeconds"] = seconds
-                    result = call("mcpServer/tool/call", dict(threadId=who, server="waybill", tool=tool,
-                                  arguments=args), 限秒=45)
-                    return json.loads(result["content"][0]["text"])
-
                 完成 = dict(status="completed", taskKey="demo-1")
                 start = time.monotonic()
                 要求(单次() == 完成 and time.monotonic() - start >= 30, "默认等待未跨过 30 秒许可窗口")
                 要求(model.count == 4, "等待中新增模型请求")
                 print("通过：一次 Codex 工具调用跨 30 秒，自动核对后只回终态，等待未调用模型", flush=True)
                 要求(单次("waybill_status") == 完成, "领取或收尾未能核实")
+                # 首单不取正文，直接推进下一单，仍能按原单读回。
+                要求(单次(key="next", text="第二轮") == dict(status="completed", taskKey="next"), "跳过读取影响下一单")
+                要求(单次("waybill_reply", key="next")["text"] == "下一轮公开答复", "读到其他轮次或思考")
+                首段 = 单次("waybill_reply", limit=5)
+                要求(首段 == dict(status="completed", taskKey="demo-1", offset=0, nextOffset=3,
+                               more=True, truncated=True, text="汉"), "长任务答复首段或字节边界有误")
+                后段 = 单次("waybill_reply", offset=首段["nextOffset"], limit=65536)
+                要求(后段 == dict(status="completed", taskKey="demo-1", offset=3, nextOffset=65534, more=False,
+                               truncated=True, text="🧵" + "汉🧵" * 9361), "多页续读错单、丢字或截断未标明")
+                要求(单次("waybill_reply", limit=5) == 首段 and 单次("waybill_status") == 完成
+                   and model.count == 4, "复读或核对状态改变了原单")
+                print("通过：跳过正文进入下一单，按原号读取长任务与次单答复，复读不调用模型", flush=True)
                 要求(单次(text="另一条")["status"] == "conflict", "不得更改已提交的指令")
                 要求(提交(approved) == {"restored": True} and 核对() == approved, "重载后未认回原关系")
                 要求(单次() == 完成, "重载后未能找回原单")
+                要求(单次("waybill_reply") == dict(status="reply_missing", taskKey="demo-1"), "重载后误取正文")
                 other = call("thread/start", dict(cwd=str(work), modelProvider="local-fixture", sandbox="read-only",
                                                  approvalPolicy="never"))["thread"]["id"]
                 要求(other != tid and not 列表(other) and 列表() == [row]
                    and 核对(other) == {"status": "unavailable"} and 核对() == approved,
                    "同进程的另一条对话不能认回原授权")
                 要求(单次(who=other)["status"] == "unavailable", "其他对话不能借用原身份")
+                要求(单次("waybill_reply", who=other)["status"] == "unavailable", "其他对话不能借用原单")
                 要求(提交(approved) == {"verified": True}, "意外重复执行")
                 要求(单次(key="demo-2", seconds=0)["status"] == "accepted", "第二单未受理")
                 要求(单次(key="demo-2", seconds=0)["status"] == "running", "重复原单未返回领取状态")
                 核对等待退出(root, tid, other, row["bindingId"], 提交)
                 续等 = dict(status="wait_elapsed", taskKey="demo-2", progress="running", canResume=True)
                 要求(单次("waybill_wait", key="demo-2", seconds=1) == 续等, "等待截止未保留原任务")
+                要求(单次("waybill_reply", key="demo-2") == dict(status="running", taskKey="demo-2"), "在途泄露答复")
                 要求(单次(key="busy")["status"] == "not_sent", "未收到忙时回执")
                 要求(单次("waybill_status", key="busy")["status"] == "not_sent", "同一目标不得并发执行")
                 要求(提交({"running": True}) == {"revoking": True}, "未进入解绑测试")
@@ -216,10 +238,20 @@ def 验证(codex, node, tmp):
                 要求(读取() == {"revoked": True}, "解绑失败")
                 要求(单次("waybill_status", key="demo-2")["status"] == "unavailable", "失权后仍可查在途任务")
                 要求(单次("waybill_status")["status"] == "unavailable", "解绑后仍可读任务")
+                要求(单次("waybill_reply") == dict(status="unavailable", taskKey="demo-1"), "解绑后仍能读取")
                 revoked = 核对()
                 要求(not 列表() and revoked == {"status": "revoked"}, "解绑后仍有授权")
                 pending = 转发一次(提交(revoked))
-                要求(提交(pending) == {"expired": True}, "限时绑定未到期")
+                要求(提交(pending) == {"timed": True}, "限时任务未就绪")
+                [row] = 列表()
+                要求(row["timeoutMinutes"] == 1 and row["bindingUntil"] is None, "限时设置不符")
+                start = time.monotonic()
+                result = 单次(key="timed", text="限时任务")
+                要求(result == dict(status="timeout", taskKey="timed") and time.monotonic() - start >= 60,
+                   "一分钟任务到期状态异常 " + str(result.get("status")))
+                要求(单次("waybill_reply", key="timed") == result, "超时任务不应读取正文")
+                print("通过：跨 30 秒许可窗口后按一分钟时限收尾，不返回正文", flush=True)
+                要求(提交({"timedOut": True}) == {"expired": True}, "限时绑定未到期")
                 expired = 核对()
                 要求(not 列表() and expired == {"status": "expired"} and 提交(expired) == {"empty": True}, "过期授权仍可认回")
                 要求(model.count == 6, "三张邀请各申请和回复一次，核对状态不应再调用模型")

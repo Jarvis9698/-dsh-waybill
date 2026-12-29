@@ -1,4 +1,5 @@
 """Waybill 0.8 的 Codex stdio 入口。安装层负责提供已配对的服务和独立请求库。"""
+import base64
 import hashlib
 import json
 import re
@@ -173,12 +174,56 @@ _状态集 = {"accepted", "running", "completed", "failed", "interrupted", "time
         "needs_review", "not_sent", "unknown", "conflict", "unavailable"}
 
 
+def 读答复(发送, binding, task, short, offset, limit):
+    # 每页重新验证同一原任务。失权、错页或中途失败时不输出已收集的部分。
+    pos, end = offset, offset + limit
+    chunks = []
+    for _ in range(9):
+        size = min(8192, end - pos)
+        body = task.encode("ascii") + pos.to_bytes(4, "big") + size.to_bytes(4, "big")
+        r = 发送(dict(op="reply", bindingId=binding, body=body, requestId=hashlib.sha256(body).hexdigest()))
+        if not isinstance(r, dict) or r.get("taskId") != task:
+            raise ValueError()
+        if r.get("state") != "completed":
+            if set(r) != {"taskId", "state"} or r["state"] not in _状态集 | {"reply_missing", "invalid_offset"}:
+                raise ValueError()
+            if chunks and r["state"] not in ("unavailable", "reply_missing"):
+                raise ValueError()
+            return _答复(r["state"], taskKey=short)
+        if (set(r) != {"taskId", "state", "offset", "nextOffset", "more", "truncated", "body", "policyRevision"}
+                or type(r["offset"]) is not int or r["offset"] != pos or type(r["nextOffset"]) is not int
+                or type(r["more"]) is not bool or type(r["truncated"]) is not bool
+                or type(r["policyRevision"]) is not int or r["policyRevision"] <= 0
+                or not isinstance(r["body"], str) or not re.fullmatch("[A-Za-z0-9_-]{1,10923}", r["body"])):
+            raise ValueError()
+        data = base64.urlsafe_b64decode(r["body"] + "===")
+        if (not 0 < len(data) <= size or base64.urlsafe_b64encode(data).rstrip(b"=").decode() != r["body"]
+                or pos + len(data) != r["nextOffset"] or pos + len(data) > 65536
+                or r["more"] and (len(data) < size - 3 or pos + len(data) >= 65536)):
+            raise ValueError()
+        stamp = (r["policyRevision"], r["truncated"])
+        if chunks and stamp != original:
+            raise ValueError()
+        original = stamp
+        chunks.append(data.decode("utf-8"))
+        pos += len(data)
+        if not r["more"] or end - pos < 4:
+            return _答复("completed", taskKey=short, text="".join(chunks), offset=offset, nextOffset=pos,
+                       more=r["more"], truncated=r["truncated"])
+    raise ValueError()
+
+
 def 任务(params, 请求库, 取通道):
     args = params.get("arguments")
     派单 = params["name"] == "waybill_send"
     秒数 = 等待秒数(params)
     fields = {"bindingId", "taskKey", "instruction"} if 派单 else {"bindingId", "taskKey"}
-    if params["name"] != "waybill_status" and isinstance(args, dict) and "waitSeconds" in args:
+    if params["name"] == "waybill_reply" and isinstance(args, dict):
+        offset, limit = args.get("offset", 0), args.get("limit", 2048)
+        if type(offset) is not int or not 0 <= offset < 65536 or type(limit) is not int or not 4 <= limit <= 65536:
+            return _答复("not_submitted", reason="invalid_parameters")
+        fields.update(args.keys() & {"offset", "limit"})
+    elif params["name"] in ("waybill_send", "waybill_wait") and isinstance(args, dict) and "waitSeconds" in args:
         fields.add("waitSeconds")
     if (秒数 is None or set(params) - {"name", "arguments", "_meta"} or not isinstance(args, dict) or set(args) != fields
             or not _绑定号(args["bindingId"]) or not isinstance(args["taskKey"], str)
@@ -205,6 +250,8 @@ def 任务(params, 请求库, 取通道):
     except Exception:
         return _答复("not_submitted", reason="profile_unavailable")
     try:
+        if params["name"] == "waybill_reply":
+            return 读答复(发送, binding, task, short, offset, limit)
         until = time.monotonic() + 秒数
         while True:
             # 只有首次可带正文。每段由同一档案重新签名，等待不跨越单次许可的 30 秒窗口。
@@ -229,7 +276,7 @@ def 任务(params, 请求库, 取通道):
 
 
 def 调用(params, 请求库, 取通道):
-    if params.get("name") in ("waybill_send", "waybill_status", "waybill_wait"):
+    if params.get("name") in ("waybill_send", "waybill_status", "waybill_wait", "waybill_reply"):
         return 任务(params, 请求库, 取通道)
     if params.get("name") != "waybill_list":
         return 申请(params, 请求库, 取通道)
@@ -265,7 +312,7 @@ def 配对入口(db, 服务, 端口, *, 断开=None):
     if type(端口) is not int or not 1 <= 端口 <= 65535:
         raise ValueError("配对服务不可用")
 
-    def 交换(msg, *, 任务=False, 等待毫秒=0):
+    def 交换(msg, *, 任务=False, 等待毫秒=0, 读取=False):
         if 断开 is not None and 断开.is_set():
             raise ConnectionError()
         conn = HTTPConnection("127.0.0.1", 端口, timeout=3)
@@ -277,8 +324,9 @@ def 配对入口(db, 服务, 端口, *, 断开=None):
             r = conn.getresponse()
             if r.status != 200:
                 raise ValueError("服务不可用")
-            data = r.read(4097)
-            if len(data) > 4096:
+            cap = 16384 if 读取 else 4096
+            data = r.read(cap + 1)
+            if len(data) > cap:
                 raise ValueError("服务回执过长")
             return json.loads(data.decode("utf-8"), object_pairs_hook=_唯一)
         finally:

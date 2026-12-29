@@ -146,6 +146,7 @@ def 验证(codex, node, root):
     夹具 = root / "test"
     for src, dst in [("lib/public-invitations.js", root / "lib/public-invitations.js"),
                      ("lib/client-identity.js", root / "lib/client-identity.js"),
+                     ("lib/panel-dialog.js", root / "lib/panel-dialog.js"),
                      ("lib/service-identity.js", root / "lib/service-identity.js"),
                      ("lib/identity-host.js", root / "lib/identity-host.js"),
                      ("lib/panel-host.js", root / "lib/panel-host.js"),

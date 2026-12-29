@@ -1,6 +1,8 @@
 """公开邀请 MCP 的隔离状态测试。不连接宿主或执行模型。"""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import base64
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -133,6 +135,63 @@ class 公开申请(unittest.TestCase):
         self.assertEqual(clock[0], 900)
         self.assertEqual(工具("waybill_wait", dict(pos, waitSeconds=28800)), dict(status="completed", taskKey="slow"))
         self.assertEqual([m["op"] for m in calls], ["dispatch"] + ["status"] * 46)
+
+    def test_按需读取只接受本人原号与字节范围(self):
+        pos = dict(bindingId=乙, taskKey="reply1")
+        for extra in (dict(offset=-1), dict(offset=True), dict(limit=3), dict(limit=65537),
+                      dict(offset=65536), dict(limit=4.5), dict(waitSeconds=1), dict(instruction="另投")):
+            args = dict(pos, **extra)
+            r = mcp.调用(dict(请求(), name="waybill_reply", arguments=args), self.store, None)
+            self.assertEqual(收到(r)["reason"], "invalid_parameters")
+        requests = []
+        def 读取(**opts):
+            return 收到(mcp.调用(dict(请求(), name="waybill_reply", arguments=dict(pos, **opts)), self.store,
+                                lambda *a, **kw: (档案, requests.append)))
+        self.assertEqual(读取()["status"], "unknown")
+        self.assertFalse(requests)
+        _, task = self.store.原任务(("codex", 甲), 档案, 乙, "reply1", b"test")
+        self.assertEqual(读取(bindingId=甲)["status"], "conflict")
+        self.assertFalse(requests)
+        self.assertEqual(读取()["status"], "unknown")
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["op"], "reply")
+        self.assertEqual(requests[0]["body"], task.encode() + bytes(4) + (2048).to_bytes(4, "big"))
+
+    def test_分页失权错单和断线整次丢弃不返回半份(self):
+        args = dict(bindingId=乙, taskKey="task", limit=65536)
+        _, task = self.store.原任务(("codex", 甲), 档案, 乙, "task", b"test")
+        for fault in ("撤权", "断线", "丢失", "换单", "修订", "错页", "截断", "尾部", "无效编码", "正常"):
+            calls = []
+            def 网络(msg):
+                calls.append(msg)
+                start = (len(calls) - 1) * 8192
+                data = dict(taskId=task, state="completed", policyRevision=2, offset=start,
+                            nextOffset=start + 8192, more=len(calls) < 8, truncated=False,
+                            body=base64.urlsafe_b64encode(b"x"*8192).rstrip(b"=").decode())
+                if start == 8192:
+                    if fault == "撤权": return dict(taskId=task, state="unavailable")
+                    if fault == "丢失": return dict(taskId=task, state="reply_missing")
+                    if fault == "断线": raise OSError()
+                    if fault == "换单": data["taskId"] = 甲
+                    if fault == "修订": data["policyRevision"] += 1
+                    if fault == "错页": data["nextOffset"] -= 1
+                    if fault == "截断": data["truncated"] = True
+                    if fault == "尾部": data["other"] = "不应带出"
+                    if fault == "无效编码": data["body"] = "_w"
+                return data
+            r = 收到(mcp.调用(dict(请求(), name="waybill_reply", arguments=args), self.store,
+                              lambda *a, **kw: (档案, 网络)))
+            self.assertEqual(len(calls), 8 if fault == "正常" else 2, fault)
+            for i, q in enumerate(calls):
+                body = task.encode() + (i*8192).to_bytes(4, "big") + (8192).to_bytes(4, "big")
+                self.assertEqual(q, dict(op="reply", bindingId=乙, body=body, requestId=hashlib.sha256(body).hexdigest()))
+            if fault == "正常":
+                self.assertEqual(r, dict(status="completed", taskKey="task", offset=0, nextOffset=65536,
+                                         more=False, truncated=False, text="x"*65536))
+            else:
+                self.assertEqual(r["status"], {"撤权": "unavailable", "丢失": "reply_missing"}.get(fault, "unknown"), fault)
+                self.assertNotIn("text", r)
+        self.assertNotIn(b"x"*100, self.path.read_bytes())
 
     def test_等待参数不接受模型改来源改指令或越界(self):
         pos = dict(bindingId=乙, taskKey="demo")
@@ -343,6 +402,6 @@ class 公开申请(unittest.TestCase):
             self.assertIn("error", responses[i])
         tools = responses[2]["result"]["tools"]
         self.assertEqual([x["name"] for x in tools],
-                         ["waybill_apply", "waybill_list", "waybill_send", "waybill_status", "waybill_wait"])
+                         ["waybill_apply", "waybill_list", "waybill_send", "waybill_status", "waybill_wait", "waybill_reply"])
         self.assertTrue(tools[1]["annotations"]["readOnlyHint"])
         self.assertEqual(收到(responses[-1]["result"])["reason"], "not_paired")
