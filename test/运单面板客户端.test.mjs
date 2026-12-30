@@ -169,7 +169,8 @@ const 页面 = [
 "        slots:{ inject:function(name,cb){ 注入.push(name); return cb(); },",
 "          register:function(options,Component){ var item={options:options,Component:Component}; 槽注册.push(item); return function(){ var i=槽注册.indexOf(item); if(i>=0) 槽注册.splice(i,1); }; } },",
 "        effect:function(fn,label){ var 清理=fn(); if(typeof 清理==='function') 效果清理.push(清理); return 清理; },",
-"        on:function(name,fn){ (事件[name]=事件[name]||[]).push(fn); return function(){ var a=事件[name]||[]; var i=a.indexOf(fn); if(i>=0) a.splice(i,1); }; }",
+"        on:function(name,fn){ (事件[name]=事件[name]||[]).push(fn); return function(){ var a=事件[name]||[]; var i=a.indexOf(fn); if(i>=0) a.splice(i,1); }; },",
+"        get:function(name){ if(name==='workspaces') return self.工作区; return undefined; }",
 "      };",
 "      this.注入=注入; this.注册=槽注册; this.事件=事件;",
 "      this.清理插件=function(){ for(var i=效果清理.length-1;i>=0;i--){ try{ 效果清理[i](); }catch(e){} } 效果清理.length=0; for(var k in 事件) delete 事件[k]; return true; };",
@@ -5347,6 +5348,225 @@ test("面板02.2 同时仅一份提示：B悬停打开后键盘打开A无异常"
   await 等待条件("document.querySelectorAll('[data-waybill-sidebar-hint]').length===0", 2000, "Esc关闭提示");
   await 求值("document.documentElement.removeAttribute('data-demo-keyboard'); document.activeElement && document.activeElement.blur(); true");
   await 发("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 }, sid);
+  assert.equal(异常们.length, 0);
+});
+
+test("面板03.1 新增绑定按工作区分组数据平铺，同名分离、禁用保留、异常降级、重读更新及旧选择失效", async () => {
+  const idA1 = "session-work-aaaa-0001", idA2 = "session-work-aaaa-0002";
+  const idB1 = "session-work-bbbb-0001", idC = "session-work-cccc-0001";
+  const idU1 = "session-work-uuuu-0001", idU2 = "session-work-uuuu-0002";
+  const 行定义 = [
+    { sessionId: idA1, title: "同名对话", sessionShort: "aaaa0001", blocked: null },
+    { sessionId: idA2, title: "同组第二", sessionShort: "aaaa0002", blocked: null },
+    { sessionId: idB1, title: "同名对话", sessionShort: "bbbb0001", blocked: null },
+    { sessionId: idC, title: "禁用对话", sessionShort: "cccc0001", blocked: "bound" },
+    { sessionId: idU1, title: "未分组对话", sessionShort: "uuuu0001", blocked: null },
+    { sessionId: idU2, title: "禁用未分组", sessionShort: "uuuu0002", blocked: "legacy" },
+  ];
+  const 原序 = ["aaaa0001", "aaaa0002", "bbbb0001", "cccc0001", "uuuu0001", "uuuu0002"];
+  const 工作区A = { workspaceId: "ws-secret-a", path: "C:\\secret\\path-a", title: "同名工作区", sessionIds: [idA2, idA1] };
+  const 工作区B = { workspaceId: "ws-secret-b", path: "C:\\secret\\path-b", title: "另一工作区", sessionIds: [idB1] };
+  const 工作区C = { workspaceId: "ws-secret-c", path: "C:\\secret\\path-c", title: "同名工作区", sessionIds: [idC] };
+  const 空工作区 = { workspaceId: "ws-secret-empty", path: "C:\\secret\\empty", title: "空工作区", sessionIds: ["session-work-none"] };
+  const 有效快照 = { phase: "ready", state: "idle", error: null, items: [工作区A, 工作区B, 工作区C, 空工作区] };
+  const 重排快照 = { phase: "ready", state: "idle", error: null, items: [工作区B, 工作区A, 工作区C, 空工作区] };
+
+  let 省略显示键 = false;
+  let 重复显示键 = false;
+  const d = 直选样本();
+  d.表.bound = [];
+  d.表.pending = [];
+  d.表.invitationMode = "public";
+  d.表.installId = crypto.randomUUID();
+  d.sessions = (op, body) => {
+    if (op === "list") {
+      const targetView = crypto.randomUUID();
+      d.表.targetView = targetView;
+      d.截止 = Date.now() + 300000;
+      d.rows = 行定义.map(定义 => {
+        const 行 = { title: 定义.title, sessionShort: 定义.sessionShort, blocked: 定义.blocked,
+          ...(定义.blocked === null && { choiceId: crypto.randomUUID() }) };
+        if (!省略显示键) 行.displayKey = createHash("sha256")
+          .update(JSON.stringify([targetView, 定义.sessionId]), "utf8").digest("hex");
+        return 行;
+      });
+      if (重复显示键 && d.rows.length > 1) d.rows[1].displayKey = d.rows[0].displayKey;
+      return [200, { ok: true, targetView, confirmBy: d.截止, items: d.rows }];
+    }
+    const 行 = d.rows?.find(x => !x.blocked && x.choiceId === body.choiceId);
+    if (op !== "preview" || !行) return [409, {}];
+    const 新视图 = crypto.randomUUID();
+    d.表.targetView = 新视图;
+    d.selection = { ok: true, targetView: 新视图, confirmBy: d.截止, selectionId: crypto.randomUUID(),
+      title: 行.title, sessionShort: 行.sessionShort, actions: d.复核.actions, disableDynamicQuestions: true,
+      flow: "public", bindingUntil: null, timeoutMinutes: null };
+    return [200, d.selection];
+  };
+  const 设工作区 = async 快照 => {
+    await 求值("window.__工作区快照 = " + JSON.stringify(快照) +
+      "; window.__工作区读取次数 = 0; window.__harness.工作区 = { list: { getSnapshot: function(){ window.__工作区读取次数 += 1; return window.__工作区快照; } } }; true");
+  };
+  const 按钮摘要 = () => 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('.wb-targets button')).map(function (b) { var s = b.querySelector('small'), sp = b.querySelector('span'), st = b.querySelector('strong'); return { short: s ? s.innerText : '', title: st ? st.innerText : '', note: sp ? sp.innerText : '', disabled: b.disabled }; }))");
+  const 等列表 = () => 等待条件("!!document.querySelector('.wb-targets') && document.querySelectorAll('.wb-targets button').length === 6", 4000, "六个候选");
+
+  await 打开页({ 动态: d, 条目们: [] });
+  await 等待条件("document.querySelector('.wb-empty .wb-primary')", 4000, "新增绑定入口");
+  await 设工作区(有效快照);
+  await 点按钮("＋ 新增绑定");
+  await 等待条件("!!window.__h.找弹窗('选择 DSH 对话')", 4000, "真实新增绑定入口");
+  await 等列表();
+  assert.equal(await 求值("window.__工作区读取次数"), 1, "打开新增绑定时读取一次当前侧栏工作区快照");
+  assert.deepEqual(d.请求(), [["sessions/list", {}]], "不新增工作区请求");
+  const 状态1 = await 按钮摘要();
+  assert.deepEqual(状态1.map(x => x.short), ["aaaa0002", "aaaa0001", "bbbb0001", "cccc0001", "uuuu0001", "uuuu0002"],
+    "按宿主工作区顺序分组平铺，同名工作区不合并，空组过滤，未分组置末");
+  assert.equal(状态1[3].disabled, true);
+  assert.ok(状态1[3].note.includes("已绑定"));
+  assert.equal(状态1[5].disabled, true);
+  assert.ok(状态1[5].note.includes("旧版队列"));
+  assert.equal(状态1.filter(x => x.disabled).length, 2);
+  const 对话文本 = await 求值("document.querySelector('dialog[open]').innerText");
+  const 对话源码 = await 求值("document.querySelector('dialog[open]').innerHTML");
+  for (const 秘密 of ["ws-secret-a", "ws-secret-b", "C:\\secret\\path-a", idA1, idA2, idB1, idC, idU1, idU2]) {
+    assert.equal(对话源码.includes(秘密), false, "不得保留或渲染原始工作区ID/路径/成员：" + 秘密);
+    assert.equal(对话文本.includes(秘密), false, "不得显示原始工作区ID/路径/成员：" + 秘密);
+  }
+  assert.equal(await 求值("localStorage.length"), 0);
+  assert.equal(await 求值("sessionStorage.length"), 0);
+
+  const 旧选择 = d.rows.find(x => x.sessionShort === "bbbb0001").choiceId;
+  await 求值("(function(){var b=Array.from(document.querySelectorAll('.wb-targets button')).find(function(x){return x.querySelector('small') && x.querySelector('small').innerText==='bbbb0001';});b.click();return !!b;})()");
+  await 等待条件("!!document.querySelector('.wb-preview')", 3000, "进入公开预览");
+  await 设工作区(重排快照);
+  await 点按钮("重选对话");
+  await 等列表();
+  assert.equal(await 求值("window.__工作区读取次数"), 1, "重读重新读取工作区快照");
+  const 状态2 = await 按钮摘要();
+  assert.deepEqual(状态2.map(x => x.short), ["bbbb0001", "aaaa0002", "aaaa0001", "cccc0001", "uuuu0001", "uuuu0002"],
+    "重读按新宿主顺序更新分组平铺");
+  assert.notEqual(d.rows.find(x => x.sessionShort === "bbbb0001").choiceId, 旧选择, "重读后旧选择编号失效");
+
+  const 降级场景 = [
+    { 名: "缺服务", 配: async () => { await 求值("delete window.__harness.工作区; true"); } },
+    { 名: "未就绪", 配: async () => { await 设工作区({ phase: "pending", state: "loading", error: null, items: 有效快照.items }); } },
+    { 名: "错误态", 配: async () => { await 设工作区({ phase: "ready", state: "idle", error: { code: "x" }, items: 有效快照.items }); } },
+    { 名: "缺键", 配: async () => { await 设工作区({ phase: "ready", state: "idle", error: null, items: [{ workspaceId: "w", title: "缺成员" }] }); } },
+    { 名: "重复", 配: async () => { await 设工作区({ phase: "ready", state: "idle", error: null, items: [
+      { workspaceId: "w1", title: "甲", sessionIds: [idA1] },
+      { workspaceId: "w1", title: "乙", sessionIds: [idA2] },
+    ] }); } },
+    { 名: "重复成员", 配: async () => { await 设工作区({ phase: "ready", state: "idle", error: null, items: [
+      { workspaceId: "w1", title: "甲", sessionIds: [idA1, idA1] },
+    ] }); } },
+    { 名: "异常", 配: async () => { await 求值("window.__工作区读取次数 = 0; window.__harness.工作区 = { list: { getSnapshot: function(){ window.__工作区读取次数 += 1; throw new Error('boom'); } } }; true"); } },
+  ];
+  for (const 场景 of 降级场景) {
+    await 场景.配();
+    await 点按钮("重新读取");
+    await 等待条件("document.querySelector('dialog[open]') && document.querySelector('dialog[open]').innerText.includes('工作区资料暂不可用')", 3000, 场景.名 + "降级提示");
+    const 摘 = await 按钮摘要();
+    assert.deepEqual(摘.map(x => x.short), 原序, 场景.名 + " 应降级为原平铺且不丢候选");
+    assert.equal(摘.length, 6);
+    assert.equal(摘.filter(x => x.disabled).length, 2, 场景.名 + " 保留禁用行与原因");
+    assert.equal(异常们.length, 0);
+  }
+
+  重复显示键 = true;
+  await 设工作区(有效快照);
+  await 点按钮("重新读取");
+  await 等待条件("document.querySelector('dialog[open]') && document.querySelector('dialog[open]').innerText.includes('工作区资料暂不可用')", 3000, "重复 displayKey 降级");
+  const 重复键摘 = await 按钮摘要();
+  assert.deepEqual(重复键摘.map(x => x.short), 原序, "重复 displayKey 应降级且不丢行");
+  assert.equal(重复键摘.length, 6);
+  重复显示键 = false;
+
+  省略显示键 = true;
+  await 设工作区(有效快照);
+  await 点按钮("重新读取");
+  await 等待条件("document.querySelector('dialog[open]') && document.querySelector('dialog[open]').innerText.includes('工作区资料暂不可用')", 3000, "缺 displayKey 降级");
+  assert.deepEqual((await 按钮摘要()).map(x => x.short), 原序);
+  省略显示键 = false;
+  await 设工作区(重排快照);
+  await 点按钮("重新读取");
+  await 等待条件("document.querySelector('dialog[open]') && !document.querySelector('dialog[open]').innerText.includes('工作区资料暂不可用') && document.querySelectorAll('.wb-targets button').length === 6", 3000, "恢复分组");
+  assert.deepEqual((await 按钮摘要()).map(x => x.short), ["bbbb0001", "aaaa0002", "aaaa0001", "cccc0001", "uuuu0001", "uuuu0002"]);
+  assert.ok(d.请求().every(([op]) => op === "sessions/list" || op === "sessions/preview"), "不得增加其他请求");
+  assert.equal(await 求值("localStorage.length"), 0);
+  await 设工作区({ ...有效快照, pinnedSessionIds: [idA1, idU2] });
+  await 点按钮("重新读取");
+  await 等待条件("document.querySelector('dialog[open]') && document.querySelector('dialog[open]').innerText.includes('工作区资料暂不可用') === false && document.querySelectorAll('.wb-targets button').length === 6", 3000, "置顶分组刷新");
+  const 置顶状态 = await 按钮摘要();
+  assert.deepEqual(置顶状态.map(x => x.short), ["aaaa0001", "aaaa0002", "bbbb0001", "cccc0001", "uuuu0002", "uuuu0001"],
+    "各组及未分组按置顶成员稳定排前，其余保持原序");
+  assert.equal(置顶状态.filter(x => x.disabled).length, 2);
+  for (const 秘密 of [idA1, idA2, idB1, idC, idU1, idU2]) {
+    assert.equal(await 求值("document.querySelector('dialog[open]').innerHTML.includes(" + JSON.stringify(秘密) + ")"), false);
+  }
+  assert.equal(异常们.length, 0);
+});
+
+test("面板03.1 候选延迟响应后读取最新工作区状态降级；旧版不读取工作区也不提示", async () => {
+  const id1 = "session-delay-0001", id2 = "session-delay-0002";
+  const d = 直选样本();
+  d.表.bound = [];
+  d.表.pending = [];
+  d.表.invitationMode = "public";
+  d.表.installId = crypto.randomUUID();
+  d.sessions = (op) => {
+    if (op !== "list") return [409, {}];
+    const targetView = crypto.randomUUID();
+    d.表.targetView = targetView;
+    d.截止 = Date.now() + 300000;
+    d.rows = [
+      { title: "延迟一", sessionShort: "dela0001", blocked: null, choiceId: crypto.randomUUID(),
+        displayKey: createHash("sha256").update(JSON.stringify([targetView, id1]), "utf8").digest("hex") },
+      { title: "延迟二", sessionShort: "dela0002", blocked: null, choiceId: crypto.randomUUID(),
+        displayKey: createHash("sha256").update(JSON.stringify([targetView, id2]), "utf8").digest("hex") },
+    ];
+    return [200, { ok: true, targetView, confirmBy: d.截止, items: d.rows }, 450];
+  };
+  const 快照就绪 = { phase: "ready", state: "idle", error: null,
+    items: [{ workspaceId: "w-delay", title: "延迟组", sessionIds: [id2, id1] }] };
+  await 打开页({ 动态: d, 条目们: [] });
+  await 等待条件("document.querySelector('.wb-empty .wb-primary')", 4000, "新增入口");
+  await 求值("window.__工作区快照 = " + JSON.stringify(快照就绪) +
+    "; window.__工作区读取次数 = 0; window.__harness.工作区 = { list: { getSnapshot: function(){ window.__工作区读取次数 += 1; return window.__工作区快照; } } }; true");
+  await 点按钮("＋ 新增绑定");
+  for (let i = 0; i < 100 && d.calls.filter(([op]) => op === "sessions/list").length < 1; i++) await 睡(5);
+  assert.equal(d.calls.filter(([op]) => op === "sessions/list").length, 1, "列表请求已发出");
+  assert.equal(await 求值("window.__工作区读取次数"), 0, "响应前不得使用发请求前的旧快照");
+  await 求值("window.__工作区快照 = " + JSON.stringify({ ...快照就绪, state: "loading" }) + "; true");
+  await 等待条件("document.querySelector('dialog[open]') && document.querySelector('dialog[open]').innerText.includes('工作区资料暂不可用')", 3000, "延迟响应按重连中状态降级");
+  assert.equal(await 求值("window.__工作区读取次数"), 1, "仅在已核实响应的回调内读取一次最新状态");
+  const 延迟摘 = await 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('.wb-targets button')).map(function (b) { var s = b.querySelector('small'); return s ? s.innerText : ''; }))");
+  assert.deepEqual(延迟摘, ["dela0001", "dela0002"], "重连中降级为原平铺，不按旧快照重排");
+
+  const 旧 = 直选样本();
+  旧.表.bound = [];
+  旧.表.pending = [];
+  delete 旧.表.invitationMode;
+  delete 旧.表.installId;
+  const 旧行们 = [
+    { title: "旧版一", sessionShort: "old00001", blocked: null, choiceId: crypto.randomUUID() },
+    { title: "旧版二", sessionShort: "old00002", blocked: null, choiceId: crypto.randomUUID() },
+  ];
+  旧.sessions = (op) => {
+    if (op !== "list") return [409, {}];
+    const targetView = crypto.randomUUID();
+    旧.表.targetView = targetView;
+    旧.截止 = Date.now() + 300000;
+    旧.rows = 旧行们;
+    return [200, { ok: true, targetView, confirmBy: 旧.截止, items: 旧行们 }];
+  };
+  await 打开页({ 动态: 旧, 条目们: [] });
+  await 等待条件("document.querySelector('.wb-empty .wb-primary')", 4000, "旧版新增入口");
+  await 求值("window.__旧读取次数 = 0; window.__harness.工作区 = { list: { getSnapshot: function(){ window.__旧读取次数 += 1; return { phase: 'ready', state: 'idle', error: null, items: [{ workspaceId: 'w-old', title: '旧组', sessionIds: ['old-session-2', 'old-session-1'] }] }; } } }; true");
+  await 点按钮("＋ 新增绑定");
+  await 等待条件("!!document.querySelector('.wb-targets') && document.querySelectorAll('.wb-targets button').length === 2", 3000, "旧版列表");
+  assert.equal(await 求值("window.__旧读取次数"), 0, "旧版不得读取工作区服务");
+  assert.equal(await 求值("document.querySelector('dialog[open]').innerText.includes('工作区资料暂不可用')"), false, "旧版不得显示工作区不可用提示");
+  const 旧摘 = await 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('.wb-targets button')).map(function (b) { var s = b.querySelector('small'); return s ? s.innerText : ''; }))");
+  assert.deepEqual(旧摘, ["old00001", "old00002"], "旧版保持原平铺顺序");
   assert.equal(异常们.length, 0);
 });
 

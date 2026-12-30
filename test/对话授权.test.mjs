@@ -1,7 +1,7 @@
 // RC.6-A 仅用临时占位库与模拟宿主。真实执行器和客户端协议另行联调。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -259,4 +259,40 @@ test("面板02.1 侧栏摘要等待恢复拒绝时返回不可用，不继续读
   恢复.reject(new Error("身份恢复失败"));
   assert.equal(await 待, null);
   assert.equal(列出次数, 0, "恢复拒绝后不得继续读取公开绑定");
+});
+
+test("面板03.1 公开模式候选列表提供仅本页有效的 displayKey，含禁用行且重读使旧选择失效", async t => {
+  const 公开 = {
+    恢复完成: Promise.resolve(), 已配对: () => true, 关系有效: () => true,
+    列出: () => [{ status: "approved", sessionId: "session-aaaaaaaa-1", bindingId: "b1", policyRevision: 1 }],
+  };
+  const { m, owner } = await 环境(t, { 公开接入: () => 公开 });
+  const 哈希 = (targetView, id) => createHash("sha256")
+    .update(JSON.stringify([targetView, id]), "utf8").digest("hex");
+  const 第一次 = await m.列出对话(owner);
+  assert.equal(第一次.ok, true);
+  assert.match(第一次.targetView, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.equal(第一次.items.length, 2);
+  const 禁用 = 第一次.items.find(行 => 行.blocked === "bound");
+  const 可选 = 第一次.items.find(行 => 行.blocked === null);
+  assert.ok(禁用 && 可选);
+  assert.equal(Object.prototype.hasOwnProperty.call(禁用, "choiceId"), false);
+  assert.match(可选.choiceId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  for (const 行 of 第一次.items) {
+    assert.equal(Object.prototype.hasOwnProperty.call(行, "sessionId"), false, "不得返回完整对话 ID");
+    assert.match(行.displayKey, /^[0-9a-f]{64}$/);
+  }
+  assert.equal(禁用.displayKey, 哈希(第一次.targetView, "session-aaaaaaaa-1"));
+  assert.equal(可选.displayKey, 哈希(第一次.targetView, "session-aaaaaaaa-2"));
+  const 旧选择 = 可选.choiceId;
+  const 旧键 = 可选.displayKey;
+
+  const 第二次 = await m.列出对话(owner);
+  assert.equal(第二次.ok, true);
+  assert.notEqual(第二次.targetView, 第一次.targetView);
+  assert.equal(第二次.items.some(行 => 行.displayKey === 旧键), false, "重读后旧 displayKey 不得复用");
+  assert.equal(第二次.items.find(行 => 行.blocked === "bound").displayKey,
+    哈希(第二次.targetView, "session-aaaaaaaa-1"));
+  const 旧预览 = await m.预览对话(owner, 旧选择, "public");
+  assert.equal(旧预览.ok, false, "重读后旧选择编号不得继续预览");
 });
