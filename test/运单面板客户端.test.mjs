@@ -122,6 +122,13 @@ const 页面 = [
 ".demo-time{flex:none;font-size:10px;line-height:16px;color:var(--dsw-alias-label-tertiary)}",
 ".demo-other-mark{display:inline-flex;width:14px;height:14px;align-items:center;justify-content:center;font-size:9px;color:var(--dsw-alias-label-tertiary)}",
 ".demo-pin{display:inline-flex;width:16px;height:20px;align-items:center;justify-content:center;color:var(--dsw-alias-label-caption);font-size:10px}",
+".demo-row-actions{flex:none;display:none;align-items:center;gap:12px}",
+".demo-row-quick-actions{display:contents}",
+".demo-session-row:hover .demo-row-actions,.demo-session-row.demo-menu-open .demo-row-actions,html[data-demo-keyboard='1'] .demo-session-row:focus-within .demo-row-actions{display:inline-flex}",
+".demo-session-row:hover .demo-row-resting,.demo-session-row.demo-menu-open .demo-row-resting,html[data-demo-keyboard='1'] .demo-session-row:focus-within .demo-row-resting{display:none}",
+"body[data-demo-touch] .demo-row-actions{display:inline-flex}",
+"body[data-demo-touch] .demo-time{display:none}",
+"body[data-demo-touch] .demo-row-quick-actions > [data-demo-slot] > *,body[data-demo-touch] .demo-row-quick-actions > [data-demo-slot] > [data-demo-slot-item] > *{display:var(--demo-touch-action-display,none)}",
 ".demo-hover-card{margin:8px 2px 0;padding:10px 12px;border-radius:10px;background:var(--dsw-alias-hovercard-bg,#1c2432);border:1px solid color-mix(in srgb,var(--dsw-alias-hovercard-label-primary,#fff) 12%,transparent);box-shadow:0 4px 16px rgba(20,30,50,.22);display:flex;flex-direction:column;gap:8px;max-width:280px;box-sizing:border-box}",
 ".demo-hover-title{font-size:14px;line-height:20px;color:var(--dsw-alias-hovercard-label-primary,#1c2432);overflow-wrap:break-word}",
 ".demo-hover-path{font-size:12px;line-height:16px;color:var(--dsw-alias-hovercard-label-secondary,#5c667a);word-break:break-all}",
@@ -175,23 +182,34 @@ const 页面 = [
 "      this.挂载侧栏=function(行们, options){",
 "        options=options||{};",
 "        var h=React.createElement;",
-"        var 图标槽=self.槽('sidebar.session.row.trailing'), 悬浮槽=self.槽('sidebar.session.row.hover');",
-"        function 槽项(槽们, sessionId){ return 槽们.map(function(x,i){ return h(x.Component,{key:(x.options.id||'slot')+'-'+i,sessionId:sessionId}); }); }",
+"        var 图标槽=self.槽('sidebar.session.row.trailing'), 悬浮槽=self.槽('sidebar.session.row.hover'), 动作槽=self.槽('sidebar.workspaces.session.row.action');",
+"        function 槽项(槽们, sessionId, title){ return 槽们.map(function(x,i){ var props={key:(x.options.id||'slot')+'-'+i,sessionId:sessionId}; if(title!==undefined) props.displayTitle=title; return h(x.Component,props); }); }",
 "        function Demo(){",
+"          window.__demoRowOpens=0; window.__demoRowDrags=0;",
 "          var rowEls=行们.map(function(row){",
 "            var id=row.id, title=row.title||id, time=row.time||'18:00';",
 "            var trailing=h('span',{className:'demo-trailing-slot','data-slot':'sidebar.session.row.trailing','data-session-id':id,style:{display:'inline-flex',alignItems:'center',gap:'6px'}},",
 "              h('span',{className:'demo-other-mark','data-demo-other-mark':'1',title:'其他插件标记','aria-hidden':'true'},'◆'),",
 "              槽项(图标槽,id)",
 "            );",
-"            return h('div',{className:'demo-session-row',key:id,'data-demo-row':id,role:'button',tabIndex:0,title:title},",
+"            var 动作=h('span',{className:'demo-row-actions',key:'actions',onClick:function(e){ if(e&&e.stopPropagation)e.stopPropagation(); }},",
+"              h('span',{className:'demo-row-quick-actions',style:{display:'contents'}},",
+"                h('span',{'data-demo-slot':'sidebar.workspaces.session.row.action',style:{display:'contents'}},",
+"                  动作槽.map(function(x,i){ return h('span',{'data-demo-slot-item':'',key:(x.options.id||'action')+'-'+i,style:{display:'contents'}},h(x.Component,{key:'c-'+(x.options.id||i),sessionId:id,displayTitle:title})); })",
+"                )",
+"              )",
+"            );",
+"            return h('div',{className:'demo-session-row',key:id,'data-demo-row':id,role:'button',tabIndex:0,title:title,draggable:true,",
+"              onClick:function(){ window.__demoRowOpens+=1; },",
+"              onDragStart:function(){ window.__demoRowDrags+=1; }},",
 "              h('span',{className:'demo-status','aria-hidden':'true',key:'status'},h('span',{className:'demo-status-dot'})),",
 "              h('span',{className:'demo-title',key:'title'},title),",
 "              h('span',{className:'demo-row-resting',key:'resting'},",
 "                h('span',{className:'demo-time',key:'time'},time),",
 "                trailing,",
 "                row.pinned?h('span',{className:'demo-pin',key:'pin','aria-label':'置顶'},'★'):null",
-"              )",
+"              ),",
+"              动作",
 "            );",
 "          });",
 "          var hover=null, hoverId=options.hoverId || (行们[0]&&行们[0].id);",
@@ -5117,6 +5135,218 @@ test("面板02.1 摘要慢刷新保留另一行到期钟，A批准期间B到期�
   assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + idB + "\"] [data-waybill-sidebar-mark]')"), false, "慢刷新期间B到期应从侧栏移除");
   assert.equal(d.摘要调用, 2, "慢刷新此时应仍在途");
   await 等待条件("!!document.querySelector('[data-demo-row=\"" + idA + "\"] [data-waybill-sidebar-mark]')", 3500, "慢刷新返回后A显示");
+  assert.equal(异常们.length, 0);
+});
+
+test("面板02.2 交互切换仅见一个接入图标，提示按钮可外点/Esc关闭且无副作用", async () => {
+  const id = "session-panel022-0001", 未绑定 = "session-panel022-0002";
+  const d = 侧栏样本([{ sessionId: id, expiresAt: Date.now() + 600000 }]);
+  await 打开裸页(d);
+  await 挂载侧栏([{ id, title: "交互已接入", time: "18:05", pinned: true }, { id: 未绑定, title: "未绑定对话", time: "18:04" }], { hoverId: id });
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 3000, "常态标记");
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]')", 2000, "提示按钮挂载");
+  const 槽信息 = await 求值JSON("JSON.stringify(window.__harness.槽('sidebar.workspaces.session.row.action').map(function(x){return {id:x.options.id,order:x.options.order,label:x.options.label};}))");
+  assert.equal(槽信息.length, 1);
+  assert.equal(槽信息[0].id, "waybill.access-hint");
+  assert.ok(槽信息[0].order > 200);
+  assert.equal(槽信息[0].label, "查看接入提示");
+  assert.ok(await 求值("window.__harness.注入.includes('sidebar.workspaces.session.row.action')"));
+  assert.equal(await 求值("(function(){var row=document.querySelector('[data-demo-row=\"" + id + "\"]');var a=row.querySelector('[data-waybill-sidebar-action] svg');var m=row.querySelector('[data-waybill-sidebar-mark] svg');return !!a&&!!m&&a.outerHTML===m.outerHTML;})()"), true, "动作按钮与常态使用同一图形");
+  assert.equal(await 求值("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]').getAttribute('aria-label')"), "查看接入提示");
+  assert.equal(await 求值("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]').getAttribute('title')"), "已接入外部智能体，请谨慎手动发送指令");
+  assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + 未绑定 + "\"] [data-waybill-sidebar-action]')"), false);
+  assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + 未绑定 + "\"] [data-waybill-sidebar-mark]')"), false);
+  const 可见数 = () => 求值("(function(){var row=document.querySelector('[data-demo-row=\"" + id + "\"]');return Array.from(row.querySelectorAll('[data-waybill-sidebar-mark],[data-waybill-sidebar-action]')).filter(function(e){var r=e.getBoundingClientRect();return r.width>0&&r.height>0;}).length;})()");
+  const 切换态 = () => 求值("(function(){var row=document.querySelector('[data-demo-row=\"" + id + "\"]');var a=row.querySelector('[data-waybill-sidebar-action]').getBoundingClientRect();var m=row.querySelector('[data-waybill-sidebar-mark]').getBoundingClientRect();return a.width>0&&m.width===0;})()");
+  const 常态态 = () => 求值("(function(){var row=document.querySelector('[data-demo-row=\"" + id + "\"]');var a=row.querySelector('[data-waybill-sidebar-action]').getBoundingClientRect();var m=row.querySelector('[data-waybill-sidebar-mark]').getBoundingClientRect();return m.width>0&&a.width===0;})()");
+  assert.equal(await 可见数(), 1);
+  assert.equal(await 常态态(), true);
+  const 行盒 = await 求值JSON("JSON.stringify((function(){var r=document.querySelector('[data-demo-row=\"" + id + "\"]').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})())");
+  await 发("Input.dispatchMouseEvent", { type: "mouseMoved", x: 行盒.x, y: 行盒.y }, sid);
+  await 等待条件("(function(){var row=document.querySelector('[data-demo-row=\"" + id + "\"]');var a=row.querySelector('[data-waybill-sidebar-action]').getBoundingClientRect();var m=row.querySelector('[data-waybill-sidebar-mark]').getBoundingClientRect();return a.width>0&&m.width===0;})()", 2000, "悬停切换显示按钮");
+  assert.equal(await 可见数(), 1);
+  const 按钮盒 = await 求值JSON("JSON.stringify((function(){var r=document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})())");
+  await 鼠标点击(按钮盒.x, 按钮盒.y);
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]')", 2000, "提示卡片打开");
+  assert.equal(await 求值("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]').innerText"), "已接入外部智能体，请谨慎手动发送指令");
+  assert.equal(await 求值("window.__demoRowOpens"), 0, "按钮不选中行");
+  assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint] a, [data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint] button')"), false, "提示不含绑定操作");
+  const 标题盒 = await 求值JSON("JSON.stringify((function(){var r=document.querySelector('[data-demo-row=\"" + id + "\"] .demo-title').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})())");
+  await 鼠标点击(标题盒.x, 标题盒.y);
+  await 等待条件("!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]')", 2000, "外点关闭提示");
+  assert.equal(await 求值("window.__demoRowOpens"), 1, "宿主行点击不受影响");
+  assert.equal(await 可见数(), 1);
+  await 求值("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]').click(); true", { userGesture: true });
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]')", 2000, "提示卡片再次打开");
+  await 发("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }, sid);
+  await 发("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }, sid);
+  await 等待条件("!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]')", 2000, "Esc关闭提示");
+  await 求值("(function(){var b=document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]');b.dispatchEvent(new Event('dragstart',{bubbles:true}));return true;})()");
+  assert.equal(await 求值("window.__demoRowDrags"), 0, "从按钮拖动不触发宿主行拖动");
+  assert.equal(await 求值("document.querySelector('[data-demo-row=\"" + id + "\"]').getAttribute('draggable')"), "true");
+  await 求值("(function(){var t=document.querySelector('[data-demo-row=\"" + id + "\"] .demo-title');t.dispatchEvent(new Event('dragstart',{bubbles:true}));return true;})()");
+  assert.equal(await 求值("window.__demoRowDrags"), 1, "宿主行其他区域拖动保持正常");
+  await 发("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 }, sid);
+  await 等待条件("(function(){var row=document.querySelector('[data-demo-row=\"" + id + "\"]');var a=row.querySelector('[data-waybill-sidebar-action]').getBoundingClientRect();var m=row.querySelector('[data-waybill-sidebar-mark]').getBoundingClientRect();return m.width>0&&a.width===0;})()", 2000, "移出恢复常态");
+  assert.equal(await 可见数(), 1);
+  await 求值("document.documentElement.setAttribute('data-demo-keyboard','1'); document.querySelector('[data-demo-row=\"" + id + "\"]').focus(); true");
+  await 等待条件("(function(){var row=document.querySelector('[data-demo-row=\"" + id + "\"]');var a=row.querySelector('[data-waybill-sidebar-action]').getBoundingClientRect();var m=row.querySelector('[data-waybill-sidebar-mark]').getBoundingClientRect();return a.width>0&&m.width===0;})()", 2000, "键盘聚焦切换");
+  assert.equal(await 可见数(), 1);
+  await 求值("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]').focus(); true");
+  await 发("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" }, sid);
+  await 发("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }, sid);
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]')", 2000, "键盘打开提示");
+  assert.equal(await 求值("document.activeElement === document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]')"), true);
+  const 键盘提示 = await 求值JSON("JSON.stringify((function(){var b=document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]');var h=document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]');return {expanded:b.getAttribute('aria-expanded'),described:b.getAttribute('aria-describedby'),id:h.id,role:h.getAttribute('role'),popover:h.getAttribute('popover'),text:h.innerText,open:typeof h.matches==='function'&&h.matches(':popover-open')};})())");
+  assert.equal(键盘提示.expanded, "true");
+  assert.equal(键盘提示.described, 键盘提示.id, "键盘按钮关联提示说明");
+  assert.equal(键盘提示.role, "tooltip");
+  assert.equal(键盘提示.popover, "manual");
+  assert.equal(键盘提示.text, "已接入外部智能体，请谨慎手动发送指令");
+  assert.equal(键盘提示.open, true);
+  await 求值("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true})); true");
+  await 等待条件("!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]')", 2000);
+  assert.equal(await 求值("document.activeElement === document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]')"), true, "关闭提示不改变宿主焦点");
+  assert.equal(await 求值("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]').getAttribute('aria-expanded')"), "false");
+  await 求值("document.documentElement.removeAttribute('data-demo-keyboard'); document.activeElement && document.activeElement.blur(); true");
+  await 等待条件("(function(){var row=document.querySelector('[data-demo-row=\"" + id + "\"]');var a=row.querySelector('[data-waybill-sidebar-action]').getBoundingClientRect();var m=row.querySelector('[data-waybill-sidebar-mark]').getBoundingClientRect();return m.width>0&&a.width===0;})()", 2000, "失焦恢复常态");
+  await 求值("document.querySelector('[data-demo-row=\"" + id + "\"]').classList.add('demo-menu-open'); true");
+  await 等待条件("(function(){var row=document.querySelector('[data-demo-row=\"" + id + "\"]');var a=row.querySelector('[data-waybill-sidebar-action]').getBoundingClientRect();var m=row.querySelector('[data-waybill-sidebar-mark]').getBoundingClientRect();return a.width>0&&m.width===0;})()", 2000, "菜单打开切换");
+  assert.equal(await 可见数(), 1);
+  await 求值("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]').click(); true", { userGesture: true });
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]')", 2000);
+  assert.equal(await 求值("document.querySelector('[data-demo-row=\"" + id + "\"]').classList.contains('demo-menu-open')"), true, "打开提示不影响菜单状态");
+  await 求值("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true})); true");
+  await 等待条件("!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]')", 2000);
+  assert.equal(await 求值("document.querySelector('[data-demo-row=\"" + id + "\"]').classList.contains('demo-menu-open')"), true);
+  await 求值("document.querySelector('[data-demo-row=\"" + id + "\"]').classList.remove('demo-menu-open'); true");
+  await 等待条件("(function(){var row=document.querySelector('[data-demo-row=\"" + id + "\"]');var a=row.querySelector('[data-waybill-sidebar-action]').getBoundingClientRect();var m=row.querySelector('[data-waybill-sidebar-mark]').getBoundingClientRect();return m.width>0&&a.width===0;})()", 2000, "关闭菜单恢复常态");
+  assert.equal(await 求值("window.__harness.槽('sidebar.workspaces.session.row.action').length"), 1, "动作槽只注册一个按钮");
+  assert.equal(d.摘要调用, 1, "交互不产生新请求");
+  assert.equal(d.calls.length, 1);
+  await 发("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 }, sid);
+  d.摘要项 = [];
+  await 求值("window.__harness.触发('connection/reset'); true");
+  await 等待条件("!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]') && !document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]')", 3000, "失效清除标记与按钮");
+  assert.equal(异常们.length, 0);
+});
+
+test("面板02.2 触屏模拟下宿主隐藏动作按钮，常态图标保留且不重复", async () => {
+  const id = "session-panel022-touch";
+  const d = 侧栏样本([{ sessionId: id, expiresAt: Date.now() + 600000 }]);
+  await 打开裸页(d);
+  await 挂载侧栏([{ id, title: "触屏对话", time: "18:05" }], { hoverId: id });
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 3000, "常态标记");
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]')", 2000, "动作按钮挂载");
+  await 发("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 }, sid);
+  await 求值("document.body.setAttribute('data-demo-touch','1'); true");
+  await 等待条件("(function(){var row=document.querySelector('[data-demo-row=\"" + id + "\"]');var btn=row.querySelector('[data-waybill-sidebar-action]');var mark=row.querySelector('[data-waybill-sidebar-mark]');var root=btn&&btn.parentElement;return !!root&&getComputedStyle(root).display==='none'&&btn.getBoundingClientRect().width===0&&mark.getBoundingClientRect().width>0;})()", 2000, "触屏隐藏动作槽并保留常态");
+  const 结果 = await 求值JSON("JSON.stringify((function(){var row=document.querySelector('[data-demo-row=\"" + id + "\"]');var btn=row.querySelector('[data-waybill-sidebar-action]');var mark=row.querySelector('[data-waybill-sidebar-mark]');return {动作可见:btn.getBoundingClientRect().width>0,常态可见:mark.getBoundingClientRect().width>0,根display:getComputedStyle(btn.parentElement).display,可见数:Array.from(row.querySelectorAll('[data-waybill-sidebar-mark],[data-waybill-sidebar-action]')).filter(function(e){var r=e.getBoundingClientRect();return r.width>0&&r.height>0;}).length};})())");
+  assert.equal(结果.动作可见, false);
+  assert.equal(结果.常态可见, true);
+  assert.equal(结果.根display, "none");
+  assert.equal(结果.可见数, 1);
+  assert.equal(d.摘要调用, 1);
+  await 求值("document.body.removeAttribute('data-demo-touch'); true");
+  assert.equal(异常们.length, 0);
+});
+
+test("面板02.2 窄栏底行顶层提示不裁剪，离开再返回不自动复现，滚动与失效及时关闭", async () => {
+  const id = "session-panel022-narrow";
+  const d = 侧栏样本([{ sessionId: id, expiresAt: Date.now() + 600000 }]);
+  await 发("Emulation.setDeviceMetricsOverride", { width: 240, height: 320, deviceScaleFactor: 1, mobile: false }, sid);
+  try {
+    await 打开裸页(d);
+    await 挂载侧栏([{ id: "session-panel022-top", title: "上排对话", time: "18:04" }, { id, title: "底行已接入", time: "18:05" }], { hoverId: id });
+    await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 3000, "底行常态标记");
+    await 等待条件("window.innerWidth === 240", 2000, "窄视口");
+    await 求值("(function(){var s=document.querySelector('.demo-sidebar'),h=document.querySelector('.demo-hover-card'),host=document.getElementById('sidebar-host');s.style.width='211px';s.style.maxWidth='211px';s.style.height='64px';s.style.padding='0';s.style.border='none';s.style.overflowX='hidden';s.style.overflowY='auto';if(h)h.style.display='none';host.style.width='211px';host.style.padding='0';return true;})()");
+    const 行盒 = await 求值JSON("JSON.stringify((function(){var r=document.querySelector('[data-demo-row=\"" + id + "\"]').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})())");
+    await 发("Input.dispatchMouseEvent", { type: "mouseMoved", x: 行盒.x, y: 行盒.y }, sid);
+    await 等待条件("(function(){var row=document.querySelector('[data-demo-row=\"" + id + "\"]');var a=row.querySelector('[data-waybill-sidebar-action]').getBoundingClientRect();var m=row.querySelector('[data-waybill-sidebar-mark]').getBoundingClientRect();return a.width>0&&m.width===0;})()", 2000, "底行悬停显示按钮");
+    const 按钮盒 = await 求值JSON("JSON.stringify((function(){var r=document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})())");
+    await 鼠标点击(按钮盒.x, 按钮盒.y);
+    await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]')", 2000, "底行提示打开");
+    const 提示 = await 求值JSON("JSON.stringify((function(){var h=document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]');if(!h)return null;var r=h.getBoundingClientRect(),cs=getComputedStyle(h);var top=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height,display:cs.display,visibility:cs.visibility,borderTopWidth:cs.borderTopWidth,popover:h.getAttribute('popover'),open:typeof h.matches==='function'&&h.matches(':popover-open'),hit:!!top&&(top===h||h.contains(top)),text:h.innerText};})())");
+    assert.ok(提示, "顶层提示存在");
+    assert.equal(提示.text, "已接入外部智能体，请谨慎手动发送指令");
+    assert.equal(提示.popover, "manual");
+    assert.equal(提示.open, true, "使用原生 popover 顶层");
+    assert.equal(提示.borderTopWidth, "0px", "原生 popover 边框已清除");
+    assert.ok(提示.display !== "none" && 提示.visibility !== "hidden" && 提示.width > 0 && 提示.height > 0, "提示真实可见");
+    assert.ok(提示.left >= 0 && 提示.right <= 240.5, "提示不超出视口左侧/右侧：" + JSON.stringify(提示));
+    assert.ok(提示.top >= 0 && 提示.bottom <= 320.5, "提示不超出视口上下：" + JSON.stringify(提示));
+    assert.equal(提示.hit, true, "提示在顶层可命中");
+    const 侧栏几何 = await 求值JSON("JSON.stringify((function(){var s=document.querySelector('.demo-sidebar');return {scrollWidth:s.scrollWidth,clientWidth:s.clientWidth};})())");
+    assert.ok(侧栏几何.scrollWidth <= 侧栏几何.clientWidth + 1, "提示不应挤出横向滚动条");
+    await 发("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 200 }, sid);
+    await 等待条件("!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]')", 2000, "离开后按钮隐藏并关闭提示");
+    assert.equal(await 求值("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]').getAttribute('aria-expanded')"), "false");
+    await 发("Input.dispatchMouseEvent", { type: "mouseMoved", x: 行盒.x, y: 行盒.y }, sid);
+    await 等待条件("(function(){var row=document.querySelector('[data-demo-row=\"" + id + "\"]');var a=row.querySelector('[data-waybill-sidebar-action]').getBoundingClientRect();var m=row.querySelector('[data-waybill-sidebar-mark]').getBoundingClientRect();return a.width>0&&m.width===0;})()", 2000, "重新悬停显示按钮");
+    await 睡(120);
+    assert.equal(await 求值("!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]')"), true, "重新悬停不自动复现旧提示");
+    assert.equal(await 求值("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]').getAttribute('aria-expanded')"), "false");
+    await 求值("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]').click(); true", { userGesture: true });
+    await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]')", 2000, "再次打开提示");
+    await 求值("window.dispatchEvent(new Event('resize')); true");
+    await 等待条件("!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]')", 2000, "窗口变化关闭提示");
+    await 求值("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]').click(); true", { userGesture: true });
+    await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]')", 2000, "再次打开等待滚动");
+    await 求值("(function(){var s=document.querySelector('.demo-sidebar');s.style.height='32px';s.scrollTop=1;return true;})()");
+    await 等待条件("!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]')", 2000, "滚动关闭提示");
+    await 求值("(function(){var s=document.querySelector('.demo-sidebar');s.style.height='64px';s.scrollTop=0;return true;})()");
+    await 发("Input.dispatchMouseEvent", { type: "mouseMoved", x: 行盒.x, y: 行盒.y }, sid);
+    await 等待条件("(function(){var row=document.querySelector('[data-demo-row=\"" + id + "\"]');var a=row.querySelector('[data-waybill-sidebar-action]').getBoundingClientRect();return a.width>0;})()", 2000, "恢复底行悬停");
+    await 求值("document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]').click(); true", { userGesture: true });
+    await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-hint]')", 2000, "打开后等待失效");
+    d.摘要项 = [];
+    await 求值("window.__harness.触发('connection/reset'); true");
+    await 等待条件("!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]') && !document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-action]') && !document.querySelector('[data-waybill-sidebar-hint]')", 3000, "失效关闭提示并释放按钮");
+    assert.equal(异常们.length, 0);
+  } finally {
+    try { await 发("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 }, sid); } catch (e) {}
+    try { await 发("Emulation.clearDeviceMetricsOverride", {}, sid); } catch (e) {}
+  }
+});
+
+test("面板02.2 同时仅一份提示：B悬停打开后键盘打开A无异常", async () => {
+  const idA = "session-panel022-multi-a", idB = "session-panel022-multi-b";
+  const d = 侧栏样本([
+    { sessionId: idA, expiresAt: Date.now() + 600000 },
+    { sessionId: idB, expiresAt: Date.now() + 600000 },
+  ]);
+  await 打开裸页(d);
+  await 挂载侧栏([
+    { id: idA, title: "A对话", time: "18:04" },
+    { id: idB, title: "B对话", time: "18:05" },
+  ], { hoverId: idB });
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + idA + "\"] [data-waybill-sidebar-action]') && !!document.querySelector('[data-demo-row=\"" + idB + "\"] [data-waybill-sidebar-action]')", 3000, "两行按钮挂载");
+  const B盒 = await 求值JSON("JSON.stringify((function(){var r=document.querySelector('[data-demo-row=\"" + idB + "\"]').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})())");
+  await 发("Input.dispatchMouseEvent", { type: "mouseMoved", x: B盒.x, y: B盒.y }, sid);
+  await 等待条件("(function(){var row=document.querySelector('[data-demo-row=\"" + idB + "\"]');var a=row.querySelector('[data-waybill-sidebar-action]').getBoundingClientRect();var m=row.querySelector('[data-waybill-sidebar-mark]').getBoundingClientRect();return a.width>0&&m.width===0;})()", 2000, "B行悬停显示按钮");
+  const B按钮盒 = await 求值JSON("JSON.stringify((function(){var r=document.querySelector('[data-demo-row=\"" + idB + "\"] [data-waybill-sidebar-action]').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})())");
+  await 鼠标点击(B按钮盒.x, B按钮盒.y);
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + idB + "\"] [data-waybill-sidebar-hint]')", 2000, "B提示打开");
+  assert.equal(await 求值("document.querySelectorAll('[data-waybill-sidebar-hint]').length"), 1);
+  assert.equal(await 求值("document.querySelector('[data-demo-row=\"" + idB + "\"] [data-waybill-sidebar-action]').getAttribute('aria-expanded')"), "true");
+  await 求值("document.documentElement.setAttribute('data-demo-keyboard','1'); document.querySelector('[data-demo-row=\"" + idA + "\"]').focus(); true");
+  await 等待条件("document.querySelector('[data-demo-row=\"" + idA + "\"] [data-waybill-sidebar-action]').getBoundingClientRect().width>0", 2000, "A行键盘聚焦显示按钮");
+  await 求值("document.querySelector('[data-demo-row=\"" + idA + "\"] [data-waybill-sidebar-action]').focus(); true");
+  await 发("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" }, sid);
+  await 发("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }, sid);
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + idA + "\"] [data-waybill-sidebar-hint]')", 2000, "A提示打开");
+  await 睡(80);
+  assert.equal(异常们.length, 0, "切换提示不应产生页面异常");
+  assert.equal(await 求值("document.querySelectorAll('[data-waybill-sidebar-hint]').length"), 1, "同时只打开一份提示");
+  assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + idB + "\"] [data-waybill-sidebar-hint]')"), false, "B旧提示关闭");
+  assert.equal(await 求值("document.querySelector('[data-demo-row=\"" + idA + "\"] [data-waybill-sidebar-action]').getAttribute('aria-expanded')"), "true");
+  assert.equal(await 求值("document.querySelector('[data-demo-row=\"" + idB + "\"] [data-waybill-sidebar-action]').getAttribute('aria-expanded')"), "false");
+  assert.equal(await 求值("document.activeElement === document.querySelector('[data-demo-row=\"" + idA + "\"] [data-waybill-sidebar-action]')"), true, "打开提示不抢焦点");
+  await 求值("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true})); true");
+  await 等待条件("document.querySelectorAll('[data-waybill-sidebar-hint]').length===0", 2000, "Esc关闭提示");
+  await 求值("document.documentElement.removeAttribute('data-demo-keyboard'); document.activeElement && document.activeElement.blur(); true");
+  await 发("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 }, sid);
   assert.equal(异常们.length, 0);
 });
 
