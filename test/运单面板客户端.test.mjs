@@ -4960,6 +4960,166 @@ test("D6.2 审批与解绑触发侧栏摘要刷新，撤权后移除旧标记", 
   assert.equal(d.摘要调用, 3, "解绑成功后刷新一次摘要");
 });
 
+test("面板02.1 公开批准和解绑立即刷新共享摘要，已绑定裸页重载不依赖设置页", async () => {
+  const id = "session-public-panel021-0001";
+  const d = 直选样本();
+  const 设置 = { bindingUntil: null, timeoutMinutes: null, actions: ["dispatch", "status", "reply"] };
+  const 共同 = { ...设置, title: "临时测试", sessionShort: "babe1234", timeoutMinutes: 17,
+    targetAvailable: true, program: "codex", clientId: crypto.randomUUID() };
+  const pending = { ...共同, deadline: Date.now() + 240000, hasApplication: true, threadShort: "55555555",
+    comparison: "000123", publicView: crypto.randomUUID(), publicAction: crypto.randomUUID() };
+  const bound = { ...共同, callCount: 0, publicView: crypto.randomUUID(), publicAction: crypto.randomUUID() };
+  d.表 = { ok: true, bound: [], pending: [pending] };
+  安装侧栏摘要(d, []);
+  let 首次摘要 = true;
+  d.摘要处理 = dd => {
+    if (首次摘要) {
+      首次摘要 = false;
+      return [405, { error: { code: "method_not_allowed", message: "只支持 POST" } }];
+    }
+    return 侧栏响应(dd);
+  };
+  d.sessions = (op, body) => {
+    if (op !== "decide") return [409, {}];
+    if (body.actionId === pending.publicAction && body.decision === "approve") {
+      d.表.pending = [];
+      d.表.bound = [bound];
+      d.摘要项 = [{ sessionId: id, expiresAt: Date.now() + 600000 }];
+      return [200, { ok: true, status: "approved" }];
+    }
+    if (body.actionId === bound.publicAction && body.decision === "revoke") {
+      d.表.bound = [];
+      d.摘要项 = [];
+      return [200, { ok: true, status: "revoked" }];
+    }
+    return [409, {}];
+  };
+  await 打开页({ 动态: d, 条目们: [] });
+  await 等待条件("document.querySelector('tr[data-binding-status=pending] button.wb-title-btn')", 4000, "待批准行");
+  await 挂载侧栏([{ id, title: "临时测试", time: "18:05" }], { withApp: true, hoverId: id });
+  for (let i = 0; i < 100 && d.摘要调用 < 1; i++) await 睡(10);
+  assert.equal(d.摘要调用, 1, "未批准前先读取共享摘要");
+  assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')"), false);
+  const 批准前 = d.摘要调用;
+  await 点首个待绑定标题();
+  await 点按钮("批准绑定");
+  await 等待条件("document.querySelector('dialog[open]')?.innerText.includes('确认批准绑定')", 3000, "批准确认页");
+  await 点按钮("确认批准");
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 1500, "公开批准后侧栏立即显示");
+  assert.ok(d.摘要调用 > 批准前, "公开批准应主动刷新共享摘要");
+  await 等待条件("!!document.querySelector('tr[data-binding-status=bound] button.wb-title-btn')", 4000, "已绑定行");
+  await 求值("document.querySelector('tr[data-binding-status=bound] button.wb-title-btn').click()", { userGesture: true });
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 3000, "绑定详情");
+  await 点按钮("解除绑定");
+  await 等待条件("!!window.__h.找弹窗('确认解除绑定')", 3000, "解绑确认页");
+  const 解绑前 = d.摘要调用;
+  await 点按钮("确认解绑");
+  await 等待条件("!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 1500, "公开解绑后侧栏立即移除");
+  for (let i = 0; i < 100 && d.摘要调用 <= 解绑前; i++) await 睡(10);
+  assert.ok(d.摘要调用 > 解绑前, "公开解绑应主动刷新共享摘要");
+
+  const id2 = "session-public-panel021-0002", 未绑定 = "session-public-panel021-0003";
+  d.摘要项 = [{ sessionId: id2, expiresAt: Date.now() + 600000 }];
+  d.摘要调用 = 0;
+  d.摘要处理 = null;
+  await 打开裸页(d);
+  await 挂载侧栏([{ id: id2, title: "已绑定对话", time: "18:05" }, { id: 未绑定, title: "未绑定对话", time: "18:04" }], { hoverId: id2 });
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + id2 + "\"] [data-waybill-sidebar-mark]')", 3000, "裸页重载显示已绑定标记");
+  assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + 未绑定 + "\"] [data-waybill-sidebar-mark]')"), false);
+  assert.equal(d.摘要调用, 1, "重载无需设置页或手动刷新");
+  assert.equal(异常们.length, 0);
+});
+
+test("面板02.1 摘要首次405后公开批准：无订阅卸载侧栏仍记住能力变化，重挂再修复", async () => {
+  const id = "session-public-panel021-nosub";
+  const d = 直选样本();
+  const 设置 = { bindingUntil: null, timeoutMinutes: null, actions: ["dispatch", "status", "reply"] };
+  const 共同 = { ...设置, title: "临时测试", sessionShort: "babe1234", timeoutMinutes: 17,
+    targetAvailable: true, program: "codex", clientId: crypto.randomUUID() };
+  const pending = { ...共同, deadline: Date.now() + 240000, hasApplication: true, threadShort: "55555555",
+    comparison: "000123", publicView: crypto.randomUUID(), publicAction: crypto.randomUUID() };
+  const bound = { ...共同, callCount: 0, publicView: crypto.randomUUID(), publicAction: crypto.randomUUID() };
+  d.表 = { ok: true, bound: [], pending: [pending] };
+  安装侧栏摘要(d, []);
+  d.摘要处理 = () => [405, { error: { code: "method_not_allowed", message: "只支持 POST" } }];
+  d.sessions = (op, body) => {
+    if (op !== "decide") return [409, {}];
+    if (body.actionId !== pending.publicAction || body.decision !== "approve") return [409, {}];
+    d.表.pending = [];
+    d.表.bound = [bound];
+    d.摘要项 = [{ sessionId: id, expiresAt: Date.now() + 600000 }];
+    return [200, { ok: true, status: "approved" }];
+  };
+  await 打开页({ 动态: d, 条目们: [] });
+  await 等待条件("document.querySelector('tr[data-binding-status=pending] button.wb-title-btn')", 4000, "待批准行");
+  await 挂载侧栏([{ id, title: "临时测试", time: "18:05" }], { withApp: true, hoverId: id });
+  for (let i = 0; i < 100 && d.摘要调用 < 1; i++) await 睡(10);
+  assert.equal(d.摘要调用, 1, "初始摘要按 405 判定不支持");
+  assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')"), false);
+  await 求值("window.__harness.卸载侧栏(); true");
+  await 等待条件("!document.querySelector('.demo-sidebar')", 2000, "侧栏全部行卸载");
+  assert.ok(await 求值("!!document.querySelector('.wb-root')"), "保持设置页");
+  d.摘要处理 = null;
+  await 点首个待绑定标题();
+  await 点按钮("批准绑定");
+  await 等待条件("document.querySelector('dialog[open]')?.innerText.includes('确认批准绑定')", 3000, "批准确认页");
+  await 点按钮("确认批准");
+  await 等待条件("!!document.querySelector('tr[data-binding-status=bound] button.wb-title-btn')", 4000, "已绑定行");
+  assert.equal(d.摘要调用, 1, "无订阅时只记住能力变化，不提前请求摘要");
+  await 挂载侧栏([{ id, title: "临时测试", time: "18:05" }], { withApp: true, hoverId: id });
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 2500, "重挂侧栏后恢复共享刷新");
+  assert.equal(d.摘要调用, 2, "重挂后共享刷新一次");
+  assert.equal(异常们.length, 0);
+});
+
+test("面板02.1 摘要慢刷新保留另一行到期钟，A批准期间B到期即消失", async () => {
+  const idA = "session-slow-refresh-a", idB = "session-slow-refresh-b";
+  const d = 直选样本();
+  const 设置 = { bindingUntil: null, timeoutMinutes: null, actions: ["dispatch", "status", "reply"] };
+  const 共同 = { ...设置, title: "慢刷新A", sessionShort: "slow0001", timeoutMinutes: 17,
+    targetAvailable: true, program: "codex", clientId: crypto.randomUUID() };
+  const pending = { ...共同, deadline: Date.now() + 240000, hasApplication: true, threadShort: "55555555",
+    comparison: "000123", publicView: crypto.randomUUID(), publicAction: crypto.randomUUID() };
+  const bound = { ...共同, callCount: 0, publicView: crypto.randomUUID(), publicAction: crypto.randomUUID() };
+  let B到期 = 0;
+  d.表 = { ok: true, bound: [], pending: [pending] };
+  安装侧栏摘要(d, []);
+  d.sessions = (op, body) => {
+    if (op !== "decide") return [409, {}];
+    if (body.actionId !== pending.publicAction || body.decision !== "approve") return [409, {}];
+    d.表.pending = [];
+    d.表.bound = [bound];
+    d.摘要项 = [{ sessionId: idA, expiresAt: Date.now() + 600000 }, { sessionId: idB, expiresAt: B到期 }];
+    return [200, { ok: true, status: "approved" }];
+  };
+  await 打开页({ 动态: d, 条目们: [] });
+  await 等待条件("document.querySelector('tr[data-binding-status=pending] button.wb-title-btn')", 4000, "待批准行");
+  await 点首个待绑定标题();
+  await 点按钮("批准绑定");
+  await 等待条件("document.querySelector('dialog[open]')?.innerText.includes('确认批准绑定')", 3000, "批准确认页");
+  B到期 = Date.now() + 850;
+  d.摘要项 = [{ sessionId: idB, expiresAt: B到期 }];
+  await 挂载侧栏([{ id: idA, title: "慢刷新A", time: "18:05" }, { id: idB, title: "已绑定B", time: "18:04" }], { withApp: true, hoverId: idB });
+  for (let i = 0; i < 100 && d.摘要调用 < 1; i++) await 睡(10);
+  assert.equal(d.摘要调用, 1, "初始摘要立即返回");
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + idB + "\"] [data-waybill-sidebar-mark]')", 1500, "B初始已接入");
+  assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + idA + "\"] [data-waybill-sidebar-mark]')"), false);
+  d.摘要处理 = dd => {
+    const 响应 = 侧栏响应(dd);
+    return [响应[0], 响应[1], 2450];
+  };
+  await 点按钮("确认批准");
+  for (let i = 0; i < 100 && d.摘要调用 < 2; i++) await 睡(10);
+  assert.equal(d.摘要调用, 2, "批准应发起共享刷新");
+  const 刷新开始 = Date.now();
+  const 等待 = 1150 - (Date.now() - 刷新开始);
+  if (等待 > 0) await 睡(等待);
+  assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + idB + "\"] [data-waybill-sidebar-mark]')"), false, "慢刷新期间B到期应从侧栏移除");
+  assert.equal(d.摘要调用, 2, "慢刷新此时应仍在途");
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + idA + "\"] [data-waybill-sidebar-mark]')", 3500, "慢刷新返回后A显示");
+  assert.equal(异常们.length, 0);
+});
+
 test("D6.2 侧栏摘要过期、隐藏恢复、失权与宿主切换清除并重新核实", async () => {
   {
     const id = "session-expire-0001";

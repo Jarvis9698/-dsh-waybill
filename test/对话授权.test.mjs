@@ -14,7 +14,7 @@ const 拒绝 = { state: "unavailable" };
 const 编码 = s => Buffer.from(s).toString("base64url");
 const 解码 = r => new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(r.body, "base64url"));
 
-async function 环境(t) {
+async function 环境(t, 额外 = {}) {
   const 根 = realpathSync.native(mkdtempSync(join(tmpdir(), "wb-session-auth-")));
   let 端;
   t.after(async () => {
@@ -71,6 +71,7 @@ async function 环境(t) {
       },
       复核: x => 证明.get(x.executionId), 复核领取: x => 证明.has(x.executionId),
     },
+    ...额外,
   });
   function 客户端() {
     let credential;
@@ -214,4 +215,48 @@ test("RC6 按原任务读中文答复，UTF-8 边界与 64 KiB 上限，读取�
   }
   assert.ok(offset <= 65536 && offset > 65532 && 文本.startsWith(全文));
   assert.deepEqual(轨迹.map(x => x.正文), ["一", "二", "无正文"]);
+});
+
+test("面板02.1 侧栏摘要等待公开身份恢复后再返回，不把恢复中误当空摘要", async t => {
+  const 恢复 = Promise.withResolvers();
+  let 已恢复 = false, 列出次数 = 0;
+  const 公开 = {
+    恢复完成: 恢复.promise,
+    列出() {
+      列出次数 += 1;
+      if (!已恢复) return null;
+      return [{ status: "approved", sessionId: "session-side-restore", bindingId: "binding-side-restore",
+        policyRevision: 4, bindingUntil: null }];
+    },
+    关系有效() { return true; },
+  };
+  const { m, owner } = await 环境(t, { 公开接入: () => 公开 });
+  const 截止 = Date.now() + 60000;
+  const 待 = m.接入标记(owner, 截止);
+  assert.equal(typeof 待?.then, "function", "身份恢复未完成时应等待，而不是提前返回空摘要");
+  assert.equal(列出次数, 0, "恢复完成前不得读取公开绑定");
+  已恢复 = true;
+  恢复.resolve();
+  const 项 = await 待;
+  assert.equal(项.length, 1);
+  assert.equal(项[0].sessionId, "session-side-restore");
+  assert.equal(项[0].bindingId, "binding-side-restore");
+  assert.equal(项[0].revision, 4);
+  assert.equal(项[0].expiresAt, 截止);
+});
+
+test("面板02.1 侧栏摘要等待恢复拒绝时返回不可用，不继续读取公开绑定", async t => {
+  const 恢复 = Promise.withResolvers();
+  let 列出次数 = 0;
+  const 公开 = {
+    恢复完成: 恢复.promise,
+    列出() { 列出次数 += 1; return [{ status: "approved", sessionId: "session-should-not-read", bindingId: "b", policyRevision: 1, bindingUntil: null }]; },
+    关系有效() { return true; },
+  };
+  const { m, owner } = await 环境(t, { 公开接入: () => 公开 });
+  const 待 = m.接入标记(owner, Date.now() + 60000);
+  assert.equal(typeof 待?.then, "function");
+  恢复.reject(new Error("身份恢复失败"));
+  assert.equal(await 待, null);
+  assert.equal(列出次数, 0, "恢复拒绝后不得继续读取公开绑定");
 });
