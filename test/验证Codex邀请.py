@@ -101,6 +101,9 @@ class 固定响应(BaseHTTPRequestHandler):
         s.count += 1
         i = s.count
         if s.invite is None:
+            if hasattr(s, "握手可见性"):
+                s.握手可见性.append(any(x.get("name") == "mcp__waybill" and "waybill_check" in str(x)
+                                        for x in body["tools"]))
             item = dict(type="message", role="assistant", id="summary",
                         content=[dict(type="output_text", text="Fixture summary")])
         elif s.call_id is None:

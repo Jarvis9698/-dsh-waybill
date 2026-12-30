@@ -147,27 +147,45 @@ def 验证(codex, node, tmp, 前版=None, 同代=None):
                 install()
             else:
                 with 服务(codex, work, env) as live:
-                    old = live("thread/start", dict(cwd=str(work), modelProvider="local-fixture", sandbox="read-only",
-                                                     approvalPolicy="never"))["thread"]["id"]
+                    def 新对话():
+                        return live("thread/start", dict(cwd=str(work), modelProvider="local-fixture", sandbox="read-only",
+                                                        approvalPolicy="never"))["thread"]["id"]
+                    old = 新对话()
+                    model.count = 0
+                    def 模型可见(tid):
+                        # 在固定响应端观察本轮实际收到的工具。只观察，不发出工具调用。
+                        model.握手可见性 = []
+                        model.invite = None
+                        live("turn/start", dict(threadId=tid, input=[dict(type="text", text="Inspect tool visibility only")]))
+                        要求(len(model.握手可见性) == 1, "未能核对模型本轮的工具列表")
+                        return model.握手可见性[0]
                     def 已发现():
                         items = live("mcpServerStatus/list", dict(threadId=old))["data"]
                         return any(s["name"] == "waybill" and "waybill_check" in s["tools"] for s in items)
-                    要求(not 已发现(), "空环境已有客户端")
+                    要求(not 已发现() and not 模型可见(old), "空环境已有客户端")
                     install()
                     listed = 已发现()
-                    def 试用():
-                        return live("mcpServer/tool/call", dict(threadId=old, server="waybill", tool="waybill_check", arguments={}))
-                    refreshed = False
+                    visible = 模型可见(old)
+                    def 试用(tid):
+                        return live("mcpServer/tool/call", dict(threadId=tid, server="waybill", tool="waybill_check", arguments={}))
                     try:
-                        reply = 试用()
+                        reply = 试用(old)
                     except RuntimeError as exc:
                         if str(exc) != "宿主拒绝 mcpServer/tool/call":
                             raise
+                        reply = None
+                    if reply is not None:
+                        要求(json.loads(reply["content"][0]["text"]) == 首次握手, "旧对话调用已返回，但握手失败")
+                    new = 新对话()
+                    要求(new != old and 模型可见(new) and json.loads(试用(new)["content"][0]["text"]) == 首次握手,
+                       "安装后新建对话未能在同一进程直接使用工具")
+                    after_new = 模型可见(old)
+                    refreshed = reply is None or not after_new
+                    if refreshed:
                         # 仅限未绑定的只读清单。业务调用不能用刷新后重试替代原号核对。
                         live("config/mcpServer/reload", {})
-                        refreshed = True
-                        要求(已发现(), "已启动的 Codex 未识别工具")
-                        reply = 试用()
+                        要求(已发现() and 模型可见(old), "刷新后原对话仍未向模型提供工具")
+                        reply = 试用(old)
                     要求(json.loads(reply["content"][0]["text"]) == 首次握手,
                        "安装前已打开的对话无法调用新入口")
                     # 不使用邀请、不枚举绑定。要用已打开的原对话真实走一轮工具调用，不能只查工具列表。
@@ -182,7 +200,8 @@ def 验证(codex, node, tmp, 前版=None, 同代=None):
                     with closing(sqlite3.connect((root / "requests.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
                         for table in ("profiles", "requests", "tasks"):
                             要求(db.execute("SELECT count(*) FROM " + table).fetchone() == (0,), "握手不应创建档案或申请")
-                    print("通过：已打开的对话，自动列出", listed, "调用前需要刷新", refreshed, flush=True)
+                    print("通过：旧对话状态列表", listed, "模型可见", visible, "同进程新对话可用，返回旧对话可见",
+                          after_new, "刷新过隔离进程", refreshed, flush=True)
             要求((root / "config.before").read_bytes() == before and path.read_bytes().startswith(before), "未保留配置")
             if 页面:
                 # 仅接收页面内存剪贴板的全文，宿主不得另外提供邀请号或替换指令。

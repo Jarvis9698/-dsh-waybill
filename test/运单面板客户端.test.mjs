@@ -854,6 +854,12 @@ async function 页面申请(宿主, env, 同代) {
     await 等待条件("document.body.innerText.includes('接入配置已写入') && document.querySelector('.wb-empty .wb-primary:enabled')", 18000, "确认后完成配置");
     assert.equal(await 求值("window.请求记录.filter(x=>x==='sessions/install').length"), 2);
     assert.match(await 页面文本(), /本机入口握手通过/);
+    if (!同代) {
+      assert.match(await 页面文本(), /安装前打开的对话可能未加载工具/);
+      await 点按钮("复制握手指令", "document.querySelector('.wb-empty')");
+      await 等待条件("document.body.innerText.includes('已复制，请发给打算绑定的 Codex 对话')");
+      assert.equal(await 读剪贴板(), 工具握手文案);
+    }
     await 点按钮("使用说明");
     await 等待条件("!!window.__h.找弹窗('使用说明')");
     const 核对入口 = 同代 ? "检查并修复 Codex 接入" : "检查 Codex 接入";
@@ -3550,7 +3556,36 @@ test("C15 剪贴板异步写入挂起期间失权：不尝试备用复制、不�
 });
 
 
-const 工具握手文案 = "请仅调用一次已配置的 Waybill 工具 waybill_check，使用空参数。工具不可用或检查失败就停止。只报告检查结果，不读取对话、不申请绑定、不派单、不修改配置。";
+const 工具握手文案 = "请只用本对话的 waybill_check，空参数调用一次。工具缺失就报告“本对话未加载，未发起握手”。仅 status=ok、protocol=2 且 sourceAvailable=true 时报告“本对话握手成功”，否则说明失败或来源未确认。不要另开进程代测、读对话、改配置、申请绑定或派单。";
+test("接入01 首次握手与说明页同文，窄屏可复制，打开选择后不补写剪贴板", async t => {
+  const d = 直选样本();
+  d.表.invitationMode = "public";
+  await 打开页({ 动态: d, 条目们: [] });
+  t.after(() => 发("Emulation.clearDeviceMetricsOverride", {}, sid));
+  await 发("Emulation.setDeviceMetricsOverride", { width: 360, height: 820, deviceScaleFactor: 1, mobile: false }, sid);
+  await 等待条件("document.querySelector('.wb-empty .wb-first button:enabled')");
+  await 安装模拟剪贴板();
+  await 点按钮("复制握手指令");
+  await 等待条件("window.__clip.writes.length===1");
+  assert.equal(await 求值("window.__clip.writes[0]"), 工具握手文案);
+  await 求值("window.__clip.rejects[0](new Error('denied'));true");
+  await 等待条件("document.body.innerText.includes('复制失败，请从')");
+  assert.ok(await 求值("document.querySelector('.wb-first').scrollWidth<=document.querySelector('.wb-first').clientWidth+1"));
+  await 打开使用说明();
+  const guide = "window.__h.找弹窗('使用说明')";
+  assert.equal(await 求值(guide + ".querySelector('textarea').value"), 工具握手文案);
+  assert.match(await 求值(guide + ".textContent"), /不能代替原对话/);
+  await 点按钮("返回列表", guide);
+  await 点按钮("复制握手指令");
+  await 等待条件("window.__clip.writes.length===2");
+  assert.deepEqual(d.请求(), []);
+  await 点按钮("＋ 新增绑定");
+  await 等待条件("!!window.__h.找弹窗('选择 DSH 对话')");
+  await 求值("window.__clip.rejects[1](new Error('late'));true");
+  await 睡(100);
+  assert.equal(await 求值("window.__clip.execs.length"), 1);
+  assert.deepEqual(d.请求(), [["sessions/list", {}]]);
+});
 test("C24 使用说明同步可选拆单技巧，离线只复制当前工具指令", async () => {
   const 预期握手 = 公开握手文案;
   const 关键词们 = [
