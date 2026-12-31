@@ -4828,6 +4828,19 @@ function 安装侧栏摘要(d, 项们 = []) {
   return d;
 }
 
+function 公开绑定样本(项们) {
+  const d = 直选样本();
+  const 设置 = { bindingUntil: null, timeoutMinutes: null, actions: ["dispatch", "status", "reply"] };
+  d.表 = { ok: true, bound: [], pending: [] };
+  const 绑定们 = 项们.map(项 => ({
+    ...设置, title: 项.title, sessionShort: 项.sessionShort, timeoutMinutes: 17,
+    targetAvailable: true, program: "codex", clientId: crypto.randomUUID(), callCount: 0,
+    publicView: crypto.randomUUID(), publicAction: crypto.randomUUID(),
+  }));
+  d.表.bound = 绑定们;
+  const 摘要项 = 项们.map(项 => ({ sessionId: 项.sessionId, expiresAt: Date.now() + 600000 }));
+  return { d, 绑定们, 摘要项 };
+}
 async function 打开裸页(d) {
   重置状态({ 动态: d });
   异常们 = [];
@@ -5089,6 +5102,354 @@ test("面板02.1 摘要首次405后公开批准：无订阅卸载侧栏仍记住
   await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 2500, "重挂侧栏后恢复共享刷新");
   assert.equal(d.摘要调用, 2, "重挂后共享刷新一次");
   assert.equal(异常们.length, 0);
+});
+
+test("面板02.1 首摘要405后批准回执丢失：隐藏恢复和设置重开都补读摘要且不重批", async () => {
+  for (const 场景 of ["hidden", "unmount"]) {
+    const id = "session-panel021-lost-" + 场景;
+    const d = 直选样本();
+    const 设置 = { bindingUntil: null, timeoutMinutes: 17, actions: ["dispatch", "status", "reply"] };
+    const 共同 = { ...设置, title: "临时测试", sessionShort: "babe1234",
+      targetAvailable: true, program: "codex", clientId: crypto.randomUUID() };
+    const pending = { ...共同, deadline: Date.now() + 240000, hasApplication: true, threadShort: "55555555",
+      comparison: "000123", publicView: crypto.randomUUID(), publicAction: crypto.randomUUID() };
+    const bound = { ...共同, callCount: 0, publicView: crypto.randomUUID(), publicAction: crypto.randomUUID() };
+    d.表 = { ok: true, bound: [], pending: [pending] };
+    安装侧栏摘要(d, []);
+    let 首次摘要 = true, 决定次数 = 0;
+    d.摘要处理 = dd => {
+      if (首次摘要) {
+        首次摘要 = false;
+        return [405, { error: { code: "method_not_allowed", message: "只支持 POST" } }];
+      }
+      return 侧栏响应(dd);
+    };
+    d.sessions = (op, body) => {
+      if (op !== "decide") return [409, {}];
+      if (body.actionId !== pending.publicAction || body.decision !== "approve") return [409, {}];
+      决定次数 += 1;
+      d.表.pending = [];
+      d.表.bound = [bound];
+      d.摘要项 = [{ sessionId: id, expiresAt: Date.now() + 600000 }];
+      return [200, { ok: true, status: "approved" }, 1200];
+    };
+    await 打开页({ 动态: d, 条目们: [] });
+    await 等待条件("document.querySelector('tr[data-binding-status=pending] button.wb-title-btn')", 4000, "待批准行");
+    await 挂载侧栏([{ id, title: "临时测试", time: "18:05" }], { withApp: true, hoverId: id });
+    for (let i = 0; i < 100 && d.摘要调用 < 1; i++) await 睡(10);
+    assert.equal(d.摘要调用, 1, 场景 + " 首次摘要405");
+    await 点首个待绑定标题();
+    await 点按钮("批准绑定");
+    await 等待条件("document.querySelector('dialog[open]')?.innerText.includes('确认批准绑定')", 3000, "批准确认页");
+    await 点按钮("确认批准");
+    for (let i = 0; i < 100 && 决定次数 < 1; i++) await 睡(5);
+    assert.equal(决定次数, 1, 场景 + " 服务已收到一次批准请求");
+    if (场景 === "hidden") {
+      await 求值("Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});document.dispatchEvent(new Event('visibilitychange')); true");
+      await 睡(300);
+      assert.equal(决定次数, 1, "隐藏不得重发批准");
+      assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')"), false, "回执未到时不得凭总览显示链条");
+      await 求值("delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange')); true");
+    } else {
+      await 求值("window.__harness.卸载(); true");
+      await 等待条件("document.querySelector('.wb-root') === null", 3000, "设置组件卸载");
+      await 睡(150);
+      assert.equal(决定次数, 1, "卸载不得重发批准");
+      assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')"), false, "回执未到时不得凭总览显示链条");
+      await 求值("window.__harness.挂载(); true");
+    }
+    await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 4000, 场景 + " 恢复后显示链条");
+    assert.equal(决定次数, 1, 场景 + " 批准只提交一次");
+    await 睡(180);
+    assert.equal(d.摘要调用, 2, 场景 + " 同一变化只补读一次有效摘要");
+    assert.equal(异常们.length, 0);
+  }
+});
+
+test("面板02.1 已有绑定首摘要404补读，覆盖总览已知先后顺序", async () => {
+  {
+    const id = "session-panel021-existing404";
+    const d = 直选样本();
+    const 设置 = { bindingUntil: null, timeoutMinutes: 17, actions: ["dispatch", "status", "reply"] };
+    const bound = { ...设置, title: "已绑定对话", sessionShort: "exis0001", callCount: 0,
+      targetAvailable: true, program: "codex", clientId: crypto.randomUUID(),
+      publicView: crypto.randomUUID(), publicAction: crypto.randomUUID() };
+    d.表 = { ok: true, bound: [bound], pending: [] };
+    安装侧栏摘要(d, [{ sessionId: id, expiresAt: Date.now() + 600000 }]);
+    let 首次摘要 = true;
+    d.摘要处理 = dd => {
+      if (首次摘要) {
+        首次摘要 = false;
+        return [404, { error: { code: "not_found", message: "接口不存在" } }, 120];
+      }
+      return 侧栏响应(dd);
+    };
+    await 打开页({ 动态: d, 条目们: [] });
+    await 等待条件("document.querySelector('tr[data-binding-status=bound] button.wb-title-btn')", 4000, "总览已知绑定");
+    await 挂载侧栏([{ id, title: "已绑定对话", time: "18:05" }], { hoverId: id });
+    for (let i = 0; i < 100 && d.摘要调用 < 1; i++) await 睡(10);
+    assert.equal(d.摘要调用, 1);
+    assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')"), false, "总览已知不等于有效摘要，不能凭短号画标");
+    await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 4000, "总览已知后收到404仍能补读");
+    assert.equal(d.摘要调用, 2);
+    assert.equal(异常们.length, 0);
+  }
+  {
+    const id = "session-panel021-mailerror";
+    const d = 直选样本();
+    d.表 = { ok: true, bound: [], pending: [] };
+    安装侧栏摘要(d, [{ sessionId: id, expiresAt: Date.now() + 600000 }]);
+    let 首次摘要 = true;
+    d.摘要处理 = dd => {
+      if (首次摘要) {
+        首次摘要 = false;
+        return [404, { error: { code: "not_found" } }];
+      }
+      return 侧栏响应(dd);
+    };
+    await 打开裸页(d);
+    await 挂载侧栏([{ id, title: "先错误后总览" }], { hoverId: id });
+    for (let i = 0; i < 100 && d.摘要调用 < 1; i++) await 睡(10);
+    assert.equal(d.摘要调用, 1);
+    assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')"), false);
+    await 求值("window.__harness.挂载(); true");
+    await 等待条件("!!document.querySelector('.wb-root')", 3000, "设置组件挂载");
+    await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 4000, "总览已知后补读摘要");
+    assert.equal(d.摘要调用, 2);
+    assert.equal(异常们.length, 0);
+  }
+});
+
+test("面板02.1 从未开设置时宿主临时路由404有界恢复，旧入口保持静默", async () => {
+  for (const 错误体 of [{ error: { code: "route_not_ready" } }, {}]) {
+    const id = "session-panel021-temp404-" + Object.keys(错误体).length;
+    const d = 侧栏样本([{ sessionId: id, expiresAt: Date.now() + 600000 }]);
+    let 首次摘要 = true;
+    d.摘要处理 = dd => {
+      if (首次摘要) {
+        首次摘要 = false;
+        return [404, 错误体];
+      }
+      return 侧栏响应(dd);
+    };
+    await 打开裸页(d);
+    await 挂载侧栏([{ id, title: "宿主临时路由" }], { hoverId: id });
+    await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 3000, "临时路由404后补读");
+    assert.equal(d.摘要调用, 2, "首次宿主404后只做一次有界恢复");
+    assert.equal(await 求值("!!document.querySelector('.wb-root')"), false, "未开设置也能恢复");
+    assert.equal(异常们.length, 0);
+  }
+});
+
+test("面板02.1 普通模式使用说明同步工作区筛选和降级说明", async () => {
+  const d = 直选样本();
+  d.表 = { ok: true, bound: [], pending: [] };
+  d.表.invitationMode = "public";
+  d.表.installId = crypto.randomUUID();
+  await 打开页({ 动态: d, 条目们: [] });
+  await 等待条件("Array.from(document.querySelectorAll('button')).some(function (b) { return b.textContent.trim() === '使用说明'; })", 4000, "使用说明入口");
+  await 点按钮("使用说明", "document.querySelector('.wb-root')");
+  await 等待条件("!!window.__h.找弹窗('使用说明')", 3000, "使用说明弹窗");
+  const 文本 = await 求值("window.__h.找弹窗('使用说明').innerText");
+  assert.ok(文本.includes("按工作区、标题或短号筛选"), "普通模式说明同步工作区筛选");
+  assert.ok(文本.includes("工作区资料暂不可用时仍可按标题或短号选择"), "保留资料不可用降级说明");
+  assert.equal(异常们.length, 0);
+});
+
+test("面板02.1 首摘要200后批准回执延迟且设置不再打开：共享源延迟收尾并恢复轮询", async () => {
+  const id = "session-panel021-delay200";
+  const d = 直选样本();
+  const 设置 = { bindingUntil: null, timeoutMinutes: 17, actions: ["dispatch", "status", "reply"] };
+  const 共同 = { ...设置, title: "临时测试", sessionShort: "babe1234", targetAvailable: true, program: "codex", clientId: crypto.randomUUID() };
+  const pending = { ...共同, deadline: Date.now() + 240000, hasApplication: true, threadShort: "55555555", comparison: "000123",
+    publicView: crypto.randomUUID(), publicAction: crypto.randomUUID() };
+  const bound = { ...共同, callCount: 0, publicView: crypto.randomUUID(), publicAction: crypto.randomUUID() };
+  d.表 = { ok: true, bound: [], pending: [pending] };
+  安装侧栏摘要(d, []);
+  let 决定次数 = 0;
+  d.sessions = (op, body) => {
+    if (op !== "decide" || body.actionId !== pending.publicAction || body.decision !== "approve") return [409, {}];
+    决定次数 += 1;
+    d.表.pending = [];
+    d.表.bound = [bound];
+    d.摘要项 = [{ sessionId: id, expiresAt: Date.now() + 600000 }];
+    return [200, { ok: true, status: "approved" }, 1200];
+  };
+  await 打开页({ 动态: d, 条目们: [] });
+  await 等待条件("document.querySelector('tr[data-binding-status=pending] button.wb-title-btn')", 4000, "待批准行");
+  await 挂载侧栏([{ id, title: "临时测试", time: "18:05" }], { withApp: true, hoverId: id });
+  for (let i = 0; i < 100 && d.摘要调用 < 1; i++) await 睡(10);
+  assert.equal(d.摘要调用, 1, "首次摘要200");
+  assert.equal(await 求值("!!document.querySelector('[data-waybill-sidebar-mark]')"), false);
+  await 点首个待绑定标题();
+  await 点按钮("批准绑定");
+  await 等待条件("document.querySelector('dialog[open]')?.innerText.includes('确认批准绑定')", 3000, "批准确认页");
+  await 点按钮("确认批准");
+  for (let i = 0; i < 100 && 决定次数 < 1; i++) await 睡(5);
+  assert.equal(决定次数, 1);
+  await 求值("window.__harness.卸载(); true");
+  await 等待条件("document.querySelector('.wb-root') === null", 3000, "设置卸载且不再打开");
+  assert.equal(决定次数, 1, "卸载不得重发批准");
+  assert.equal(await 求值("!!document.querySelector('[data-waybill-sidebar-mark]')"), false, "回执未到不得凭总览画标");
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 5000, "共享源延迟收尾显示链条");
+  assert.equal(决定次数, 1);
+  await 睡(150);
+  assert.equal(d.摘要调用, 2, "设置关闭后共享源主动补读一次");
+  for (let i = 0; i < 700 && d.摘要调用 < 3; i++) await 睡(10);
+  assert.equal(d.摘要调用, 3, "延迟收尾后恢复普通轮询");
+  assert.equal(异常们.length, 0);
+});
+
+test("面板02.1 解绑A后直接关闭设置：共享源延迟收尾恢复B且不重复解绑", async () => {
+  const idA = "session-panel021-unlink-a", idB = "session-panel021-unlink-b";
+  const { d, 绑定们, 摘要项 } = 公开绑定样本([
+    { sessionId: idA, title: "公开绑定A", sessionShort: "bind0001" },
+    { sessionId: idB, title: "公开绑定B", sessionShort: "bind0002" },
+  ]);
+  安装侧栏摘要(d, 摘要项);
+  let 撤销次数 = 0;
+  d.sessions = (op, body) => {
+    if (op !== "decide" || body.actionId !== 绑定们[0].publicAction || body.decision !== "revoke") return [409, {}];
+    撤销次数 += 1;
+    d.表.bound = [绑定们[1]];
+    d.摘要项 = [摘要项[1]];
+    return [200, { ok: true, status: "revoked" }, 1400];
+  };
+  await 打开页({ 动态: d, 条目们: [] });
+  await 等待条件("document.querySelectorAll('tr[data-binding-status=bound] button.wb-title-btn').length === 2", 4000, "两条已绑定");
+  await 挂载侧栏([{ id: idA, title: "公开绑定A", time: "18:05" }, { id: idB, title: "公开绑定B", time: "18:04" }], { withApp: true, hoverId: idB });
+  await 等待条件("document.querySelectorAll('[data-waybill-sidebar-mark]').length === 2", 4000, "两条初始链条");
+  assert.equal(d.摘要调用, 1);
+  const 点A = await 求值("(function(){var rows=Array.from(document.querySelectorAll('tr[data-binding-status=bound]'));var tr=rows.find(function(r){return r.innerText.includes('公开绑定A');});var b=tr&&tr.querySelector('button.wb-title-btn');if(!b)return false;b.click();return true;})()", { userGesture: true });
+  assert.equal(点A, true);
+  await 等待条件("!!window.__h.找弹窗('绑定详情')", 3000, "绑定详情");
+  await 点按钮("解除绑定", "window.__h.找弹窗('绑定详情')");
+  await 等待条件("!!window.__h.找弹窗('确认解除绑定')", 3000, "确认解除绑定");
+  await 点按钮("确认解绑", "window.__h.找弹窗('确认解除绑定')");
+  for (let i = 0; i < 100 && 撤销次数 < 1; i++) await 睡(5);
+  assert.equal(撤销次数, 1);
+  await 求值("window.__harness.卸载(); true");
+  await 等待条件("document.querySelector('.wb-root') === null", 3000, "设置卸载且不再打开");
+  assert.equal(撤销次数, 1, "卸载不得重化解绑");
+  assert.equal(await 求值("document.querySelectorAll('[data-waybill-sidebar-mark]').length"), 0, "保守清除后等待有效摘要");
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + idB + "\"] [data-waybill-sidebar-mark]')", 5000, "共享源延迟收尾恢复B");
+  assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + idA + "\"] [data-waybill-sidebar-mark]')"), false, "已解绑A不得恢复");
+  assert.equal(撤销次数, 1);
+  await 睡(150);
+  assert.equal(d.摘要调用, 2, "关闭设置后补读一次有效摘要");
+  assert.equal(异常们.length, 0);
+});
+
+test("面板02.1 临时404后503按普通错误轮询，不永久标记不支持", async () => {
+  const id = "session-panel021-404-503";
+  const d = 侧栏样本([{ sessionId: id, expiresAt: Date.now() + 600000 }]);
+  let 次数 = 0;
+  d.摘要处理 = dd => {
+    次数 += 1;
+    if (次数 === 1) return [404, {}];
+    if (次数 === 2) return [503, { error: { code: "unavailable" } }];
+    return 侧栏响应(dd);
+  };
+  await 打开裸页(d);
+  await 挂载侧栏([{ id, title: "临时错误" }], { hoverId: id });
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 8000, "普通错误轮询恢复");
+  assert.equal(d.摘要调用, 3, "非404/405回落到普通轮询");
+  assert.equal(异常们.length, 0);
+});
+
+test("面板02.1 公开已绑定临时404耗尽后手动刷新总览可补查，定时总览不探测", async () => {
+  const id = "session-panel021-exhaust";
+  const { d, 摘要项 } = 公开绑定样本([{ sessionId: id, title: "公开已绑定", sessionShort: "exis0001" }]);
+  安装侧栏摘要(d, 摘要项);
+  let 已恢复 = false;
+  d.摘要处理 = dd => 已恢复 ? 侧栏响应(dd) : [404, { error: { code: "route_not_ready" } }];
+  await 打开页({ 动态: d, 条目们: [] });
+  await 等待条件("document.querySelector('tr[data-binding-status=bound] button.wb-title-btn')", 4000, "总览已知绑定");
+  await 挂载侧栏([{ id, title: "公开已绑定", time: "18:05" }], { hoverId: id });
+  for (let i = 0; i < 800 && d.摘要调用 < 4; i++) await 睡(10);
+  assert.equal(d.摘要调用, 4, "含初次最多四次摘要请求");
+  assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')"), false);
+  已恢复 = true;
+  await 求值("window.__harness.卸载(); true");
+  await 等待条件("document.querySelector('.wb-root') === null", 3000, "设置卸载");
+  await 求值("window.__harness.挂载(); true");
+  await 等待条件("document.querySelector('tr[data-binding-status=bound] button.wb-title-btn')", 4000, "设置重开总览");
+  await 睡(120);
+  assert.equal(d.摘要调用, 4, "设置重开挂载总览不得补查摘要");
+  assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')"), false);
+  await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+  await 睡(150);
+  assert.equal(d.摘要调用, 4, "普通非强制总览刷新不得继续探测");
+  assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')"), false);
+  await 点按钮("刷新");
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 3000, "手动刷新总览补查显示链条");
+  assert.equal(d.摘要调用, 5);
+  assert.equal(异常们.length, 0);
+});
+
+test("面板02.1 已知公开总览后持续405，隐藏重挂共用最多四次预算", async () => {
+  const id = "session-panel021-budget";
+  const { d, 摘要项 } = 公开绑定样本([{ sessionId: id, title: "持续405", sessionShort: "busy0001" }]);
+  安装侧栏摘要(d, 摘要项);
+  d.摘要处理 = () => [405, { error: { code: "method_not_allowed" } }];
+  await 打开页({ 动态: d, 条目们: [] });
+  await 等待条件("document.querySelector('tr[data-binding-status=bound] button.wb-title-btn')", 4000, "总览已知绑定");
+  await 挂载侧栏([{ id, title: "持续405" }], { hoverId: id });
+  for (let i = 0; i < 100 && d.摘要调用 < 1; i++) await 睡(10);
+  assert.equal(d.摘要调用, 1);
+  await 求值("window.__harness.卸载侧栏(); true");
+  await 等待条件("!document.querySelector('.demo-sidebar')", 2000, "侧栏卸载");
+  await 挂载侧栏([{ id, title: "持续405" }], { hoverId: id });
+  for (let i = 0; i < 100 && d.摘要调用 < 2; i++) await 睡(10);
+  assert.equal(d.摘要调用, 2, "重挂不重置恢复预算");
+  for (let i = 0; i < 7; i++) {
+    await 求值("Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});document.dispatchEvent(new Event('visibilitychange')); true");
+    await 睡(125);
+    await 求值("delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange')); true");
+    await 睡(125);
+  }
+  for (let i = 0; i < 800 && d.摘要调用 < 4; i++) await 睡(10);
+  assert.equal(d.摘要调用, 4, "含初次最多四次摘要请求");
+  await 睡(500);
+  assert.equal(d.摘要调用, 4, "耗尽后必须静默");
+  assert.equal(await 求值("!!document.querySelector('[data-waybill-sidebar-mark]')"), false);
+  assert.equal(异常们.length, 0);
+});
+
+test("面板02.1 恢复中被本机中止不消耗预算，快速切换合并后稳定可见续读", async () => {
+  for (const 场景 of ["visibility", "sidebar"]) {
+    const id = "session-panel021-abort-" + 场景;
+    const d = 侧栏样本([{ sessionId: id, expiresAt: Date.now() + 600000 }]);
+    let 首次摘要 = true;
+    d.摘要处理 = dd => {
+      if (首次摘要) { 首次摘要 = false; return [404, {}]; }
+      return [200, 侧栏响应(dd)[1], 850];
+    };
+    await 打开裸页(d);
+    await 挂载侧栏([{ id, title: "快速切换" }], { hoverId: id });
+    for (let i = 0; i < 100 && d.摘要调用 < 1; i++) await 睡(10);
+    assert.equal(d.摘要调用, 1);
+    assert.equal(await 求值("!!document.querySelector('[data-waybill-sidebar-mark]')"), false);
+    await 睡(150);
+    if (场景 === "visibility") {
+      for (let i = 0; i < 4; i++) {
+        await 求值("Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});document.dispatchEvent(new Event('visibilitychange')); true");
+        await 睡(200);
+        await 求值("delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange')); true");
+        await 睡(200);
+      }
+    } else {
+      for (let i = 0; i < 4; i++) {
+        await 求值("window.__harness.卸载侧栏(); true");
+        await 睡(200);
+        await 挂载侧栏([{ id, title: "快速切换" }], { hoverId: id });
+        await 睡(200);
+      }
+    }
+    await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 5000, 场景 + " 稳定可见后恢复链条");
+    assert.equal(d.摘要调用, 2, 场景 + " 本机中止不计预算且快速切换合并");
+    assert.equal(异常们.length, 0);
+  }
 });
 
 test("面板02.1 摘要慢刷新保留另一行到期钟，A批准期间B到期即消失", async () => {
