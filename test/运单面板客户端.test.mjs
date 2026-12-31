@@ -5468,6 +5468,7 @@ test("面板03.1 新增绑定按工作区分组数据平铺，同名分离、禁
     assert.deepEqual(摘.map(x => x.short), 原序, 场景.名 + " 应降级为原平铺且不丢候选");
     assert.equal(摘.length, 6);
     assert.equal(摘.filter(x => x.disabled).length, 2, 场景.名 + " 保留禁用行与原因");
+    assert.equal(await 求值("document.querySelectorAll('.wb-group-head').length"), 0, 场景.名 + " 不得误标未分组或渲染组头");
     assert.equal(异常们.length, 0);
   }
 
@@ -5568,6 +5569,193 @@ test("面板03.1 候选延迟响应后读取最新工作区状态降级；旧版
   const 旧摘 = await 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('.wb-targets button')).map(function (b) { var s = b.querySelector('small'); return s ? s.innerText : ''; }))");
   assert.deepEqual(旧摘, ["old00001", "old00002"], "旧版保持原平铺顺序");
   assert.equal(异常们.length, 0);
+});
+
+test("面板03.2 工作区两级选择、键盘折叠、搜索恢复、重读清空与预览归属", async () => {
+  const idA1 = "session-ui-aaaa-0001", idA2 = "session-ui-aaaa-0002";
+  const idB1 = "session-ui-bbbb-0001", idC = "session-ui-cccc-0001";
+  const idU1 = "session-ui-uuuu-0001", idU2 = "session-ui-uuuu-0002";
+  const 行定义 = [
+    { sessionId: idA1, title: "同名对话", sessionShort: "aaaa0001", blocked: null },
+    { sessionId: idA2, title: "同组第二", sessionShort: "aaaa0002", blocked: null },
+    { sessionId: idB1, title: "同名对话", sessionShort: "bbbb0001", blocked: null },
+    { sessionId: idC, title: "禁用对话", sessionShort: "cccc0001", blocked: "bound" },
+    { sessionId: idU1, title: "未分组对话这是一个很长很长很长很长很长很长的标题", sessionShort: "uuuu0001", blocked: null },
+    { sessionId: idU2, title: "未分组禁用", sessionShort: "uuuu0002", blocked: "legacy" },
+  ];
+  const 快照 = { phase: "ready", state: "idle", error: null,
+    items: [
+      { workspaceId: "ws-ui-1", path: "C:\\secret\\ws1", title: "同名工作区", sessionIds: [idA1, idA2] },
+      { workspaceId: "ws-ui-2", path: "C:\\secret\\ws2", title: "另一工作区", sessionIds: [idB1] },
+      { workspaceId: "ws-ui-3", path: "C:\\secret\\ws3", title: "同名工作区", sessionIds: [idC] },
+      { workspaceId: "ws-ui-empty", path: "C:\\secret\\ws4", title: "空工作区", sessionIds: ["session-ui-none"] },
+    ] };
+  const d = 直选样本();
+  d.表.bound = [];
+  d.表.pending = [];
+  d.表.invitationMode = "public";
+  d.表.installId = crypto.randomUUID();
+  d.sessions = (op, body) => {
+    if (op === "list") {
+      const targetView = crypto.randomUUID();
+      d.表.targetView = targetView;
+      d.截止 = Date.now() + 300000;
+      d.rows = 行定义.map(定义 => {
+        const 行 = { title: 定义.title, sessionShort: 定义.sessionShort, blocked: 定义.blocked,
+          ...(定义.blocked === null && { choiceId: crypto.randomUUID() }) };
+        行.displayKey = createHash("sha256")
+          .update(JSON.stringify([targetView, 定义.sessionId]), "utf8").digest("hex");
+        return 行;
+      });
+      return [200, { ok: true, targetView, confirmBy: d.截止, items: d.rows }];
+    }
+    const 行 = d.rows?.find(x => !x.blocked && x.choiceId === body.choiceId);
+    if (op !== "preview" || !行) return [409, {}];
+    const 新视图 = crypto.randomUUID();
+    d.表.targetView = 新视图;
+    d.selection = { ok: true, targetView: 新视图, confirmBy: d.截止, selectionId: crypto.randomUUID(),
+      title: 行.title, sessionShort: 行.sessionShort, actions: d.复核.actions, disableDynamicQuestions: true,
+      flow: "public", bindingUntil: null, timeoutMinutes: null };
+    return [200, d.selection];
+  };
+  const 组头摘要 = () => 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('.wb-group-head')).map(function (b) { var c = b.querySelector('.wb-group-chevron'), f = b.querySelector('.wb-group-folder svg'), n = b.querySelector('.wb-group-name'), k = b.querySelector('.wb-group-count'); return { name: n ? n.innerText : '', count: k ? k.innerText : '', expanded: b.getAttribute('aria-expanded'), controls: b.getAttribute('aria-controls'), chevron: c ? c.innerText : '', folder: !!f }; }))");
+  const 行摘要 = () => 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('.wb-targets button')).map(function (b) { var s = b.querySelector('small'), sp = b.querySelector('span'), st = b.querySelector('strong'); return { short: s ? s.innerText : '', title: st ? st.innerText : '', note: sp ? sp.innerText : '', disabled: b.disabled }; }))");
+  const 筛选 = async (text, 行数, 组数) => {
+    await 求值("(function(){var i=document.querySelector('input[aria-label=筛选对话]');i.focus();i.select();return document.activeElement===i;})()");
+    if (text) await 发("Input.insertText", { text }, sid);
+    else {
+      await 发("Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 }, sid);
+      await 发("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 }, sid);
+    }
+    await 等待条件("document.querySelectorAll('.wb-targets button').length === " + 行数 +
+      " && document.querySelectorAll('.wb-group-head').length === " + 组数, 3000, "筛选结果 " + 行数);
+  };
+  try {
+    await 打开页({ 动态: d, 条目们: [] });
+    await 等待条件("document.querySelector('.wb-empty .wb-primary')", 4000, "新增入口");
+    await 发("Emulation.setDeviceMetricsOverride", { width: 820, height: 810, deviceScaleFactor: 1, mobile: false }, sid);
+    await 求值("window.__工作区快照 = " + JSON.stringify(快照) +
+      "; window.__工作区读取次数 = 0; window.__harness.工作区 = { list: { getSnapshot: function(){ window.__工作区读取次数 += 1; return window.__工作区快照; } } }; true");
+    await 点按钮("＋ 新增绑定");
+    await 等待条件("!!window.__h.找弹窗('选择 DSH 对话')", 4000, "公开对话选择");
+    await 等待条件("document.querySelectorAll('.wb-group-head').length === 4 && document.querySelectorAll('.wb-targets button').length === 6", 3000, "默认展开全部分组");
+
+    const 初始组头 = await 组头摘要();
+    assert.deepEqual(初始组头.map(x => x.name), ["同名工作区", "另一工作区", "同名工作区", "未分组"]);
+    assert.deepEqual(初始组头.map(x => x.count), ["2", "1", "1", "2"]);
+    assert.ok(初始组头.every(x => x.expanded === "true" && x.folder && x.chevron && x.controls), "组头含箭头、文件夹图标、名称、数量和折叠状态");
+    assert.ok(初始组头.every(x => x.chevron !== ""));
+    const 初始行 = await 行摘要();
+    assert.deepEqual(初始行.map(x => x.short), ["aaaa0001", "aaaa0002", "bbbb0001", "cccc0001", "uuuu0001", "uuuu0002"]);
+    assert.equal(初始行.filter(x => x.disabled).length, 2);
+    assert.equal(初始行[3].note, "已绑定");
+    assert.equal(初始行[5].note, "旧版队列仍在使用");
+    assert.equal(await 求值("document.querySelectorAll('.wb-targets button:disabled').length"), 2);
+    const 首行 = await 求值JSON("JSON.stringify((function () { var b = document.querySelector('.wb-targets button'); var st = b.querySelector('.wb-target-title'); var sp = b.querySelector('span'); return { label: b.getAttribute('aria-label'), titleAttr: st ? st.getAttribute('title') : null, tail: sp ? sp.innerText : '', tailClass: sp ? sp.className : '' }; })())");
+    assert.ok(首行.label && 首行.label.includes("查看预览"), "可选行保留查看预览无障碍语义");
+    assert.equal(首行.tail, "›", "可选行最右仅显示 › 箭头");
+    assert.equal(首行.titleAttr, "同名对话", "标题完整名可查看");
+    assert.equal(await 求值("Array.from(document.querySelectorAll('.wb-target-title')).some(function (e) { return e.getAttribute('title') && e.getAttribute('title').indexOf('未分组对话这是一个很长') === 0; })"), true);
+    const 几何 = () => 求值JSON("JSON.stringify((function () { var d = document.querySelector('dialog[open]'), s = document.querySelector('input[aria-label=筛选对话]'), w = document.querySelector('.wb-workspaces'); if (!d || !s || !w) return null; var g = document.querySelector('.wb-group-name'), t = document.querySelector('.wb-target-title'), dr = d.getBoundingClientRect(), sr = s.getBoundingClientRect(); return { dialogTop: dr.top, dialogHeight: dr.height, searchTop: sr.top, searchHeight: sr.height, listHeight: w.getBoundingClientRect().height, titleIndent: g && t ? t.getBoundingClientRect().left - g.getBoundingClientRect().left : null }; })())");
+    const 基准几何 = await 几何();
+    assert.ok(基准几何 && Math.abs(基准几何.titleIndent) <= 4, "对话标题与组名文字左侧对齐或略右");
+    assert.ok(基准几何.listHeight > 0);
+
+    await 求值("document.querySelectorAll('.wb-group-head')[0].focus(); true");
+    await 发("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" }, sid);
+    await 发("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }, sid);
+    await 等待条件("document.querySelectorAll('.wb-group-head')[0].getAttribute('aria-expanded') === 'false' && document.querySelectorAll('.wb-targets button').length === 4", 2000, "组头键盘折叠");
+    assert.equal(await 求值("document.querySelectorAll('.wb-group-head')[0].hasAttribute('aria-controls')"), false, "折叠组头不留下无目标 aria-controls");
+    assert.deepEqual((await 行摘要()).map(x => x.short), ["bbbb0001", "cccc0001", "uuuu0001", "uuuu0002"]);
+    const 折叠几何 = await 几何();
+    assert.ok(Math.abs(折叠几何.searchTop - 基准几何.searchTop) <= 1, "折叠不改变搜索框纵向位置");
+    assert.ok(Math.abs(折叠几何.dialogTop - 基准几何.dialogTop) <= 1 && Math.abs(折叠几何.dialogHeight - 基准几何.dialogHeight) <= 1, "折叠不改变弹窗纵向位置和高度");
+
+    await 筛选("同名工作区", 3, 2);
+    assert.deepEqual((await 组头摘要()).map(x => x.name), ["同名工作区", "同名工作区"]);
+    assert.deepEqual((await 组头摘要()).map(x => x.count), ["2", "1"]);
+    assert.ok((await 组头摘要()).every(x => x.expanded === "true"), "搜索工作区自动展开所有命中组");
+    assert.deepEqual((await 行摘要()).map(x => x.short), ["aaaa0001", "aaaa0002", "cccc0001"]);
+    const 结果几何 = await 几何();
+    assert.ok(Math.abs(结果几何.searchTop - 基准几何.searchTop) <= 1, "搜索有结果不改变搜索框纵向位置");
+    assert.ok(Math.abs(结果几何.dialogTop - 基准几何.dialogTop) <= 1 && Math.abs(结果几何.dialogHeight - 基准几何.dialogHeight) <= 1, "搜索有结果不改变弹窗纵向位置和高度");
+    assert.ok(Math.abs(结果几何.listHeight - 基准几何.listHeight) <= 1, "搜索有结果时列表可用高度稳定");
+
+    await 求值("document.querySelectorAll('.wb-group-head')[0].focus(); true");
+    await 发("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" }, sid);
+    await 发("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }, sid);
+    await 等待条件("document.querySelectorAll('.wb-group-head')[0].getAttribute('aria-expanded') === 'false' && document.querySelectorAll('.wb-targets button').length === 1", 2000, "搜索内组头可独立键盘折叠");
+    assert.equal(await 求值("document.querySelectorAll('.wb-group-head')[0].hasAttribute('aria-controls')"), false, "搜索内折叠组头不保留 aria-controls");
+    assert.deepEqual((await 行摘要()).map(x => x.short), ["cccc0001"]);
+    const 搜索折叠几何 = await 几何();
+    assert.ok(Math.abs(搜索折叠几何.searchTop - 基准几何.searchTop) <= 1, "搜索内折叠不改变搜索框纵向位置");
+
+    await 筛选("同名对话", 2, 2);
+    assert.deepEqual((await 组头摘要()).map(x => x.name), ["同名工作区", "另一工作区"]);
+    assert.ok((await 组头摘要()).every(x => x.expanded === "true"), "换关键词自动展开新结果");
+    assert.equal(await 求值("document.querySelectorAll('.wb-group-head')[0].hasAttribute('aria-controls')"), true);
+    assert.deepEqual((await 行摘要()).map(x => x.short), ["aaaa0001", "bbbb0001"]);
+
+    await 筛选("cccc", 1, 1);
+    const 禁用筛选 = await 行摘要();
+    assert.equal(禁用筛选[0].short, "cccc0001");
+    assert.equal(禁用筛选[0].disabled, true);
+    assert.ok(禁用筛选[0].note.includes("已绑定"));
+
+    await 筛选("绝无匹配xyz", 0, 0);
+    await 等待条件("document.querySelector('.wb-workspaces') && document.querySelector('.wb-workspaces').innerText.includes('没有匹配')", 2000, "无结果提示");
+    const 无果几何 = await 几何();
+    assert.ok(Math.abs(无果几何.searchTop - 基准几何.searchTop) <= 1, "搜索无结果不改变搜索框纵向位置");
+    assert.ok(Math.abs(无果几何.dialogTop - 基准几何.dialogTop) <= 1 && Math.abs(无果几何.dialogHeight - 基准几何.dialogHeight) <= 1, "搜索无结果不改变弹窗纵向位置和高度");
+    assert.ok(Math.abs(无果几何.listHeight - 基准几何.listHeight) <= 1, "搜索无结果时列表可用高度稳定");
+
+    await 筛选("", 4, 4);
+    const 清空后组头 = await 组头摘要();
+    assert.equal(清空后组头[0].expanded, "false", "清空搜索恢复搜索前的折叠状态");
+    assert.equal(await 求值("document.querySelectorAll('.wb-group-head')[0].hasAttribute('aria-controls')"), false, "清空后折叠组头不留下 aria-controls");
+    assert.equal(清空后组头.slice(1).every(x => x.expanded === "true"), true);
+    assert.deepEqual((await 行摘要()).map(x => x.short), ["bbbb0001", "cccc0001", "uuuu0001", "uuuu0002"]);
+    const 清空几何 = await 几何();
+    assert.ok(Math.abs(清空几何.searchTop - 基准几何.searchTop) <= 1, "清空搜索不改变搜索框纵向位置");
+    assert.ok(Math.abs(清空几何.dialogTop - 基准几何.dialogTop) <= 1 && Math.abs(清空几何.dialogHeight - 基准几何.dialogHeight) <= 1, "清空搜索不改变弹窗纵向位置和高度");
+
+    const 旧选择 = d.rows.find(x => x.sessionShort === "bbbb0001").choiceId;
+    await 筛选("同名", 4, 3);
+    await 点按钮("重新读取");
+    await 等待条件("document.querySelector('input[aria-label=筛选对话]') && document.querySelector('input[aria-label=筛选对话]').value === '' && document.querySelectorAll('.wb-group-head').length === 4 && document.querySelectorAll('.wb-targets button').length === 6", 3000, "重读清空搜索和折叠");
+    const 重读组头 = await 组头摘要();
+    assert.equal(重读组头.every(x => x.expanded === "true"), true, "重读后分组重新默认展开");
+    assert.notEqual(d.rows.find(x => x.sessionShort === "bbbb0001").choiceId, 旧选择, "重读后旧选择编号失效");
+
+    const 宽 = (width, height) => 发("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }, sid);
+    await 宽(320, 420);
+    await 等待条件("document.querySelector('.wb-workspaces').scrollHeight > document.querySelector('.wb-workspaces').clientHeight", 3000, "窄屏列表可滚动");
+    const 窄 = await 求值JSON("JSON.stringify((function () { var d = document.querySelector('dialog[open]'); var w = document.querySelector('.wb-workspaces'); var h = document.querySelector('.wb-group-head'); var b = document.querySelector('.wb-targets button'); var g = document.querySelector('.wb-group-name'); var t = document.querySelector('.wb-target-title'); var cs = getComputedStyle(w); return { docScroll: document.documentElement.scrollWidth, inner: window.innerWidth, dialogScroll: d.scrollWidth, dialogClient: d.clientWidth, overflowY: cs.overflowY, wsScroll: w.scrollHeight, wsClient: w.clientHeight, headScroll: h.scrollWidth, headClient: h.clientWidth, rowRight: b.getBoundingClientRect().right, dialogRight: d.getBoundingClientRect().right, narrowIndent: g && t ? t.getBoundingClientRect().left - g.getBoundingClientRect().left : null }; })())");
+    assert.ok(窄.docScroll <= 窄.inner + 1, "窄屏页面不横向溢出");
+    assert.ok(窄.dialogScroll <= 窄.dialogClient + 1, "窄屏弹窗不横向溢出");
+    assert.ok(窄.overflowY === "auto" || 窄.overflowY === "scroll");
+    assert.ok(窄.wsScroll > 窄.wsClient);
+    assert.ok(窄.headScroll <= 窄.headClient + 1);
+    assert.ok(窄.narrowIndent !== null && 窄.narrowIndent >= 0 && 窄.narrowIndent <= 4, "窄屏标题仍与组名文字左侧对齐或略右");
+    assert.ok(窄.rowRight <= 窄.dialogRight + 1);
+    await 发("Emulation.clearDeviceMetricsOverride", {}, sid);
+
+    const 选择号 = d.rows.find(x => x.sessionShort === "bbbb0001").choiceId;
+    await 求值("(function(){var b=Array.from(document.querySelectorAll('.wb-targets button')).find(function(x){var s=x.querySelector('small');return s&&s.innerText==='bbbb0001';});b.click();return !!b;})()");
+    await 等待条件("!!document.querySelector('.wb-preview')", 3000, "进入公开预览");
+    const 明细 = await 求值JSON("JSON.stringify(Array.from(document.querySelectorAll('dialog[open] dl dt')).map(function (dt) { var dd = dt.nextElementSibling; return [dt.innerText, dd ? dd.innerText : '']; }))");
+    assert.deepEqual(明细.slice(0, 3), [["工作区", "另一工作区"], ["DSH 对话", "同名对话"], ["对话短号", "bbbb0001"]], "预览显示所点行的准确工作区、标题和短号");
+    const 预览请求 = d.请求().filter(([op]) => op === "sessions/preview");
+    assert.equal(预览请求.length, 1);
+    assert.deepEqual(预览请求[0][1], { choiceId: 选择号, flow: "public" });
+    const 预览正文 = JSON.stringify(预览请求[0][1]);
+    assert.equal(预览正文.includes("另一工作区") || 预览正文.includes("同名工作区") || 预览正文.includes("ws-ui"), false, "不上传工作区分组数据");
+    assert.ok(d.请求().every(([op]) => op === "sessions/list" || op === "sessions/preview"), "不增加请求");
+    assert.equal(await 求值("localStorage.length"), 0);
+    assert.equal(异常们.length, 0);
+  } finally {
+    await 发("Emulation.clearDeviceMetricsOverride", {}, sid);
+  }
 });
 
 test("D6.2 侧栏摘要过期、隐藏恢复、失权与宿主切换清除并重新核实", async () => {
