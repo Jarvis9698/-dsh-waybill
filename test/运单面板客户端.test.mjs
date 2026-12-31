@@ -5241,6 +5241,131 @@ test("面板02.1 从未开设置时宿主临时路由404有界恢复，旧入口
   }
 });
 
+test("面板02.1 未开设置已取得有效摘要后，明确404/405仍可恢复且旧入口对照静默", async () => {
+  for (const [状态码, 代码] of [[404, "not_found"], [405, "method_not_allowed"]]) {
+    const id = "session-panel021-proven-" + 状态码;
+    const d = 侧栏样本([]);
+    await 打开裸页(d);
+    await 挂载侧栏([{ id, title: "已验证入口" }], { hoverId: id });
+    for (let i = 0; i < 100 && d.摘要调用 < 1; i++) await 睡(10);
+    assert.equal(d.摘要调用, 1, "空列表200也算合规摘要");
+    assert.equal(await 求值("!!document.querySelector('[data-waybill-sidebar-mark]')"), false);
+    d.摘要项 = [{ sessionId: id, expiresAt: Date.now() + 600000 }];
+    let 第二次 = true;
+    d.摘要处理 = dd => {
+      if (第二次) { 第二次 = false; return [状态码, { error: { code: 代码 } }]; }
+      return 侧栏响应(dd);
+    };
+    await 求值("window.__harness.卸载侧栏(); true");
+    await 等待条件("!document.querySelector('.demo-sidebar')", 2000, "侧栏卸载");
+    await 挂载侧栏([{ id, title: "已验证入口" }], { hoverId: id });
+    await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 4000, "卸载重挂后明确错误仍可恢复");
+    assert.equal(d.摘要调用, 3, "空200后卸载重挂遇明确错误应再核实两次");
+    assert.equal(异常们.length, 0);
+  }
+  const 旧id = "session-panel021-old-first";
+  const old = 侧栏样本([{ sessionId: 旧id, expiresAt: Date.now() + 600000 }]);
+  old.摘要处理 = () => [405, { error: { code: "method_not_allowed" } }];
+  await 打开裸页(old);
+  await 挂载侧栏([{ id: 旧id, title: "旧入口" }], { hoverId: 旧id });
+  for (let i = 0; i < 100 && old.摘要调用 < 1; i++) await 睡(10);
+  await 睡(700);
+  assert.equal(old.摘要调用, 1, "真正旧入口首次明确不支持只探测一次");
+  assert.equal(await 求值("!!document.querySelector('[data-waybill-sidebar-mark]')"), false);
+  assert.equal(异常们.length, 0);
+});
+
+test("面板02.1 宿主重置清除已取得有效摘要的能力记录", async () => {
+  const id = "session-panel021-proven-reset";
+  const d = 侧栏样本([{ sessionId: id, expiresAt: Date.now() + 600000 }]);
+  await 打开裸页(d);
+  await 挂载侧栏([{ id, title: "能力记录" }], { hoverId: id });
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 3000, "初始有效摘要");
+  assert.equal(d.摘要调用, 1);
+  d.摘要处理 = () => [405, { error: { code: "method_not_allowed" } }];
+  await 求值("window.__harness.触发('connection/reset'); true");
+  for (let i = 0; i < 100 && d.摘要调用 < 2; i++) await 睡(10);
+  assert.equal(d.摘要调用, 2);
+  await 睡(700);
+  assert.equal(d.摘要调用, 2, "宿主重置后能力记录清除，明确不支持不再补读");
+  assert.equal(await 求值("!!document.querySelector('[data-waybill-sidebar-mark]')"), false);
+  assert.equal(异常们.length, 0);
+});
+
+test("面板02.1 四轮临时404耗尽后总览403，权限恢复手动刷新补查，自动与重挂不重置", async () => {
+  const id = "session-panel021-403-recover";
+  const { d, 摘要项 } = 公开绑定样本([{ sessionId: id, title: "公开已绑定", sessionShort: "perm0001" }]);
+  安装侧栏摘要(d, 摘要项);
+  d.摘要处理 = () => [404, { error: { code: "route_not_ready" } }];
+  await 打开页({ 动态: d, 条目们: [] });
+  await 等待条件("document.querySelector('tr[data-binding-status=bound] button.wb-title-btn')", 4000, "总览已知绑定");
+  await 挂载侧栏([{ id, title: "公开已绑定", time: "18:05" }], { hoverId: id });
+  for (let i = 0; i < 800 && d.摘要调用 < 4; i++) await 睡(10);
+  assert.equal(d.摘要调用, 4, "临时404耗尽预算");
+  assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')"), false);
+  const 原响应 = d.respond;
+  d.respond = () => [403, { error: { code: "forbidden", message: "权限不足" } }];
+  await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+  await 等待条件("!document.querySelector('tr[data-binding-status=bound]')", 3000, "总览403失权清空");
+  assert.equal(await 求值("document.querySelectorAll('[data-waybill-sidebar-mark]').length"), 0, "失权清理旧标记");
+  assert.equal(d.摘要调用, 4, "失权不额外探测摘要");
+  d.respond = 原响应;
+  d.摘要处理 = null;
+  await 求值("document.dispatchEvent(new Event('visibilitychange')); true");
+  await 等待条件("document.querySelector('tr[data-binding-status=bound] button.wb-title-btn')", 4000, "权限恢复后的新总览");
+  await 睡(120);
+  assert.equal(d.摘要调用, 4, "恢复后普通总览不补查");
+  assert.equal(await 求值("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')"), false, "不得凭总览画标");
+  await 求值("window.__harness.卸载侧栏(); true");
+  await 睡(80);
+  await 挂载侧栏([{ id, title: "公开已绑定", time: "18:05" }], { hoverId: id });
+  await 睡(120);
+  assert.equal(d.摘要调用, 4, "重挂不重置耗尽预算");
+  await 求值("Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});document.dispatchEvent(new Event('visibilitychange')); true");
+  await 求值("delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange')); true");
+  await 睡(120);
+  assert.equal(d.摘要调用, 4, "切前后台不重置耗尽预算");
+  await 点按钮("刷新");
+  await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 3000, "手动刷新后补查显示");
+  assert.equal(d.摘要调用, 5, "主动刷新总览且新总览通过后允许一次摘要核实");
+  assert.equal(异常们.length, 0);
+});
+
+test("面板02.1 原始错误码为空串、缺失或畸形时不判明确不支持", async () => {
+  const 边界们 = [
+    { error: { code: "" } },
+    { error: {} },
+    { error: { code: null } },
+    { error: { code: 123 } },
+    { error: { code: ["not_found"] } },
+    { error: { code: " not_found " } },
+  ];
+  for (let i = 0; i < 边界们.length; i++) {
+    const id = "session-panel021-badcode-" + i;
+    const d = 侧栏样本([{ sessionId: id, expiresAt: Date.now() + 600000 }]);
+    let 首次摘要 = true;
+    d.摘要处理 = dd => {
+      if (首次摘要) { 首次摘要 = false; return [404, 边界们[i]]; }
+      return 侧栏响应(dd);
+    };
+    await 打开裸页(d);
+    await 挂载侧栏([{ id, title: "异常错误码" }], { hoverId: id });
+    await 等待条件("!!document.querySelector('[data-demo-row=\"" + id + "\"] [data-waybill-sidebar-mark]')", 3000, "异常错误载荷不判旧入口");
+    assert.equal(d.摘要调用, 2, "异常错误码按临时错误补查");
+    assert.equal(异常们.length, 0);
+  }
+  const 旧id = "session-panel021-oldcode";
+  const old = 侧栏样本([{ sessionId: 旧id, expiresAt: Date.now() + 600000 }]);
+  old.摘要处理 = () => [404, { error: { code: "not_found" } }];
+  await 打开裸页(old);
+  await 挂载侧栏([{ id: 旧id, title: "旧入口错误码" }], { hoverId: 旧id });
+  for (let i = 0; i < 100 && old.摘要调用 < 1; i++) await 睡(10);
+  await 睡(700);
+  assert.equal(old.摘要调用, 1, "原始明确错误码对照仍只读一次");
+  assert.equal(await 求值("!!document.querySelector('[data-waybill-sidebar-mark]')"), false);
+  assert.equal(异常们.length, 0);
+});
+
 test("面板02.1 普通模式使用说明同步工作区筛选和降级说明", async () => {
   const d = 直选样本();
   d.表 = { ok: true, bound: [], pending: [] };
