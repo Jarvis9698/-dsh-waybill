@@ -652,6 +652,109 @@ test("派单04.1 结单写盘失败后新单可进执行器且原单不重投", 
   await new Promise(setImmediate);
 });
 
+function 发原始任务({ api, 请求头, 证明 }, ref, op, id, text, 发送, 在位 = () => true) {
+  const body = op === "dispatch" ? Buffer.concat([Buffer.from(id), Buffer.from(text)]) : Buffer.from(id);
+  const msg = 请求头(op, ref, createHash("sha256").update(body).digest("hex"));
+  const challenge = api.开始任务(msg);
+  assert.ok(challenge);
+  const proof = 证明(challenge, msg.header);
+  const receipt = api.处理任务({ ...proof, body: body.toString("base64url") }, 发送, 在位);
+  assert.ok(receipt);
+  return JSON.parse(receipt.payload);
+}
+
+test("派单04.2 执行器同步抛错不得首答 accepted，二次复核失败不泄露任务", t => {
+  const { api, 请求头, 证明, 绑定1, db } = 多绑定派单场景(t);
+  const ref = 绑定1.bindingId;
+  const 同步发送 = () => { throw new Error("执行器同步抛错"); };
+  const id = randomUUID();
+  const 首答 = 发原始任务({ api, 请求头, 证明 }, ref, "dispatch", id, "同步", 同步发送);
+  assert.deepEqual(首答, { taskId: id, state: "needs_review" });
+  assert.equal(db.prepare("SELECT state FROM public_tasks WHERE task=?").get(id).state, "needs_review");
+  assert.deepEqual(发原始任务({ api, 请求头, 证明 }, ref, "status", id, undefined, 同步发送),
+    { taskId: id, state: "needs_review" });
+
+  const id2 = randomUUID();
+  db.exec(`CREATE TRIGGER "revoke_gate" BEFORE INSERT ON public_tasks
+    WHEN NEW.task='${id2}' BEGIN UPDATE public_invites SET state='revoked', policy_rev=policy_rev+1
+    WHERE binding_id='${ref}'; END`);
+  let 发送次数 = 0;
+  const 发送2 = () => { 发送次数++; return "needs_review"; };
+  const 失权答 = 发原始任务({ api, 请求头, 证明 }, ref, "dispatch", id2, "二次复核", 发送2);
+  assert.deepEqual(失权答, { taskId: id2, state: "unavailable" });
+  assert.equal(发送次数, 0, "二次复核失败不得调用执行器");
+  assert.equal(db.prepare("SELECT state FROM public_tasks WHERE task=?").get(id2).state, "needs_review");
+  assert.deepEqual(发原始任务({ api, 请求头, 证明 }, ref, "status", id2, undefined, 发送2),
+    { taskId: id2, state: "unavailable" });
+});
+
+test("派单04.2 已观察领取但事务未提交立即 needs_review 且可按时收尾为 false", async t => {
+  const { 请求, 投递, stop, db, taskId, config, 恢复 } = 派单场景(t);
+  assert.equal(请求("原文").state, "accepted");
+  db.exec("CREATE TRIGGER lost BEFORE UPDATE OF calls ON public_invites BEGIN SELECT RAISE(ABORT,'full'); END");
+  assert.throws(() => 投递[0].记领取(), /full/);
+  assert.equal(投递[0].许可.可按时收尾(), false);
+  assert.deepEqual(请求(), { taskId, state: "needs_review" });
+  assert.deepEqual(请求("原文"), { taskId, state: "needs_review" });
+  assert.deepEqual(请求("改写"), { taskId, state: "conflict" });
+  assert.deepEqual(请求(undefined, { offset: 0 }), { taskId, state: "needs_review" });
+  assert.deepEqual(await 请求(undefined, { ms: 5 }), { taskId, state: "needs_review" });
+  stop.resolve({ state: "completed", 答复: { text: "假答复", truncated: false } });
+  await new Promise(setImmediate);
+  assert.equal(投递[0].许可.可按时收尾(), false);
+  assert.deepEqual(请求(), { taskId, state: "needs_review" });
+  assert.deepEqual(请求(undefined, { offset: 0 }), { taskId, state: "needs_review" });
+  assert.equal(db.prepare("SELECT sum(calls) n FROM public_invites").get().n, 0);
+  const 新 = 创建身份入口(config);
+  恢复(新);
+  assert.deepEqual(请求(undefined, { service: 新 }), { taskId, state: "needs_review" });
+  assert.equal(请求("原文", { service: 新 }).state, "needs_review");
+  assert.equal(投递.length, 1);
+});
+
+test("派单04.2 错报终态按证据转 needs_review、不留假答复且重开不补投", async t => {
+  const { config, 恢复, 绑定1, 投递, 发, db } = 多绑定派单场景(t);
+  const ref = 绑定1.bindingId;
+  const 调用次数 = () => db.prepare("SELECT sum(calls) n FROM public_invites").get().n;
+  async function 派发(文本) {
+    const id = randomUUID();
+    assert.equal((await 发({ ref, id, text: 文本 })).state, "accepted");
+    const 项 = 投递.find(x => x.text === 文本);
+    assert.ok(项);
+    return { id, 项 };
+  }
+  const A = await 派发("无领完成");
+  A.项.stop.resolve({ state: "completed", 答复: { text: "假答复", truncated: false } });
+  await new Promise(setImmediate);
+  assert.deepEqual(await 发({ ref, id: A.id }), { taskId: A.id, state: "needs_review" });
+  assert.deepEqual(await 发({ ref, id: A.id, offset: 0 }), { taskId: A.id, state: "needs_review" });
+  for (const [状态, 文本] of [["failed", "无领失败"], ["interrupted", "无领中断"], ["timeout", "无领超时"]]) {
+    const X = await 派发(文本);
+    X.项.stop.resolve({ state: 状态, 答复: { text: "不可用", truncated: false } });
+    await new Promise(setImmediate);
+    assert.equal((await 发({ ref, id: X.id })).state, "needs_review");
+    assert.equal((await 发({ ref, id: X.id, offset: 0 })).state, "needs_review");
+  }
+  assert.equal(调用次数(), 0);
+  for (const [状态, 文本] of [["not_sent", "领后未投"], ["expired_unclaimed", "领后摘除"]]) {
+    const X = await 派发(文本);
+    X.项.记领取();
+    X.项.stop.resolve(状态);
+    await new Promise(setImmediate);
+    assert.equal((await 发({ ref, id: X.id })).state, "needs_review");
+    assert.equal((await 发({ ref, id: X.id, offset: 0 })).state, "needs_review");
+  }
+  assert.equal(调用次数(), 2);
+  const 投递数 = 投递.length;
+  const 新 = 创建身份入口(config);
+  恢复(新);
+  assert.deepEqual(await 发({ service: 新, ref, id: A.id }), { taskId: A.id, state: "needs_review" });
+  assert.equal((await 发({ service: 新, ref, id: A.id, text: "无领完成" })).state, "needs_review");
+  assert.equal((await 发({ service: 新, ref, id: A.id, text: "改文" })).state, "conflict");
+  assert.equal((await 发({ service: 新, ref, id: A.id, offset: 0 })).state, "needs_review");
+  assert.equal(投递.length, 投递数);
+});
+
 test("派单01 在途重载后只能核查，不重复调度，旧收尾不能改写待核查", async t => {
   const { 请求, 投递, config, 恢复, stop } = 派单场景(t);
   assert.equal(请求("原文").state, "accepted");

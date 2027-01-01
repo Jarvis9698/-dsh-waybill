@@ -296,3 +296,50 @@ test("面板03.1 公开模式候选列表提供仅本页有效的 displayKey，�
   const 旧预览 = await m.预览对话(owner, 旧选择, "public");
   assert.equal(旧预览.ok, false, "重读后旧选择编号不得继续预览");
 });
+test("派单04.2 公开任务按投递与领取证据收尾，矛盾转 needs_review", async t => {
+  function 执行器(模式) {
+    const 证明 = new Map();
+    return {
+      自动收尾: true,
+      async 运行(范围, 约束, 正文, 仍有效, 持有, 关闭, 投递, 进度, 领取) {
+        if (模式 === "未投递抛错") throw new Error("未投递失败");
+        投递();
+        if (模式 === "越过投递抛错") throw new Error("投递后异常");
+        if (模式 === "无领完成") {
+          进度.终态 = "已完成";
+        } else if (模式 === "领后未开始") {
+          进度.已领取 = true;
+          领取(true);
+          进度.终态 = "未开始";
+        } else if (模式 === "领后完成") {
+          进度.已领取 = true;
+          领取(true);
+          进度.终态 = "已完成";
+        }
+        const proof = "a".repeat(64);
+        证明.set(范围.executionId, proof);
+        return proof;
+      },
+      复核: x => 证明.get(x.executionId),
+      复核领取: x => 证明.has(x.executionId),
+    };
+  }
+  async function 一单(模式) {
+    const 端 = await 环境(t, { 对话执行: 执行器(模式) });
+    const requestId = await 端.批准((await 端.发码()).code);
+    const taskId = randomUUID();
+    assert.deepEqual(await 端.客户.发({ requestId, taskId, op: "dispatch", body: 编码("任务") }),
+      { taskId, state: "accepted" });
+    for (let i = 0; i < 100; i++) {
+      const r = await 端.客户.发({ requestId, taskId, op: "task" });
+      if (!["accepted", "running"].includes(r.state)) return r;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail("未等到终态：" + 模式);
+  }
+  assert.equal((await 一单("未投递抛错")).state, "not_sent");
+  assert.equal((await 一单("越过投递抛错")).state, "needs_review");
+  assert.equal((await 一单("无领完成")).state, "needs_review");
+  assert.equal((await 一单("领后未开始")).state, "needs_review");
+  assert.equal((await 一单("领后完成")).state, "completed");
+});
