@@ -3670,7 +3670,7 @@ test("C24 使用说明同步可选拆单技巧，离线只复制当前工具指�
 });
 
 
-test("C23 标题按钮边界与焦点框：六种宽度、长短标题换行、点击与键盘打开详情", async () => {
+test("C23 标题按钮边界与焦点框：六种宽度、长标题省略、点击与键盘打开详情", async () => {
   const 原标题 = { 甲: 状态.标题[甲配置.sessionId], 乙: 状态.标题[乙配置.sessionId] };
   status: {
     const 长标题 = {
@@ -3698,11 +3698,16 @@ test("C23 标题按钮边界与焦点框：六种宽度、长短标题换行、�
         await 发("Emulation.setDeviceMetricsOverride", { width: 宽, height: 900, deviceScaleFactor: 1, mobile: false }, sid);
         await 等待条件("window.innerWidth === " + 宽, 2000, "视口宽度 " + 宽);
         await 求值("new Promise(function(r){requestAnimationFrame(function(){requestAnimationFrame(function(){r(true);});});})");
-        const 测量 = await 求值JSON("JSON.stringify((function(){var 行A=window.__h.行('waybill-a'),行B=window.__h.行('waybill-b');function 量(tr){var tds=Array.from(tr.querySelectorAll('td'));var td=tds[0];var btn=td.querySelector('button.wb-title-btn');var text=btn.querySelector('.wb-title-text');var br=btn.getBoundingClientRect(),cr=td.getBoundingClientRect(),rr=tr.getBoundingClientRect();var others=tds.slice(1).map(function(x){return x.getBoundingClientRect();});var overlaps=others.some(function(o){return !(br.right<=o.left+0.5||br.left>=o.right-0.5||br.bottom<=o.top+0.5||br.top>=o.bottom-0.5);});var cs=getComputedStyle(btn);var trRect=text.getBoundingClientRect();return {btn:{left:br.left,right:br.right,top:br.top,bottom:br.bottom,width:br.width,height:br.height},td:{left:cr.left,right:cr.right,top:cr.top,bottom:cr.bottom,width:cr.width,height:cr.height},row:{left:rr.left,right:rr.right,top:rr.top,bottom:rr.bottom},btnScrollWidth:btn.scrollWidth,btnClientWidth:btn.clientWidth,textScrollWidth:text.scrollWidth,textClientWidth:text.clientWidth,textRect:{left:trRect.left,right:trRect.right,width:trRect.width,height:trRect.height},boxSizing:cs.boxSizing,paddingLeft:parseFloat(cs.paddingLeft)||0,paddingRight:parseFloat(cs.paddingRight)||0,borderLeftWidth:parseFloat(cs.borderLeftWidth)||0,borderRightWidth:parseFloat(cs.borderRightWidth)||0,outlineStyle:cs.outlineStyle,outlineWidth:parseFloat(cs.outlineWidth)||0,outlineOffset:parseFloat(cs.outlineOffset)||0,focusVisible:btn.matches(':focus-visible'),active:document.activeElement===btn,overlapsOthers:overlaps};}var box=(行A.closest('.wb-box')||document.querySelector('.wb-box')).getBoundingClientRect();var head=行A.closest('.wb-table').querySelector('thead');return {width:window.innerWidth,overflow:document.documentElement.scrollWidth>window.innerWidth+1,box:{left:box.left,right:box.right,top:box.top,bottom:box.bottom},theadDisplay:head?getComputedStyle(head).display:'',a:量(行A),b:量(行B)};})())");
+        const 测量 = await 求值JSON("JSON.stringify((function(){var 行A=window.__h.行('waybill-a'),行B=window.__h.行('waybill-b');var root=document.querySelector('.wb-root');var rcs=getComputedStyle(root);var containerWidth=root.clientWidth-(parseFloat(rcs.paddingLeft)||0)-(parseFloat(rcs.paddingRight)||0);function 量(tr){var tds=Array.from(tr.querySelectorAll('td'));var td=tds[0];var btn=td.querySelector('button.wb-title-btn');var text=btn.querySelector('.wb-title-text');var main=btn.querySelector('.wb-title-main');var sub=td.querySelector(':scope > .wb-sub');var br=btn.getBoundingClientRect(),cr=td.getBoundingClientRect(),rr=tr.getBoundingClientRect();var others=tds.slice(1).map(function(x){return x.getBoundingClientRect();});var sr=sub?sub.getBoundingClientRect():null;function 重叠(a){return !!a&&others.some(function(o){return !(a.right<=o.left+0.5||a.left>=o.right-0.5||a.bottom<=o.top+0.5||a.top>=o.bottom-0.5);});}var overlaps=重叠(br),subOverlaps=重叠(sr);var cs=getComputedStyle(btn),mcs=getComputedStyle(main),trRect=text.getBoundingClientRect(),mr=main.getBoundingClientRect();return {btn:{left:br.left,right:br.right,top:br.top,bottom:br.bottom,width:br.width,height:br.height},td:{left:cr.left,right:cr.right,top:cr.top,bottom:cr.bottom,width:cr.width,height:cr.height},row:{left:rr.left,right:rr.right,top:rr.top,bottom:rr.bottom,display:getComputedStyle(tr).display},btnScrollWidth:btn.scrollWidth,btnClientWidth:btn.clientWidth,textScrollWidth:text.scrollWidth,textClientWidth:text.clientWidth,textRect:{left:trRect.left,right:trRect.right,width:trRect.width,height:trRect.height},ellipsis:mcs.whiteSpace==='nowrap'&&mcs.overflow==='hidden'&&mcs.textOverflow==='ellipsis',mainScrollWidth:main.scrollWidth,mainClientWidth:main.clientWidth,mainHeight:mr.height,mainTitle:main.getAttribute('title'),label:btn.getAttribute('aria-label')||'',sub:sub?{left:sr.left,right:sr.right,top:sr.top,bottom:sr.bottom,width:sr.width,height:sr.height,text:sub.textContent}:null,subOverlaps:subOverlaps,boxSizing:cs.boxSizing,paddingLeft:parseFloat(cs.paddingLeft)||0,paddingRight:parseFloat(cs.paddingRight)||0,borderLeftWidth:parseFloat(cs.borderLeftWidth)||0,borderRightWidth:parseFloat(cs.borderRightWidth)||0,outlineStyle:cs.outlineStyle,outlineWidth:parseFloat(cs.outlineWidth)||0,outlineOffset:parseFloat(cs.outlineOffset)||0,focusVisible:btn.matches(':focus-visible'),active:document.activeElement===btn,overlapsOthers:overlaps};}var box=(行A.closest('.wb-box')||document.querySelector('.wb-box')).getBoundingClientRect();var head=行A.closest('.wb-table').querySelector('thead');return {width:window.innerWidth,containerWidth:containerWidth,overflow:document.documentElement.scrollWidth>window.innerWidth+1,box:{left:box.left,right:box.right,top:box.top,bottom:box.bottom},theadDisplay:head?getComputedStyle(head).display:'',a:量(行A),b:量(行B)};})())");
         assert.equal(测量.width, 宽);
         assert.equal(测量.overflow, false, "页面不应出现水平溢出：" + 宽);
-        if (宽 <= 640) assert.equal(测量.theadDisplay, "none", "窄屏应进入卡片布局：" + 宽);
-        else assert.notEqual(测量.theadDisplay, "none", "桌面宽度应保留表头布局：" + 宽);
+        if (测量.containerWidth < 480) {
+          assert.equal(测量.theadDisplay, "none", "实际内容盒不足 480 应进入卡片布局：" + 宽);
+          assert.equal(测量.a.row.display, "grid", "卡片行应使用两行网格：" + 宽);
+        } else {
+          assert.notEqual(测量.theadDisplay, "none", "内容盒至少 480 应保留四列表头：" + 宽);
+          assert.notEqual(测量.a.row.display, "grid", "四列布局不应进入窄屏卡片：" + 宽);
+        }
 
         for (const [名, 项] of [["waybill-a", 测量.a], ["waybill-b", 测量.b]]) {
           assert.ok(项.btn.left >= 项.td.left - 0.5, 宽 + " " + 名 + " 按钮左边界超出单元格");
@@ -3717,7 +3722,16 @@ test("C23 标题按钮边界与焦点框：六种宽度、长短标题换行、�
           assert.ok(项.btnScrollWidth <= 项.btnClientWidth + 1, 宽 + " " + 名 + " 标题按钮内部横向溢出");
           assert.ok(项.textScrollWidth <= 项.textClientWidth + 1, 宽 + " " + 名 + " 标题文本横向溢出");
           assert.ok(项.textRect.right <= 项.btn.right + 0.5, 宽 + " " + 名 + " 标题文本超出按钮");
-          assert.ok(项.btn.height > 48, 宽 + " " + 名 + " 长标题应正常换行并撑开高度：" + 项.btn.height);
+          assert.equal(项.ellipsis, true, 宽 + " " + 名 + " 长标题应单行省略");
+          assert.ok(项.mainScrollWidth > 项.mainClientWidth + 1, 宽 + " " + 名 + " 省略标题应保留全文宽度");
+          assert.ok(项.mainHeight <= 32, 宽 + " " + 名 + " 省略标题应保持单行：" + 项.mainHeight);
+          const 预期短号 = 名 === "waybill-a" ? "jia-0000" : "yi-0000";
+          const 预期长标题 = 名 === "waybill-a" ? 长标题[甲配置.sessionId] : 长标题[乙配置.sessionId];
+          assert.ok(项.label.includes("查看详情：") && 项.label.includes(预期短号) && 项.label.includes(预期长标题), 宽 + " " + 名 + " 按钮可访问名应含完整标题与短号");
+          assert.equal(项.mainTitle, 预期长标题, 宽 + " " + 名 + " 省略标题应保留完整名称");
+          assert.ok(项.sub && 项.sub.width > 0 && 项.sub.height > 0 && 项.sub.text.length > 0, 宽 + " " + 名 + " 短号副标题应存在");
+          assert.ok(项.sub.right <= 项.td.right + 0.5 && 项.sub.bottom <= 项.td.bottom + 0.5, 宽 + " " + 名 + " 短号副标题应位于标题单元格内");
+          assert.equal(项.subOverlaps, false, 宽 + " " + 名 + " 短号副标题不应遮盖其他单元格");
           assert.equal(项.overlapsOthers, false, 宽 + " " + 名 + " 标题内容不应遮挡其他单元格");
         }
 
@@ -3757,6 +3771,116 @@ test("C23 标题按钮边界与焦点框：六种宽度、长短标题换行、�
   }
 });
 
+
+test("面板04 紧凑绑定列表：内容宽度断点、长标题省略、不遮盖与真实悬停整行高亮", async () => {
+  const 正常短号 = "abcd1234";
+  const 冲突短号 = "#1234567890";
+  const 长标题文本 = "超长标题".repeat(20);
+  const { d } = 公开绑定样本([
+    { sessionId: "session-panel04-normal", title: "常规标题", sessionShort: 正常短号 },
+    { sessionId: "session-panel04-long", title: 长标题文本, sessionShort: 冲突短号 },
+  ]);
+  try {
+    await 打开页({ 动态: d, 条目们: [] });
+    await 等待条件("document.querySelectorAll('tr[data-binding-status=bound]').length === 2", 4000, "两条公开绑定");
+    const 目标们 = [320, 479, 480, 556, 639, 640];
+    const 视口们 = 目标们.map(w => w + 24 <= 640 ? w + 24 : w + 32);
+    const 测一屏 = () => 求值JSON("JSON.stringify((function () {" +
+      "var root=document.querySelector('.wb-root'), rcs=getComputedStyle(root);" +
+      "var contentWidth=root.clientWidth-(parseFloat(rcs.paddingLeft)||0)-(parseFloat(rcs.paddingRight)||0);" +
+      "var rows=Array.from(document.querySelectorAll('tr[data-binding-status=bound]'));" +
+      "var thead=document.querySelector('.wb-table thead');" +
+      "var headers=Array.from(document.querySelectorAll('.wb-table thead th')).map(function(th){return {text:th.textContent.trim(),fits:th.scrollWidth<=th.clientWidth+1,display:getComputedStyle(th).display};});" +
+      "function rect(el){var r=el.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};}" +
+      "function overlap(a,b){return !(a.right<=b.left+0.5||a.left>=b.right-0.5||a.bottom<=b.top+0.5||a.top>=b.bottom-0.5);}" +
+      "function lineCount(el){var rg=document.createRange();rg.selectNodeContents(el);return new Set(Array.from(rg.getClientRects(),function(r){return Math.round(r.top);})).size;}" +
+      "var data=rows.map(function(tr){" +
+        "var tds=Array.from(tr.querySelectorAll('td'));" +
+        "var btn=tr.querySelector('.wb-title-btn'), main=tr.querySelector('.wb-title-main');" +
+        "var sub=tds[0].querySelector(':scope > .wb-sub'), badge=tds[1].querySelector('.wb-badge');" +
+        "var agent=tds[2], numCell=tds[3], num=tr.querySelector('.wb-num'), unit=tr.querySelector('.wb-num-unit');" +
+        "var br=rect(btn), mr=rect(main), sr=sub?rect(sub):null, bar=badge?rect(badge):null, ar=rect(agent), nr=rect(numCell), rr=rect(tr), tr1=rect(tds[0]);" +
+        "var items=[br,sr,bar,ar,nr].filter(Boolean), conflict=false;" +
+        "for(var i=0;i<items.length;i++)for(var j=i+1;j<items.length;j++)if(overlap(items[i],items[j]))conflict=true;" +
+        "var cs=getComputedStyle(btn), mcs=getComputedStyle(main), scs=sub?getComputedStyle(sub):null, acs=getComputedStyle(agent);" +
+        "return {tdCount:tds.length,height:rr.height,rowDisplay:getComputedStyle(tr).display,btn:br,main:mr,sub:sr,badge:bar,agent:ar,numCell:nr,row:rr,td:tr1,ellipsis:mcs.whiteSpace==='nowrap'&&mcs.overflow==='hidden'&&mcs.textOverflow==='ellipsis',mainScrollWidth:main.scrollWidth,mainClientWidth:main.clientWidth,mainHeight:mr.height,mainTitle:main.getAttribute('title'),mainLines:lineCount(main),subText:sub?sub.textContent:'',subScrollWidth:sub?sub.scrollWidth:0,subClientWidth:sub?sub.clientWidth:0,subWhiteSpace:scs?scs.whiteSpace:'',subOverflow:scs?scs.overflow:'',agentText:agent.textContent,agentLines:lineCount(agent),agentLineHeight:parseFloat(acs.lineHeight)||0,agentHeight:ar.height,numText:num?num.textContent:'',numCellText:numCell.textContent,numUnitDisplay:unit?getComputedStyle(unit).display:'none',contentOverlap:conflict,btnColor:cs.color,mainColor:getComputedStyle(main).color};" +
+      "});" +
+      "var n=data[0];" +
+      "return {contentWidth:contentWidth,theadDisplay:thead?getComputedStyle(thead).display:'',headers:headers,rows:data,normal:{titleX:n.btn.left+n.btn.width/2,titleY:n.btn.top+n.btn.height/2,agentX:n.agent.left+Math.min(10,n.agent.width/2),agentY:n.agent.top+n.agent.height/2,numX:n.numCell.left+n.numCell.width/2,numY:n.numCell.top+n.numCell.height/2}};" +
+    "})())");
+    const 读悬停 = () => 求值JSON("JSON.stringify((function(){var tr=document.querySelectorAll('tr[data-binding-status=bound]')[0];var b=tr.querySelector('.wb-title-btn');var m=tr.querySelector('.wb-title-main');return {rowBg:getComputedStyle(tr).backgroundColor,btnBg:getComputedStyle(b).backgroundColor,btnColor:getComputedStyle(b).color,mainColor:getComputedStyle(m).color};})())");
+    for (let i = 0; i < 目标们.length; i++) {
+      const 目标 = 目标们[i], 视口 = 视口们[i];
+      await 发("Emulation.setDeviceMetricsOverride", { width: 视口, height: 900, deviceScaleFactor: 1, mobile: false }, sid);
+      await 等待条件("window.innerWidth === " + 视口, 2000, "视口 " + 视口);
+      await 求值("new Promise(function(r){requestAnimationFrame(function(){requestAnimationFrame(function(){r(true);});});})");
+      const 测 = await 测一屏();
+      assert.ok(Math.abs(测.contentWidth - 目标) <= 1, "实际内容宽度应覆盖 " + 目标 + "，得到 " + 测.contentWidth);
+      const 两行 = 目标 < 480;
+      assert.equal(测.theadDisplay === "none", 两行, 目标 + " 表头显隐");
+      assert.equal(测.headers.length, 4);
+      if (!两行) assert.ok(测.headers.every(h => h.fits), 目标 + " 四列表头不得截断");
+      for (const [行索引, 行] of 测.rows.entries()) {
+        assert.equal(行.tdCount, 4, 目标 + " 四个原始单元格");
+        assert.equal(行.rowDisplay, 两行 ? "grid" : "table-row", 目标 + " 行布局模式");
+        assert.equal(行.ellipsis, true, 目标 + " 标题单行省略样式");
+        assert.equal(行.contentOverlap, false, 目标 + " 内容列互不遮盖");
+        assert.ok(行.agentLines === 1, 目标 + " Codex · 8位编号应保持单行");
+        assert.ok(行.td.width > 0 && 行.btn.left >= 行.td.left - 0.5 && 行.btn.right <= 行.td.right + 0.5, 目标 + " 标题按钮应在首格真实盒子内");
+        assert.ok(行.btn.right <= 行.row.right + 0.5 && 行.sub.right >= 行.row.left - 0.5 && 行.sub.right <= 行.row.right + 0.5, 目标 + " 内容不得越过行边界");
+        if (两行) {
+          assert.ok(行.btn.bottom <= 行.agent.top + 2, 目标 + " 第一行标题与第二行接入方不得重叠");
+          assert.ok(行.sub.top >= 行.btn.bottom - 2, 目标 + " 短号应在第二行");
+          assert.ok(Math.abs(行.sub.top - 行.agent.top) <= 8, 目标 + " 短号与接入方同处第二行");
+          assert.ok(行.sub.right <= 行.agent.left + 1, 目标 + " 短号不得遮盖接入方");
+          assert.ok(行.btn.right <= 行.badge.left + 1, 目标 + " 标题不得遮盖状态");
+          assert.ok(行.agent.right <= 行.numCell.left + 1, 目标 + " 接入方不得遮盖次数");
+          assert.equal(行.numUnitDisplay, "inline", 目标 + " 窄屏次数应显示单位");
+          assert.equal(行.numText, "0");
+          assert.ok(行.numCellText.includes("次"), 目标 + " 0 次应准确显示");
+        }
+        if (行索引 === 0) assert.equal(行.mainTitle, "常规标题");
+        else {
+          assert.equal(行.mainTitle, 长标题文本, 目标 + " 省略标题保留完整名称");
+          assert.ok(行.mainScrollWidth > 行.mainClientWidth + 1, 目标 + " 长标题应发生省略");
+          assert.equal(行.mainLines, 1, 目标 + " 长标题保持单行");
+          assert.equal(行.subText, 冲突短号, 目标 + " 冲突短号应完整保留");
+          assert.ok(行.subScrollWidth <= 行.subClientWidth + 1, 目标 + " 冲突短号不得丢尾");
+          assert.notEqual(行.subWhiteSpace, "nowrap", 目标 + " 极端短号允许换行");
+        }
+      }
+      const 普通 = 测.rows[0], 长行 = 测.rows[1];
+      assert.ok(普通.agentLines === 1 && 长行.agentLines === 1, 目标 + " 常规接入方保持单行");
+      if (目标 === 556) assert.ok(普通.height >= 50 && 普通.height <= 60, "556 普通行应保持约 55px：" + 普通.height);
+      else if (两行) assert.ok(普通.height <= 66, 目标 + " 普通行不应膨胀：" + 普通.height);
+      else assert.ok(普通.height <= 62, 目标 + " 普通行不应膨胀：" + 普通.height);
+      assert.ok(长行.height <= 普通.height + 2, 目标 + " 长标题不应撑高普通行");
+
+      await 求值("document.activeElement && document.activeElement.blur && document.activeElement.blur(); true");
+      await 发("Input.dispatchMouseEvent", { type: "mouseMoved", x: 测.normal.titleX, y: 测.normal.titleY }, sid);
+      await 睡(30);
+      const 悬标题 = await 读悬停();
+      await 发("Input.dispatchMouseEvent", { type: "mouseMoved", x: 测.normal.agentX, y: 测.normal.agentY }, sid);
+      await 睡(30);
+      const 悬接入方 = await 读悬停();
+      await 发("Input.dispatchMouseEvent", { type: "mouseMoved", x: 测.normal.numX, y: 测.normal.numY }, sid);
+      await 睡(30);
+      const 悬次数 = await 读悬停();
+      await 发("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 }, sid);
+      assert.equal(悬标题.rowBg, 悬接入方.rowBg, 目标 + " 标题与接入方整行高亮一致");
+      assert.equal(悬标题.rowBg, 悬次数.rowBg, 目标 + " 标题与次数整行高亮一致");
+      assert.notEqual(悬标题.rowBg, "rgba(0, 0, 0, 0)", 目标 + " 整行应有可见高亮");
+      assert.equal(悬标题.btnBg, "rgba(0, 0, 0, 0)", 目标 + " 标题按钮悬浮应透明");
+      assert.equal(悬接入方.btnBg, "rgba(0, 0, 0, 0)", 目标 + " 离开标题按钮后仍透明");
+      assert.equal(悬标题.btnColor, 悬接入方.btnColor, 目标 + " 标题按钮悬浮不应独立变色");
+      assert.equal(悬标题.mainColor, 悬接入方.mainColor, 目标 + " 标题文字不应独立变色");
+    }
+    assert.equal(异常们.length, 0);
+  } finally {
+    try { await 发("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 }, sid); } catch (e) {}
+    try { await 发("Emulation.clearDeviceMetricsOverride", {}, sid); } catch (e) {}
+  }
+});
 
 test("C22 教程跨版本切换不复用旧指令的迟到反馈或备用复制", async () => {
   for (const 成功 of [true, false]) {
