@@ -755,6 +755,157 @@ test("派单04.2 错报终态按证据转 needs_review、不留假答复且重�
   assert.equal(投递.length, 投递数);
 });
 
+function 明细体(id) { return Buffer.concat([Buffer.from(id), Buffer.from("WB4:detail", "ascii")]); }
+function 发任务体({ api, 请求头, 证明 }, ref, op, body, 发送 = () => "not_sent", 在位 = () => true) {
+  const msg = 请求头(op, ref, createHash("sha256").update(body).digest("hex"));
+  const challenge = api.开始任务(msg);
+  assert.ok(challenge);
+  const proof = 证明(challenge, msg.header);
+  const receipt = api.处理任务({ ...proof, body: body.toString("base64url") }, 发送, 在位);
+  return receipt && JSON.parse(receipt.payload);
+}
+
+test("派单05.1 忙拒关联指向被拒时原任务，不串号且查询无副作用", async t => {
+  const { api, 请求头, 证明, 绑定1, 投递, 发, db } = 多绑定派单场景(t);
+  const ref = 绑定1.bindingId;
+  const 次数 = () => db.prepare("SELECT sum(calls) n FROM public_invites").get().n;
+  const A = randomUUID(), B = randomUUID(), D = randomUUID();
+  assert.equal((await 发({ ref, id: A, text: "A任务" })).state, "accepted");
+  assert.equal((await 发({ ref, id: B, text: "B任务" })).state, "not_sent");
+  assert.equal(投递.length, 1);
+  assert.equal(次数(), 0);
+  assert.deepEqual(发任务体({ api, 请求头, 证明 }, ref, "status", 明细体(B)),
+    { taskId: B, state: "not_sent", reason: "binding_busy", blockedBy: A });
+  assert.deepEqual(发({ ref, id: B }), { taskId: B, state: "not_sent" });
+  assert.deepEqual(发({ ref, id: B, text: "B任务" }), { taskId: B, state: "not_sent" });
+  assert.deepEqual(发({ ref, id: B, offset: 0 }), { taskId: B, state: "not_sent" });
+  assert.deepEqual(await 发({ ref, id: B, ms: 5 }), { taskId: B, state: "not_sent" });
+  assert.equal(投递.length, 1);
+  assert.equal(次数(), 0);
+  const a项 = 投递.find(x => x.text === "A任务");
+  a项.记领取();
+  assert.equal(次数(), 1);
+  a项.stop.resolve("completed");
+  await new Promise(setImmediate);
+  assert.equal((await 发({ ref, id: A })).state, "completed");
+  assert.equal((await 发({ ref, id: D, text: "D任务" })).state, "accepted");
+  assert.equal(投递.length, 2);
+  assert.deepEqual(发任务体({ api, 请求头, 证明 }, ref, "status", 明细体(B)),
+    { taskId: B, state: "not_sent", reason: "binding_busy", blockedBy: A });
+  assert.equal(次数(), 1);
+  assert.equal(投递.length, 2);
+  投递.find(x => x.text === "D任务").stop.resolve("completed");
+  await new Promise(setImmediate);
+});
+
+test("派单05.1 权限失效、异绑定、非忙拒绝与依据缺失均不附忙因", async t => {
+  const { api, owner, 请求头, 证明, 绑定1, 绑定2, 新增, 投递, 发, db } = 多绑定派单场景(t);
+  const ref1 = 绑定1.bindingId, ref2 = 绑定2.bindingId;
+  const A = randomUUID(), B = randomUUID(), X = randomUUID(), Y = randomUUID();
+  assert.equal((await 发({ ref: ref1, id: A, text: "绑定一A" })).state, "accepted");
+  assert.equal((await 发({ ref: ref1, id: B, text: "绑定一B" })).state, "not_sent");
+  assert.equal((await 发({ ref: ref2, id: X, text: "绑定二X" })).state, "accepted");
+  assert.equal((await 发({ ref: ref2, id: Y, text: "绑定二Y" })).state, "not_sent");
+  assert.deepEqual(发任务体({ api, 请求头, 证明 }, ref1, "status", 明细体(B)),
+    { taskId: B, state: "not_sent", reason: "binding_busy", blockedBy: A });
+  assert.deepEqual(发任务体({ api, 请求头, 证明 }, ref2, "status", 明细体(Y)),
+    { taskId: Y, state: "not_sent", reason: "binding_busy", blockedBy: X });
+  assert.deepEqual(发任务体({ api, 请求头, 证明 }, ref2, "status", 明细体(B)),
+    { taskId: B, state: "unknown" });
+  assert.deepEqual(发任务体({ api, 请求头, 证明 }, ref1, "status", 明细体(Y)),
+    { taskId: Y, state: "unknown" });
+  // 摘要变化或原单缺失时不猜原因。
+  db.prepare("UPDATE public_tasks SET digest=? WHERE task=?").run("f".repeat(64), A);
+  assert.deepEqual(发任务体({ api, 请求头, 证明 }, ref1, "status", 明细体(B)),
+    { taskId: B, state: "not_sent" });
+  db.prepare("UPDATE public_tasks SET digest=? WHERE task=?").run(createHash("sha256")
+    .update(Buffer.concat([Buffer.from(A), Buffer.from("绑定一A")])).digest("hex"), A);
+  db.prepare("DELETE FROM public_tasks WHERE task=?").run(A);
+  assert.deepEqual(发任务体({ api, 请求头, 证明 }, ref1, "status", 明细体(B)),
+    { taskId: B, state: "not_sent" });
+  // 非忙拒绝：正常未投递没有忙拒关联。
+  const 绑定3 = 新增(3), C = randomUUID();
+  assert.equal((await 发({ ref: 绑定3.bindingId, id: C, text: "非忙拒" })).state, "accepted");
+  const C项 = 投递.find(x => x.text === "非忙拒");
+  C项.stop.resolve("not_sent");
+  await new Promise(setImmediate);
+  assert.deepEqual(发任务体({ api, 请求头, 证明 }, 绑定3.bindingId, "status", 明细体(C)),
+    { taskId: C, state: "not_sent" });
+  assert.equal(投递.length, 3);
+  // 权限失效：撤权后不返回忙因或任何任务信息。
+  const 行 = api.列出(owner).find(x => x.bindingId === ref1);
+  assert.equal(api.决定(owner, 行, "revoke", () => true).status, "revoked");
+  assert.deepEqual(发任务体({ api, 请求头, 证明 }, ref1, "status", 明细体(B)),
+    { taskId: B, state: "unavailable" });
+  for (const id of [A, X]) {
+    const 项 = 投递.find(x => x.text === (id === A ? "绑定一A" : "绑定二X"));
+    项.stop.resolve("completed");
+  }
+  await new Promise(setImmediate);
+});
+
+test("派单05.1 忙拒关联容量淘汰与重开不猜原因", async t => {
+  const { api, config, 恢复, 请求头, 证明, 绑定1, 投递, 发, db } = 多绑定派单场景(t);
+  const ref = 绑定1.bindingId;
+  const A = randomUUID(), 被拒们 = Array.from({ length: 129 }, () => randomUUID());
+  assert.equal((await 发({ ref, id: A, text: "容量A" })).state, "accepted");
+  for (const B of 被拒们) assert.equal((await 发({ ref, id: B, text: "容量B" })).state, "not_sent");
+  const 明细 = id => 发任务体({ api, 请求头, 证明 }, ref, "status", 明细体(id));
+  assert.deepEqual(明细(被拒们[0]), { taskId: 被拒们[0], state: "not_sent" });
+  assert.deepEqual(明细(被拒们[1]), { taskId: 被拒们[1], state: "not_sent", reason: "binding_busy", blockedBy: A });
+  assert.deepEqual(明细(被拒们[128]), { taskId: 被拒们[128], state: "not_sent", reason: "binding_busy", blockedBy: A });
+  assert.equal(投递.length, 1);
+  assert.equal(db.prepare("SELECT sum(calls) n FROM public_invites").get().n, 0);
+  const 新 = 创建身份入口(config);
+  恢复(新);
+  assert.deepEqual(发任务体({ api: 新, 请求头, 证明 }, ref, "status", 明细体(被拒们[128])),
+    { taskId: 被拒们[128], state: "not_sent" });
+  assert.equal(投递.length, 1);
+  投递[0].stop.resolve("completed");
+  await new Promise(setImmediate);
+});
+
+test("派单05.1 仅精确 WB4:detail 的已签名 status 可查，旧请求与同文 dispatch 不变", async t => {
+  const { api, 请求头, 证明, 绑定1, 投递, 发 } = 多绑定派单场景(t);
+  const ref = 绑定1.bindingId;
+  const A = randomUUID(), B = randomUUID();
+  assert.equal((await 发({ ref, id: A, text: "精确A" })).state, "accepted");
+  assert.equal((await 发({ ref, id: B, text: "精确B" })).state, "not_sent");
+  const 正确 = 发任务体({ api, 请求头, 证明 }, ref, "status", 明细体(B));
+  assert.deepEqual(正确, { taskId: B, state: "not_sent", reason: "binding_busy", blockedBy: A });
+  for (const 坏 of [
+    Buffer.concat([Buffer.from(B), Buffer.from("WB4:detaiL", "ascii")]),
+    Buffer.concat([Buffer.from(B), Buffer.from("wb4:detail", "ascii")]),
+    Buffer.concat([Buffer.from(B), Buffer.from("WB4:detai1", "ascii")]),
+    Buffer.concat([Buffer.from(B), Buffer.from("WB4:detail ", "ascii")]),
+    Buffer.concat([Buffer.from(B), Buffer.from("WB4:detail", "ascii"), Buffer.from([0])]),
+  ]) assert.equal(发任务体({ api, 请求头, 证明 }, ref, "status", 坏), null);
+  // 签名覆盖请求体：用正确证明但换掉请求体，不得通过校验。
+  const 体 = 明细体(B);
+  const msg = 请求头("status", ref, createHash("sha256").update(体).digest("hex"));
+  const challenge = api.开始任务(msg), proof = 证明(challenge, msg.header);
+  const 篡改 = Buffer.from(体); 篡改[36] = 0x78;
+  assert.equal(api.处理任务({ ...proof, body: 篡改.toString("base64url") }, () => "not_sent", () => true), null);
+  // 等待、普通查询、同号同文 dispatch 都与旧行为一致。
+  assert.deepEqual(await 发({ ref, id: B, ms: 5 }), { taskId: B, state: "not_sent" });
+  assert.deepEqual(发({ ref, id: B }), { taskId: B, state: "not_sent" });
+  assert.deepEqual(发({ ref, id: B, text: "精确B" }), { taskId: B, state: "not_sent" });
+  assert.deepEqual(发({ ref, id: B, offset: 0 }), { taskId: B, state: "not_sent" });
+  // 同文字的普通 dispatch 正常进入执行器，不被当成明细查询。
+  const 同文 = randomUUID(), ref2 = 绑定1.bindingId;
+  assert.equal((await 发({ ref: ref2, id: 同文, text: "WB4:detail" })).state, "not_sent");
+  // 空绑定上同一文字应能正常 accepted，证明 dispatch 分支未被 suffix 拦截。
+  const { 绑定2: 绑定2b, 投递: 投递2, 发: 发2 } = 多绑定派单场景(t);
+  const 文2 = randomUUID();
+  assert.equal((await 发2({ ref: 绑定2b.bindingId, id: 文2, text: "WB4:detail" })).state, "accepted");
+  assert.deepEqual(发2({ ref: 绑定2b.bindingId, id: 文2 }), { taskId: 文2, state: "accepted" });
+  assert.equal(投递2.length, 1);
+  assert.equal(投递2[0].text, "WB4:detail");
+  投递.find(x => x.text === "精确A").stop.resolve("completed");
+  投递2[0].stop.resolve("completed");
+  await new Promise(setImmediate);
+});
+
 test("派单01 在途重载后只能核查，不重复调度，旧收尾不能改写待核查", async t => {
   const { 请求, 投递, config, 恢复, stop } = 派单场景(t);
   assert.equal(请求("原文").state, "accepted");
