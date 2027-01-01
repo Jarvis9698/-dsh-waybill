@@ -34,7 +34,7 @@ const boot = await 加载("dsh-app-boot");
 let ctx = new Context();
 const 根 = realpathSync.native(mkdtempSync(join(tmpdir(), "wb-setup-")));
 // 单独进程模拟持久目录和临时目录分离，所有写入仍留在测试根下。
-if (双包 || (场景.startsWith("B-") && 场景 !== "B-临时目录")) {
+if (双包 || 场景.startsWith("面板05") || (场景.startsWith("B-") && 场景 !== "B-临时目录")) {
   const 临时 = join(根, "tmp");
   mkdirSync(临时);
   process.env.TEMP = process.env.TMP = process.env.TMPDIR = 临时;
@@ -403,6 +403,16 @@ async function 演练() {
     mkdirSync(coord);
     原.push({ id, name: 包名, config: await 初始化个人面板(join(根, "existing-state"), coord) });
   }
+  if (场景 === "面板05-普通") {
+    const data = join(home, "waybill");
+    const parent = join(data, "profiles-v8", "web");
+    const coord = join(data, "coord");
+    mkdirSync(parent, { recursive: true });
+    mkdirSync(coord, { recursive: true });
+    const config = await 初始化个人面板(join(parent, "state"), coord);
+    写准备依据(parent, config);
+    原.push({ id, name: 包名, config });
+  }
   if (场景 === "来源冲突" || 场景 === "B-上层覆盖") writeFileSync(join(home, "cordis.patch.yml"), JSON.stringify([声明]));
   if (场景 === "显式只读" || 场景 === "B-已有只读") 原.push(声明);
   if (场景 === "B-协调冲突") 原.push({ insert: [{ id: "old", name: 包名, disabled: true,
@@ -476,6 +486,58 @@ async function 演练() {
     }
   }
   await 复核(原.find(r => r.id === id)?.config ?? 声明.config, 原);
+  if (场景.startsWith("面板05")) {
+    const config = 原.find(r => r.id === id)?.config ?? 声明.config;
+    const 清单路径 = join(包, "package.json");
+    const 原清单 = JSON.parse(readFileSync(清单路径, "utf8"));
+    const 入口内容 = readFileSync(join(包, "lib", "index.js"));
+    const 面板模块内容 = readFileSync(join(包, "lib", "panel.js"));
+    const 面板脚本内容 = readFileSync(join(包, "lib", "client.js"));
+    const 包补丁内容 = readFileSync(join(包, "cordis.patch.yml"));
+    const 原origin = origin;
+    const 服务器 = 服务身份(ctx.get("webServer"));
+    const 管理器 = 服务身份(ctx.get("hmr"));
+    const 原进程 = process.pid;
+    const 读版本 = async () => {
+      const r = await 请求("overview");
+      assert.equal(r.status, 200);
+      const x = await r.json();
+      assert.equal(typeof x.pluginVersion, "string");
+      return x.pluginVersion;
+    };
+    assert.equal(await 读版本(), 原清单.version, "更新前旧路由应报告原版本");
+    const 基线 = await 管理器.runExclusive(async () => 管理器.reconcileProfile(["waybill-panel"]));
+    assert.deepEqual(基线.pending, [], "基线重组不得有 pending");
+    assert.equal(基线.restartReason, undefined, "基线重组不得要求重启");
+    assert.equal(await 读版本(), 原清单.version, "基线重组后旧版本保持不变");
+    const 换版 = async 版本 => {
+      const 当前版本 = await 读版本();
+      const 新清单 = { ...原清单, version: 版本 };
+      writeFileSync(清单路径, JSON.stringify(新清单, null, 2) + "\n");
+      await 等待(150);
+      assert.equal(await 读版本(), 当前版本, "仅改清单、重组前旧路由仍应报告旧版本");
+      assert.deepEqual(JSON.parse(readFileSync(清单路径, "utf8")), 新清单, "只改清单版本");
+      assert.ok(readFileSync(join(包, "lib", "index.js")).equals(入口内容), "入口脚本不得被改动");
+      assert.ok(readFileSync(join(包, "lib", "panel.js")).equals(面板模块内容), "面板模块不得被改动");
+      assert.ok(readFileSync(join(包, "lib", "client.js")).equals(面板脚本内容), "面板脚本不得被改动");
+      assert.ok(readFileSync(join(包, "cordis.patch.yml")).equals(包补丁内容), "包补丁不得被改动");
+      const 结果 = await 管理器.runExclusive(async () => 管理器.reconcileProfile(["waybill-panel"]));
+      assert.deepEqual(结果.pending, [], "连续清单更新后重组不得有 pending");
+      assert.equal(结果.restartReason, undefined, "连续清单更新不得要求重启");
+      await 复核(config, 原);
+      assert.equal(await 读版本(), 版本, "重组后同一服务唯一入口应报告新版本");
+      assert.equal(origin, 原origin, "不得更换服务地址");
+      assert.equal(服务身份(ctx.get("webServer")), 服务器, "不得重启网络服务");
+      assert.equal(服务身份(ctx.get("hmr")), 管理器, "不得重启或替换 HMR 管理器");
+      assert.equal(process.pid, 原进程, "不得重启进程");
+      assert.equal(取管理站摘要(ctx).有路由, true);
+      assert.equal(取管理站摘要(ctx).成员数, 1);
+      assert.deepEqual(条目().options.config, config, "原配置应保留");
+    };
+    await 换版("0.8.1");
+    await 换版("0.8.2");
+    return;
+  }
   if (双包) return 双包.演练({ 场景, 样本, 根, home, 包, patchPath, ce, 管理器, 条目, 声明, 原, 复核, 请求, origin, 设置 });
   if (场景.startsWith("B-")) {
     const fixed = join(home, "waybill", "profiles-v8", "web");

@@ -13,6 +13,16 @@ const 接口 = ["全新", "多插件", "失权", "并发", "拒绝", "残留", "
   "临时目录", "协调缺失", "协调创建失败", "库文件失败", "缺库重启", "兼容变化", "配置写入失败", "双登录",
   "手工旧库", "上层覆盖", "实际仓库", "缺代理", "代理更换",
   "跨代覆盖", "跨代重装", "跨代占位", "跨代变化", "跨代在用", "跨代待补记", "跨代损坏", "跨代中断"];
+test("面板05 热更新版本核对 · 普通模式", { timeout: 90000 }, async () => {
+  const { NODE_TEST_CONTEXT, ...env } = process.env;
+  await promisify(execFile)(process.execPath, ["--expose-internals", 演练, "面板05-普通"],
+    { windowsHide: true, timeout: 80000, env });
+});
+test("面板05 热更新版本核对 · 只读入口", { timeout: 90000 }, async () => {
+  const { NODE_TEST_CONTEXT, ...env } = process.env;
+  await promisify(execFile)(process.execPath, ["--expose-internals", 演练, "面板05-只读"],
+    { windowsHide: true, timeout: 80000, env });
+});
 for (const 场景 of [...机制, ...接口.map(s => "B-" + s)]) {
   test("RC4-" + (场景.startsWith("B-") ? "B" : "A") + " 首次准备 · " + 场景, { timeout: 60000 }, async () => {
     const { NODE_TEST_CONTEXT, ...env } = process.env;
