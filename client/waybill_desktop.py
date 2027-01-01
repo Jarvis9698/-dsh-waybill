@@ -16,9 +16,12 @@ from waybill_install import _放包, _预检, _替换, 拟配置
 from waybill_runtime import 检查解释器, 启用
 
 
-# 同代只接受逐项复验过的来源。这里登记的是 de714c0 的协议 2 工作包，并非外层安装器。
+# 同代只接受逐项复验过的来源：de714c0 与试用03 的 RC.3 协议 2 工作包，并非外层安装器。
 # 固定入口和依赖仍须逐字节等于本包，不能通过修改用户配置选择来源。
-_可更新来源 = frozenset({"334d597c42710a0ce5c5620a6cdea613a66d8dbf7c542163eaff5874c5774a98"})
+_可更新来源 = frozenset({
+    "334d597c42710a0ce5c5620a6cdea613a66d8dbf7c542163eaff5874c5774a98",
+    "95095d61005c27666262c16e8c0ba81dd1c2b8fcecb81c36a4c3ce74573ced6d",
+})
 
 
 def _摘要(data):

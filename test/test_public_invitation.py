@@ -114,6 +114,247 @@ class 公开申请(unittest.TestCase):
         self.assertEqual(收到(result)["status"], "not_submitted")
         self.assertFalse(log)
 
+    def _调任务(self, tool, args, 发送, tid=甲):
+        def 通道(source, *, 允许新建):
+            self.assertFalse(允许新建)
+            return 档案, 发送
+        return 收到(mcp.调用(dict(请求(tid), name=tool, arguments=args), self.store, 通道))
+
+    def _登记原任务(self, 来源, binding, short, text=b"orig"):
+        op, task = self.store.原任务(来源, 档案, binding, short, text)
+        self.assertEqual(op, "dispatch")
+        return task
+
+    def test_05_2_正常忙拒补查返回原因与可用原短号且旧接口不改(self):
+        atask = self._登记原任务(("codex", 甲), 乙, "a_key")
+        btask = str(uuid.uuid5(uuid.UUID(档案), 乙 + "/b_key"))
+        calls = []
+        def 发送(msg):
+            calls.append(msg)
+            body = msg.get("body", b"")
+            if msg["op"] == "dispatch":
+                return dict(taskId=btask, state="not_sent")
+            if msg["op"] == "reply":
+                return dict(taskId=btask, state="not_sent")
+            if body == btask.encode() + b"WB4:detail":
+                self.assertEqual(msg, dict(op="status", bindingId=乙, body=body,
+                                           requestId=hashlib.sha256(body).hexdigest()))
+                return dict(taskId=btask, state="not_sent", reason="binding_busy", blockedBy=atask)
+            return dict(taskId=btask, state="not_sent")
+        r = self._调任务("waybill_send", dict(bindingId=乙, taskKey="b_key", instruction="B", waitSeconds=0), 发送)
+        self.assertEqual(r, dict(status="not_sent", taskKey="b_key", reason="binding_busy", blockedByTaskKey="a_key"))
+        self.assertEqual([m["op"] for m in calls], ["dispatch", "status"])
+        self.assertNotIn(atask, json.dumps(r, ensure_ascii=False))
+        self.assertNotIn(btask, json.dumps(r, ensure_ascii=False))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM tasks").fetchone()[0], 2)
+        for tool, args, ops in [
+            ("waybill_status", dict(bindingId=乙, taskKey="b_key"), ["status", "status"]),
+            ("waybill_wait", dict(bindingId=乙, taskKey="b_key"), ["status", "status"]),
+        ]:
+            calls.clear()
+            r = self._调任务(tool, args, 发送)
+            self.assertEqual(r, dict(status="not_sent", taskKey="b_key", reason="binding_busy", blockedByTaskKey="a_key"), tool)
+            self.assertEqual([m["op"] for m in calls], ops, tool)
+            self.assertEqual(len([m for m in calls if m.get("body", b"")[36:] == b"WB4:detail"]), 1, tool)
+        calls.clear()
+        r = self._调任务("waybill_reply", dict(bindingId=乙, taskKey="b_key"), 发送)
+        self.assertEqual(r, dict(status="not_sent", taskKey="b_key"))
+        self.assertEqual([m["op"] for m in calls], ["reply"])
+
+    def test_05_2_本地映射跨对话错绑定无记录或损坏不猜短号(self):
+        btask = str(uuid.uuid5(uuid.UUID(档案), 乙 + "/b_key"))
+        busy = dict(taskId=btask, state="not_sent", reason="binding_busy")
+        def 查(来源, 发送, blockedBy):
+            self.db.execute("DELETE FROM tasks")
+            self.db.commit()
+            self._登记原任务(来源, 乙, "b_key", b"B")
+            calls = []
+            def 网络(msg):
+                calls.append(msg)
+                if msg.get("body", b"") == btask.encode() + b"WB4:detail":
+                    return dict(busy, blockedBy=blockedBy)
+                return dict(taskId=btask, state="not_sent")
+            r = self._调任务("waybill_status", dict(bindingId=乙, taskKey="b_key"), 网络, tid=来源[1])
+            self.assertEqual(r, dict(status="not_sent", taskKey="b_key", reason="binding_busy"))
+            self.assertEqual([m["op"] for m in calls], ["status", "status"])
+            self.assertNotIn(blockedBy, json.dumps(r, ensure_ascii=False))
+        # 跨对话：A 映射在另一条对话，当前对话不能借用。
+        atask = str(uuid.uuid5(uuid.UUID(档案), 乙 + "/a_key"))
+        self.db.execute("DELETE FROM tasks"); self.db.commit()
+        self._登记原任务(("codex", 甲), 乙, "a_key")
+        self._登记原任务(("codex", 乙), 乙, "b_key", b"B")
+        calls = []
+        def 跨(msg):
+            calls.append(msg)
+            if msg.get("body", b"") == btask.encode() + b"WB4:detail":
+                return dict(busy, blockedBy=atask)
+            return dict(taskId=btask, state="not_sent")
+        self.assertEqual(self._调任务("waybill_status", dict(bindingId=乙, taskKey="b_key"), 跨, tid=乙),
+                         dict(status="not_sent", taskKey="b_key", reason="binding_busy"))
+        # 错绑定：A 映射属于另一绑定。
+        self.db.execute("DELETE FROM tasks"); self.db.commit()
+        wrong = str(uuid.uuid5(uuid.UUID(档案), 甲 + "/a_key"))
+        self._登记原任务(("codex", 甲), 甲, "a_key")
+        self._登记原任务(("codex", 甲), 乙, "b_key", b"B")
+        calls.clear()
+        def 错绑(msg):
+            calls.append(msg)
+            if msg.get("body", b"") == btask.encode() + b"WB4:detail":
+                return dict(busy, blockedBy=wrong)
+            return dict(taskId=btask, state="not_sent")
+        self.assertEqual(self._调任务("waybill_status", dict(bindingId=乙, taskKey="b_key"), 错绑),
+                         dict(status="not_sent", taskKey="b_key", reason="binding_busy"))
+        # 无记录：服务给出合法 A 号，本地没有映射。
+        self.db.execute("DELETE FROM tasks"); self.db.commit()
+        self._登记原任务(("codex", 甲), 乙, "b_key", b"B")
+        missing = str(uuid.uuid5(uuid.UUID(档案), 乙 + "/missing"))
+        calls.clear()
+        def 无记(msg):
+            calls.append(msg)
+            if msg.get("body", b"") == btask.encode() + b"WB4:detail":
+                return dict(busy, blockedBy=missing)
+            return dict(taskId=btask, state="not_sent")
+        self.assertEqual(self._调任务("waybill_status", dict(bindingId=乙, taskKey="b_key"), 无记),
+                         dict(status="not_sent", taskKey="b_key", reason="binding_busy"))
+        # 本地映射的重算任务号不符：不输出短号。
+        self.db.execute("DELETE FROM tasks"); self.db.commit()
+        self._登记原任务(("codex", 甲), 乙, "a_key")
+        self._登记原任务(("codex", 甲), 乙, "b_key", b"B")
+        corrupted = str(uuid.uuid4())
+        self.db.execute("UPDATE tasks SET task=? WHERE short='a_key'", (corrupted,))
+        self.db.commit()
+        calls.clear()
+        def 坏映射(msg):
+            calls.append(msg)
+            if msg.get("body", b"") == btask.encode() + b"WB4:detail":
+                return dict(busy, blockedBy=corrupted)
+            return dict(taskId=btask, state="not_sent")
+        self.assertEqual(self._调任务("waybill_status", dict(bindingId=乙, taskKey="b_key"), 坏映射),
+                         dict(status="not_sent", taskKey="b_key", reason="binding_busy"))
+
+    def test_05_2_旧端坏回执断线保留基础回执且只补查一次(self):
+        atask = self._登记原任务(("codex", 甲), 乙, "a_key")
+        btask_str = self._登记原任务(("codex", 甲), 乙, "b_key", b"B")
+        btask = str(uuid.uuid5(uuid.UUID(档案), 乙 + "/b_key"))
+        self.assertEqual(btask_str, btask)
+        variants = [
+            ("旧端", lambda b, m: dict(taskId=btask, state="not_sent")),
+            ("缺字段", lambda b, m: dict(taskId=btask, state="not_sent", reason="binding_busy")),
+            ("多字段", lambda b, m: dict(taskId=btask, state="not_sent", reason="binding_busy", blockedBy=atask, extra=1)),
+            ("错任务", lambda b, m: dict(taskId=甲, state="not_sent", reason="binding_busy", blockedBy=atask)),
+            ("错状态", lambda b, m: dict(taskId=btask, state="completed", reason="binding_busy", blockedBy=atask)),
+            ("错原因", lambda b, m: dict(taskId=btask, state="not_sent", reason="other", blockedBy=atask)),
+            ("同号", lambda b, m: dict(taskId=btask, state="not_sent", reason="binding_busy", blockedBy=btask)),
+            ("非法号", lambda b, m: dict(taskId=btask, state="not_sent", reason="binding_busy", blockedBy="not-task")),
+            ("坏类型", lambda b, m: dict(taskId=btask, state="not_sent", reason="binding_busy", blockedBy=1)),
+            ("断线", lambda b, m: (_ for _ in ()).throw(ConnectionError())),
+        ]
+        for 名称, 细节 in variants:
+            calls = []
+            def 网络(msg):
+                calls.append(msg)
+                if msg.get("body", b"") == btask.encode() + b"WB4:detail":
+                    return 细节(msg["body"], msg)
+                return dict(taskId=btask, state="not_sent")
+            r = self._调任务("waybill_status", dict(bindingId=乙, taskKey="b_key"), 网络)
+            self.assertEqual(r, dict(status="not_sent", taskKey="b_key"), 名称)
+            self.assertEqual([m["op"] for m in calls], ["status", "status"], 名称)
+            self.assertEqual(len(calls), 2, 名称)
+            self.assertNotIn("blockedBy", json.dumps(r), 名称)
+        # 明细失败不补发，主回执仍是基础 not_sent。
+        self.db.execute("DELETE FROM tasks WHERE short='b_key'")
+        self.db.commit()
+        calls = []
+        def 发送失败(msg):
+            calls.append(msg)
+            if msg["op"] == "dispatch":
+                return dict(taskId=btask, state="not_sent")
+            raise ConnectionError()
+        r = self._调任务("waybill_send", dict(bindingId=乙, taskKey="b_key", instruction="B", waitSeconds=0), 发送失败)
+        self.assertEqual(r, dict(status="not_sent", taskKey="b_key"))
+        self.assertEqual([m["op"] for m in calls], ["dispatch", "status"])
+
+    def test_05_2_预算不足不补查(self):
+        self._登记原任务(("codex", 甲), 乙, "a_key")
+        btask = self._登记原任务(("codex", 甲), 乙, "b_key", b"B")
+        for tool, args, advance in [
+            ("waybill_status", dict(bindingId=乙, taskKey="b_key"), 15.0),
+            ("waybill_wait", dict(bindingId=乙, taskKey="b_key", waitSeconds=1), 2.0),
+        ]:
+            calls = []
+            clock = [0.0]
+            def 网络(msg):
+                calls.append(msg)
+                clock[0] = advance
+                return dict(taskId=btask, state="not_sent")
+            with patch.object(mcp.time, "monotonic", side_effect=lambda: clock[0]):
+                r = self._调任务(tool, args, 网络)
+            self.assertEqual(r, dict(status="not_sent", taskKey="b_key"), tool)
+            self.assertEqual([m["op"] for m in calls], ["status"], tool)
+            self.assertNotIn("reason", r)
+
+    def test_05_2_零等待十四点九秒取通道或主请求耗时耗尽预算不补查(self):
+        self._登记原任务(("codex", 甲), 乙, "a_key")
+        for 方式, 标签 in (("取通道", "channel"), ("主请求", "main")):
+            calls = []
+            clock = [0.0]
+            def 网络(msg):
+                calls.append(msg)
+                if 方式 == "主请求":
+                    clock[0] = 14.9
+                return dict(taskId=msg["body"][:36].decode(), state="not_sent")
+            def 取通道(source, *, 允许新建):
+                self.assertFalse(允许新建)
+                if 方式 == "取通道":
+                    clock[0] = 14.9
+                return 档案, 网络
+            with patch.object(mcp.time, "monotonic", side_effect=lambda: clock[0]):
+                r = 收到(mcp.调用(dict(请求(), name="waybill_send",
+                                      arguments=dict(bindingId=乙, taskKey="b_" + 标签,
+                                                     instruction="B", waitSeconds=0)),
+                                  self.store, 取通道))
+            self.assertEqual(r, dict(status="not_sent", taskKey="b_" + 标签), 方式)
+            self.assertEqual([m["op"] for m in calls], ["dispatch"], 方式)
+            self.assertNotIn("reason", r, 方式)
+
+    def test_05_2_服务预检耗时计入预算不补查(self):
+        import waybill_worker as worker
+        atask = str(uuid.uuid5(uuid.UUID(档案), 乙 + "/a_key"))
+        clock = [0.0]
+        calls = []
+        def 网络(msg):
+            calls.append(msg)
+            task_id = msg["body"][:36].decode()
+            if msg.get("body", b"")[36:] == b"B":
+                return dict(taskId=task_id, state="not_sent")
+            if msg.get("body", b"")[36:] == b"WB4:detail":
+                return dict(taskId=task_id, state="not_sent", reason="binding_busy", blockedBy=atask)
+            return dict(taskId=task_id, state="not_sent")
+        class 假档:
+            def 核对服务(self):
+                clock[0] = 7.0
+            def 取通道(self, 来源, *, 允许新建):
+                self.asserted = (来源, 允许新建)
+                return 档案, 网络
+        fake = 假档()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "endpoint.json").write_text(json.dumps(dict(
+                service=dict(service=档案, serverKey="fixture"), port=12345)), encoding="utf-8")
+            with closing(sqlite3.connect(root / "requests.sqlite")) as db:
+                db.execute("CREATE TABLE requests (program TEXT NOT NULL, thread TEXT NOT NULL, invite TEXT NOT NULL, client TEXT NOT NULL, request TEXT NOT NULL UNIQUE, PRIMARY KEY(program,thread,invite)) STRICT")
+                db.execute("CREATE TABLE tasks (program TEXT NOT NULL, thread TEXT NOT NULL, short TEXT NOT NULL, client TEXT NOT NULL, binding TEXT NOT NULL, task TEXT NOT NULL UNIQUE, digest TEXT NOT NULL, PRIMARY KEY(program,thread,short)) STRICT")
+                db.execute("CREATE TABLE profiles (program TEXT NOT NULL, thread TEXT NOT NULL, client TEXT NOT NULL, public TEXT NOT NULL, sealed TEXT NOT NULL, PRIMARY KEY(program,thread)) STRICT")
+                db.commit()
+            params = dict(请求(), name="waybill_send",
+                          arguments=dict(bindingId=乙, taskKey="b_key", instruction="B", waitSeconds=0))
+            with patch.object(worker, "配对入口", return_value=fake), \
+                    patch.object(worker.time, "monotonic", side_effect=lambda: clock[0]):
+                r = 收到(worker.执行(root, params))
+            self.assertEqual(r, dict(status="not_sent", taskKey="b_key"))
+            self.assertEqual([m["op"] for m in calls], ["dispatch"])
+            self.assertEqual(clock[0], 7.0)
+
     def test_任务参数错误不取档不联网(self):
         base = dict(bindingId=乙, taskKey="t1", instruction="a")
         for invalid in (dict(instruction=" "), dict(instruction="a\0"), dict(instruction="中"*5462),

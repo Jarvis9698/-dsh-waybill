@@ -17,6 +17,8 @@ from waybill_entry import _唯一, _答复, 标准输入服务, 等待秒数
 
 _对话 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 _邀请 = re.compile(r"WB-[0-9a-f]{32}")
+_任务号 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[45][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+_短号 = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 
 
 def _来源(meta):
@@ -81,6 +83,28 @@ class 原申请:
         finally:
             if self.db.in_transaction:
                 self.db.execute("ROLLBACK")
+
+    def 核对原任务短号(self, 来源, client, binding, task, 当前短号):
+        try:
+            rows = self.db.execute(
+                "SELECT short,digest FROM tasks WHERE program=? AND thread=? AND client=? AND binding=? AND task=?",
+                (*来源, client, binding, task)).fetchall()
+        except sqlite3.Error:
+            return None
+        if len(rows) != 1:
+            return None
+        short, digest = rows[0]
+        if (not isinstance(short, str) or not _短号.fullmatch(short) or short == 当前短号
+                or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+                or not _绑定号(client) or not _绑定号(binding)
+                or not isinstance(task, str) or not _任务号.fullmatch(task)):
+            return None
+        try:
+            if str(uuid.uuid5(uuid.UUID(client), binding + "/" + short)) != task:
+                return None
+        except (ValueError, TypeError):
+            return None
+        return short
 
     def 取得(self, 来源, invite, client):
         if self.db.in_transaction:
@@ -213,7 +237,43 @@ def 读答复(发送, binding, task, short, offset, limit):
     raise ValueError()
 
 
-def 任务(params, 请求库, 取通道):
+def _明细预算足(起点, until, 秒数):
+    now = time.monotonic()
+    if 秒数 and now >= until:
+        return False
+    # 15 秒保护预算扣除已消耗，并预留两次本机交换(各3秒)及启动、查库、输出余量共9秒。
+    return now - 起点 <= 15 + 秒数 - 9
+
+
+def _补查忙因(发送, 请求库, 来源, client, binding, task, short):
+    try:
+        body = task.encode("ascii") + b"WB4:detail"
+        r = 发送(dict(op="status", bindingId=binding, body=body,
+                     requestId=hashlib.sha256(body).hexdigest()))
+    except Exception:
+        return None
+    if (not isinstance(r, dict) or set(r) != {"taskId", "state", "reason", "blockedBy"}
+            or r.get("taskId") != task or r.get("state") != "not_sent"
+            or r.get("reason") != "binding_busy"):
+        return None
+    blocked = r.get("blockedBy")
+    if not isinstance(blocked, str) or not _任务号.fullmatch(blocked) or blocked == task:
+        return None
+    key = None
+    try:
+        lookup = getattr(请求库, "核对原任务短号", None)
+        if callable(lookup):
+            key = lookup(来源, client, binding, blocked, short)
+    except Exception:
+        key = None
+    if not isinstance(key, str) or not _短号.fullmatch(key) or key == short:
+        return _答复("not_sent", taskKey=short, reason="binding_busy")
+    return _答复("not_sent", taskKey=short, reason="binding_busy", blockedByTaskKey=key)
+
+
+def 任务(params, 请求库, 取通道, 起点=None):
+    if 起点 is None:
+        起点 = time.monotonic()
     args = params.get("arguments")
     派单 = params["name"] == "waybill_send"
     秒数 = 等待秒数(params)
@@ -262,6 +322,12 @@ def 任务(params, 请求库, 取通道):
             if set(r) != {"taskId", "state"} or r["taskId"] != task or r["state"] not in _状态集:
                 raise ValueError()
             if not 秒数 or r["state"] not in ("accepted", "running"):
+                if (r["state"] == "not_sent"
+                        and params["name"] in ("waybill_send", "waybill_status", "waybill_wait")
+                        and _明细预算足(起点, until, 秒数)):
+                    忙因 = _补查忙因(发送, 请求库, 来源, client, binding, task, short)
+                    if 忙因 is not None:
+                        return 忙因
                 return _答复(r["state"], taskKey=short)
             now = time.monotonic()
             if now >= until or (ms and until - now < 0.002):
@@ -275,9 +341,11 @@ def 任务(params, 请求库, 取通道):
     return _答复("unknown", taskKey=short, next="check_original")
 
 
-def 调用(params, 请求库, 取通道):
+def 调用(params, 请求库, 取通道, 起点=None):
+    if 起点 is None:
+        起点 = time.monotonic()
     if params.get("name") in ("waybill_send", "waybill_status", "waybill_wait", "waybill_reply"):
-        return 任务(params, 请求库, 取通道)
+        return 任务(params, 请求库, 取通道, 起点)
     if params.get("name") != "waybill_list":
         return 申请(params, 请求库, 取通道)
     args = params.get("arguments", {})

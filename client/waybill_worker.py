@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import threading
+import time
 
 import cryptography
 from waybill_entry import _唯一, _答复, 根目录, 读取, 文件检查
@@ -34,6 +35,8 @@ def 读取端口(cfg):
 
 
 def 执行(root, params, 断开=None, *, 构建号=None):
+    # 服务预检前开始计预算，包含预检耗时；该起点只由内部传递，不接受模型参数。
+    起点 = time.monotonic()
     # 只重开原库，避免文件丢失后生成新身份或遗忘旧请求。
     path = root / "requests.sqlite"
     db = None
@@ -62,7 +65,7 @@ def 执行(root, params, 断开=None, *, 构建号=None):
             return _答复("not_submitted", reason="service_unavailable")
         if params is None:
             return {"ready": True}
-        return 调用(params, requests, store.取通道)
+        return 调用(params, requests, store.取通道, 起点)
     finally:
         db.close()
 
