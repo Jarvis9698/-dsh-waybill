@@ -1,23 +1,50 @@
 {
   "name": "dsh-waybill",
-  "version": "0.6.0",
-  "description": "给 DSH 会话开运单：外部强模型派活，会话实现，带回可签收的 Git 交付记录。",
+  "version": "0.8.0",
+  "description": "将外部智能体对话与 DSH 对话绑定，发送任务、等待完成并按需读取答复。",
   "type": "module",
   "main": "./lib/index.js",
   "exports": {
-    ".": { "default": "./lib/index.js" },
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml"
   },
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" }
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
+    }
   },
   "peerDependencies": {
     "@deepseek-ai/dsh": "*"
   },
-  "engines": { "node": ">=22", "dsh": ">=0.3.0-rc.2 <0.4.0" },
-  "files": ["lib", "cordis.patch.yml", "README.md"],
-  "keywords": ["dsh", "dsh-plugin", "deepseek-harness", "agent", "handoff", "git", "code-review"],
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.3.0-rc.2 <0.4.0"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "agent",
+    "handoff"
+  ],
   "license": "MIT",
   "homepage": "https://github.com/Jarvis9698/-dsh-waybill#readme",
   "repository": {

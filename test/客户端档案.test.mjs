@@ -1,0 +1,743 @@
+import assert from "node:assert/strict";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
+import { 外部对话短号 } from "../lib/panel-targets.js";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { 创建身份入口 } from "../lib/client-identity.js";
+import { 创建提问保护 } from "../lib/panel-host.js";
+
+const 密钥 = () => generateKeyPairSync("ed25519");
+const 导出 = pair => pair.publicKey.export({ format: "der", type: "spki" }).toString("hex");
+const 签名 = (pair, ...values) => sign(null, Buffer.from(JSON.stringify(["waybill-id-v2", ...values])), pair.privateKey).toString("hex");
+
+function 场景(t) {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const owner = {}, program = 密钥(), profile = 密钥(), service = randomUUID();
+  const 时间 = { now: Date.now() };
+  const config = { db, service, 服务私钥: 密钥().privateKey, 时钟: () => 时间.now,
+    允许配对: x => x === owner, 核对管理: x => x === owner, 核对目标: () => !时间.占用,
+    目标简称: () => "同名示例🧵".repeat(8) };
+  const api = 创建身份入口(config);
+  const record = { service, installation: randomUUID(), program: "codex", programKey: 导出(program) };
+  const { inviteId } = api.生成(owner, { sessionId: "fixture", createdAt: 1, revision: 1 });
+  const threadId = randomUUID();
+  const source = createHash("sha256").update(JSON.stringify(["waybill-id-v2", "source", service, "codex", threadId])).digest("hex");
+  const header = [service, record.installation, source, randomUUID(),
+    导出(profile), "apply", inviteId, randomUUID(), randomBytes(16).toString("hex")];
+  function 开始(h = header, key = program, 入口 = api) {
+    return 入口.交换({ action: "begin", header: h, signature: 签名(key, "begin", ...h) });
+  }
+  function 证明({ nonce, deadline }, h = header, key = profile) {
+    return { action: "finish", nonce, proof: 签名(key, "prove", ...h, nonce, deadline),
+      ...(h[5] === "apply" && { threadId }) };
+  }
+  return { api, owner, 时间, config, program, record, header, 开始, 证明, db, view: () => api.管理(owner, inviteId) };
+}
+
+test("只有管理端能配对，同一程序不覆盖原安装，不接受另一服务", t => {
+  const { api, owner, config, record, 开始, db } = 场景(t);
+  assert.equal(api.配对({}, record), false);
+  assert.equal(api.配对(owner, { ...record, scope: randomBytes(32).toString("hex") }), false);
+  assert.equal(api.配对(owner, { ...record, account: "ignored" }), false);
+  assert.equal(开始(), null);
+  assert.equal(api.配对(owner, record), true);
+  assert.equal(api.配对(owner, record), true);
+  assert.equal(api.配对(owner, { ...record, programKey: 导出(密钥()), installation: randomUUID() }), false);
+  assert.equal(api.配对(owner, { ...record, program: "other", programKey: 导出(密钥()), installation: randomUUID() }), true);
+  assert.equal(db.prepare("SELECT count(*) n FROM paired_programs").get().n, 2);
+  assert.equal(开始(undefined, 密钥()), null);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM verified_profiles").get().n, 0);
+  assert.throws(() => 创建身份入口({ ...config, service: randomUUID() }));
+  assert.throws(() => 创建身份入口({ ...config, 服务私钥: 密钥().privateKey }));
+  db.exec("DELETE FROM identity_service");
+  assert.throws(() => 创建身份入口(config));
+});
+
+test("原生号与已核验的来源不符时不登记，拒绝后清除申请显示号", t => {
+  const { api, owner, record, 开始, 证明, db, view } = 场景(t);
+  api.配对(owner, record);
+  for (const threadId of [undefined, randomUUID(), "bad"]) {
+    assert.equal(api.交换({ ...证明(开始()), threadId }), null);
+    assert.equal(view().status, "open");
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM verified_profiles").get().n, 0);
+  }
+  const proof = 证明(开始());
+  const result = JSON.parse(api.交换(proof).payload);
+  assert.equal(result.status, "pending");
+  assert.ok(!JSON.stringify(result).includes(proof.threadId));
+  const [row] = api.列出(owner);
+  assert.equal(row.threadId, proof.threadId);
+  assert.equal(api.申请程序(row.clientId, randomUUID()), undefined);
+  assert.equal(api.申请程序(row.clientId, row.threadId), "codex");
+  api.管理(owner, row.inviteId, "reject", row.requestId);
+  assert.equal(db.prepare("SELECT thread_id FROM public_invites").get().thread_id, null);
+});
+
+function 待审批(t) {
+  const env = 场景(t);
+  const { api, record, owner, 开始, 证明, header } = env;
+  api.配对(owner, record);
+  assert.equal(JSON.parse(api.交换(证明(开始())).payload).status, "pending");
+  const [row] = api.列出(owner), 保护 = new Set();
+  function 恢复(服务) {
+    服务.恢复保护(rows => {
+      保护.clear();
+      for (const x of rows) 保护.add(x.target);
+    });
+  }
+  function 查(服务, h = header, key) {
+    const data = [...h];
+    data[5] = "check";
+    return JSON.parse(服务.交换(证明(开始(data, undefined, 服务), data, key)).payload);
+  }
+  return { ...env, row, 保护, 恢复, 查 };
+}
+
+test("身份02 批准必须持有完整同版快照、有效档案和保护，停用后仅可解绑", t => {
+  const { api, db, owner, row, 恢复, 查, 保护, config, header } = 待审批(t);
+  const approve = (r = row) => api.决定(owner, r, "approve", () => true);
+  assert.equal(approve(), null);
+  恢复(api);
+  assert.equal(api.决定({}, row, "approve", () => true), null);
+  assert.equal(api.决定(owner, row, "approve", () => false), null);
+  for (const field of Object.keys(row)) assert.equal(approve({ ...row, [field]: "changed" }), null, field);
+  db.exec("UPDATE verified_profiles SET active=0");
+  assert.equal(approve(), null);
+  db.exec("UPDATE verified_profiles SET active=1");
+  assert.equal(保护.size, 0);
+  assert.deepEqual(approve(), { status: "approved" });
+  assert.equal(approve(), null);
+  const [grant] = api.列出(owner);
+  assert.ok(grant.bindingId && !grant.threadId);
+  assert.equal(grant.callCount, 0);
+  assert.ok(保护.has(row.sessionId));
+  assert.equal(api.生成(owner, row), null);
+  const original = 查(api);
+  assert.deepEqual(original, { status: "approved", clientId: row.clientId, bindingId: grant.bindingId });
+  const 新 = 创建身份入口(config);
+  assert.equal(查(新).status, "unavailable", "恢复提问保护之前不能报告绑定可用");
+  assert.throws(() => 新.恢复保护(() => { throw new Error("保护中断"); }), /保护中断/);
+  assert.equal(查(新).status, "unavailable");
+  恢复(新);
+  assert.deepEqual(查(新), original);
+  const 错档 = [...header], key = 密钥();
+  错档[4] = 导出(key);
+  assert.equal(查(新, 错档, key).status, "unavailable");
+  db.exec("UPDATE paired_programs SET active=0");
+  assert.equal(新.关系有效(grant), false);
+  assert.equal(新.改期(owner, grant, { bindingUntil: null, timeoutMinutes: 42 }), null);
+  assert.deepEqual(新.决定(owner, grant, "revoke", () => true), { status: "revoked" });
+  assert.equal(保护.size, 0);
+  db.exec("UPDATE paired_programs SET active=1");
+  assert.deepEqual(查(新), { status: "revoked" });
+  assert.ok(新.生成(owner, row));
+  assert.deepEqual(查(新), { status: "revoked" });
+});
+
+function 任务场景(t) {
+  const env = 待审批(t);
+  const { api, owner, 恢复, header, 证明, program } = env;
+  恢复(api);
+  function 请求头(op, ref, request) {
+    const data = [...header.slice(0, 5), op, ref, request, randomBytes(16).toString("hex")];
+    return { action: "begin", header: data, signature: 签名(program, "begin", ...data) };
+  }
+  function 对话(op, ref) {
+    const msg = 请求头(op, ref, randomUUID());
+    return JSON.parse(api.交换(证明(api.交换(msg), msg.header)).payload);
+  }
+  function 新增(i = 1, 批准 = true) {
+    const { inviteId } = api.生成(owner, { sessionId: "fixture-" + i, createdAt: i, revision: 1 });
+    assert.equal(对话("apply", inviteId).status, "pending");
+    const 原 = () => api.列出(owner).find(x => x.inviteId === inviteId);
+    if (批准) assert.equal(api.决定(owner, 原(), "approve", () => true).status, "approved");
+    return 原();
+  }
+  function 任务(bindingId, action = "dispatch") {
+    const body = Buffer.from("模拟请求"), digest = createHash("sha256").update(body).digest("hex");
+    const msg = 请求头(action, bindingId, digest);
+    const challenge = api.开始任务(msg);
+    const proof = challenge && 证明(challenge, msg.header);
+    return { msg, proof, check: changes => api.核对任务(proof, { bindingId, body, action, ...changes }) };
+  }
+  return { ...env, 任务, 新增, 请求头, 列表: (after = "") => 对话("list", after) };
+}
+
+function 派单场景(t) {
+  const env = 任务场景(t);
+  const { api, 证明, 请求头, 新增 } = env;
+  const { bindingId } = 新增(), taskId = randomUUID();
+  const 投递 = [], stop = Promise.withResolvers();
+  const 发送 = (许可, text, 记领取) => {
+    投递.push({ 许可, text, 记领取 });
+    return stop.promise;
+  };
+  function 请求(text, { service = api, ref = bindingId, id = taskId, 修改, ms, signal, offset, limit = 2048 } = {}) {
+    const read = offset !== undefined;
+    const tail = read ? Buffer.alloc(8) : Buffer.from(text ?? "");
+    if (read) {
+      tail.writeUInt32BE(offset, 0);
+      tail.writeUInt32BE(limit, 4);
+    }
+    const body = Buffer.concat([Buffer.from(id), tail, ...(ms === undefined ? [] : [Buffer.alloc(4)])]);
+    if (ms !== undefined) body.writeUInt32BE(ms, body.length - 4);
+    const begin = 请求头(read ? "reply" : text === undefined ? "status" : "dispatch", ref, createHash("sha256").update(body).digest("hex"));
+    const call = msg => service.处理任务(msg, 发送, () => true, signal);
+    assert.equal(service.交换(begin), null);
+    const proof = 证明(call(begin), begin.header);
+    const finish = { ...proof, body: (修改 ?? body).toString("base64url") };
+    const result = call(finish);
+    assert.equal(call(finish), null);
+    if (result instanceof Promise) return result.then(read => JSON.parse(read().payload));
+    return result && JSON.parse(result.payload);
+  }
+  return { ...env, bindingId, taskId, 请求, 投递, stop };
+}
+
+test("派单01 长任务仅显式读取原单，签名覆盖字节范围，撤权和重开不恢复正文", async t => {
+  const { 请求, api, owner, taskId, 投递, stop, 时间, db, config, 恢复, 新增 } = 派单场景(t);
+  const read = (offset = 0, opts) => 请求(undefined, { offset, limit: 5, ...opts });
+  assert.equal(read().state, "unknown");
+  assert.equal(请求("一").state, "accepted");
+  投递[0].记领取();
+  assert.deepEqual(read(), { taskId, state: "running" });
+  时间.now += 31000;
+  assert.equal(投递[0].许可.复核(), false);
+  stop.resolve({ state: "completed", 答复: { text: "首🧵本单", truncated: false } });
+  await new Promise(setImmediate);
+  assert.deepEqual(请求(), { taskId, state: "completed" });
+  assert.deepEqual(请求("一"), 请求());
+  assert.equal(read(0, { ref: 新增(2).bindingId }).state, "unknown");
+  assert.equal(read(0, { 修改: Buffer.concat([Buffer.from(taskId), Buffer.alloc(8)]) }), null);
+  assert.equal(read(1).state, "invalid_offset");
+  assert.equal(read(13).state, "invalid_offset");
+  for (const limit of [3, 8193]) assert.equal(read(0, { limit }), null);
+  assert.equal(read(65536), null);
+  const first = read();
+  assert.equal(Buffer.from(first.body, "base64url").toString(), "首");
+  assert.ok(first.more && !first.truncated && first.nextOffset === 3);
+  assert.deepEqual(read(), first);
+  assert.equal(Buffer.from(read(3).body, "base64url").toString(), "🧵");
+  assert.equal(投递.length, 1);
+  assert.ok(!JSON.stringify(db.prepare("SELECT * FROM public_tasks").all()).includes("本单"));
+  const service = 创建身份入口(config);
+  恢复(service);
+  assert.deepEqual(read(0, { service }), { taskId, state: "reply_missing" });
+  const row = api.列出(owner).find(x => x.bindingId === 投递[0].许可.bindingId);
+  assert.ok(api.决定(owner, row, "revoke", () => true));
+  assert.deepEqual(read(3), { taskId, state: "unavailable" });
+});
+
+test("派单01 完成无正文、失败及超限答复分别处理，读取不增加领取", async t => {
+  for (const [state, text, expected] of [
+    ["completed", " ", "reply_missing"], ["failed", "不公开", "failed"],
+    ["completed", "文".repeat(22000), "completed"]
+  ]) {
+    const { 请求, 投递, stop } = 派单场景(t);
+    请求("任务");
+    投递[0].记领取();
+    stop.resolve({ state, 答复: { text, truncated: false } });
+    await new Promise(setImmediate);
+    const page = 请求(undefined, { offset: 65532 });
+    assert.equal(page.state, expected);
+    if (expected === "completed") {
+      assert.ok(page.truncated && !page.more && page.nextOffset === 65535);
+      assert.equal(Buffer.from(page.body, "base64url").toString(), "文");
+    } else assert.ok(!("body" in page));
+    assert.equal(投递.length, 1);
+  }
+});
+
+test("派单01 超过 128 份淘汰最早的答复，仍能核对原单", async t => {
+  const { 请求, 投递, stop } = 派单场景(t);
+  const ids = Array.from({ length: 129 }, () => randomUUID());
+  stop.resolve({ state: "completed", 答复: { text: "完成", truncated: false } });
+  for (const id of ids) {
+    assert.equal(请求("执行", { id }).state, "accepted");
+    投递.at(-1).记领取();
+    await new Promise(setImmediate);
+  }
+  assert.equal(请求(undefined, { id: ids[0] }).state, "completed");
+  assert.equal(请求(undefined, { id: ids[0], offset: 0 }).state, "reply_missing");
+  for (const id of [ids[1], ids[128]]) assert.ok(请求(undefined, { id, offset: 0 }).body);
+  assert.equal(投递.length, 129);
+});
+
+for (const 情形 of ["改期", "撤权", "归档", "绑定到期", "占位账目变化"]) {
+  test("派单03 原单到期收尾独立于投递凭据，仍核对原关系和任务：" + 情形, async t => {
+    const { 请求, 投递, stop, 时间, api, owner, bindingId, db } = 派单场景(t);
+    const row = () => api.列出(owner).find(x => x.bindingId === bindingId);
+    assert.ok(api.改期(owner, row(), { bindingUntil: 时间.now + 120000, timeoutMinutes: 1 }));
+    assert.equal(请求("限时").state, "accepted");
+    const { 许可, 记领取 } = 投递[0];
+    记领取();
+    时间.now += 61000;
+    assert.equal(许可.复核(), false);
+    assert.equal(许可.可按时收尾(), true);
+    if (情形 === "撤权") assert.ok(api.决定(owner, row(), "revoke", () => true));
+    if (情形 === "改期") assert.ok(api.改期(owner, row(), { bindingUntil: null, timeoutMinutes: null }));
+    if (情形 === "归档") 时间.占用 = true;
+    if (情形 === "绑定到期") 时间.now += 60000;
+    if (情形 === "占位账目变化") db.exec("UPDATE public_tasks SET state='needs_review'");
+    assert.equal(许可.可按时收尾(), 情形 === "改期");
+    assert.equal(许可.timeoutMinutes, 1);
+    stop.resolve("needs_review");
+    await new Promise(setImmediate);
+    assert.equal(许可.可按时收尾(), false);
+  });
+}
+
+test("派单01 等待到期、断开和并发续等互不影响，只在结单后返回原号与状态", async t => {
+  const { 请求, taskId, 投递, stop } = 派单场景(t);
+  const wait = (ms, signal) => 请求(undefined, { ms, signal });
+  assert.equal(wait(100).state, "unknown");
+  assert.equal(请求("原文").state, "accepted");
+  assert.equal(wait(0), null);
+  assert.equal(wait(20001), null);
+  assert.equal(请求(undefined, { ms: 5, 修改: Buffer.concat([Buffer.from(taskId), Buffer.from([0, 0, 0, 4])]) }), null);
+  const controller = new AbortController();
+  const first = wait(5000, controller.signal);
+  const second = wait(5000);
+  controller.abort();
+  assert.equal((await first).state, "unavailable");
+  assert.deepEqual(await wait(10), { taskId, state: "accepted" });
+  投递[0].记领取();
+  assert.deepEqual(await wait(10), { taskId, state: "running" });
+  const more = Array.from({ length: 7 }, () => wait(5000));
+  assert.equal(wait(1000).state, "unavailable");
+  stop.resolve("completed");
+  for (const r of await Promise.all([second, ...more])) assert.deepEqual(r, { taskId, state: "completed" });
+  assert.deepEqual(wait(5000), { taskId, state: "completed" });
+  assert.equal(投递.length, 1);
+});
+
+for (const 变化 of ["解绑", "改期", "到期", "写回前失权"]) {
+  test("派单01 等待中" + 变化 + "不能带出旧状态", { timeout: 1500 }, async t => {
+    const { api, owner, 时间, 新增, 请求, 投递, stop, bindingId, taskId } = 派单场景(t);
+    const row = () => api.列出(owner).find(x => x.bindingId === bindingId);
+    assert.equal(请求("原文").state, "accepted");
+    const waiting = 请求(undefined, { ms: 5000 });
+    新增(2);
+    if (变化 === "改期") assert.ok(api.改期(owner, row(), { bindingUntil: null, timeoutMinutes: 5 }));
+    else if (变化 === "到期") {
+      时间.now += 30000;
+      stop.resolve("completed");
+    } else {
+      if (变化 === "写回前失权") {
+        stop.resolve("completed");
+        await Promise.resolve();
+      }
+      assert.ok(api.决定(owner, row(), "revoke", () => true));
+    }
+    assert.deepEqual(await waiting, { taskId, state: "unavailable" });
+    stop.resolve("completed");
+    assert.equal(投递.length, 1);
+  });
+}
+
+test("派单01 重复签发相同任务只投一次，领取才计数，重开仍可查原回执", async t => {
+  const { 请求, taskId, 投递, stop, db, config, 恢复, api, owner, bindingId } = 派单场景(t);
+  const 原 = "原文 🧵\n 第二行 ";
+  const 次数 = () => db.prepare("SELECT sum(calls) n FROM public_invites").get().n;
+  const 显示 = service => service.核实次数(service.列出(owner)).get(bindingId);
+  assert.deepEqual(请求(), { taskId, state: "unknown" });
+  assert.equal(请求(原).state, "accepted");
+  assert.equal(请求(原).state, "accepted");
+  assert.equal(请求("改写").state, "conflict");
+  assert.equal(次数(), 0);
+  assert.equal(显示(api), 0);
+  assert.equal(投递[0].text, 原);
+  投递[0].记领取();
+  assert.equal(请求().state, "running");
+  assert.equal(显示(api), 1);
+  assert.throws(投递[0].记领取);
+  stop.resolve("completed");
+  await new Promise(setImmediate);
+  const service = 创建身份入口(config);
+  恢复(service);
+  assert.deepEqual(请求(undefined, { service }), { taskId, state: "completed" });
+  assert.equal(请求(原, { service }).state, "completed");
+  assert.equal(投递.length, 1);
+  assert.equal(次数(), 1);
+  assert.equal(显示(service), 1);
+  assert.ok(!JSON.stringify(db.prepare("SELECT * FROM public_tasks").all()).includes("原文"));
+});
+
+for (const 结单也失败 of [false, true]) {
+  test("派单01 领取计数写入中断后保留待核实和解绑，重开不补投，结单写入失败=" + 结单也失败, async t => {
+    const { api, owner, bindingId, 请求, 投递, stop, db, config, 恢复, 新增 } = 派单场景(t);
+    const 另一单 = 新增(2);
+    const 读 = service => service.列出(owner).find(x => x.bindingId === bindingId);
+    assert.equal(请求("原文").state, "accepted");
+    const 次数 = service => service.核实次数(service.列出(owner));
+    assert.equal(次数(api).get(bindingId), 0);
+    db.exec("CREATE TRIGGER lost BEFORE UPDATE OF calls ON public_invites BEGIN SELECT RAISE(ABORT,'full'); END");
+    assert.throws(投递[0].记领取, /full/);
+    db.exec("DROP TRIGGER lost");
+    assert.equal(db.prepare("SELECT state FROM public_tasks").get().state, "accepted");
+    assert.equal(次数(api).has(bindingId), false, "已观察领取后不能沿用事务回滚后的零次");
+    if (结单也失败) db.exec("CREATE TRIGGER lost BEFORE UPDATE ON public_tasks BEGIN SELECT RAISE(ABORT,'full'); END");
+    stop.resolve("needs_review");
+    await new Promise(setImmediate);
+    if (结单也失败) db.exec("DROP TRIGGER lost");
+    assert.equal(db.prepare("SELECT state FROM public_tasks").get().state, 结单也失败 ? "accepted" : "needs_review");
+    assert.equal(请求().state, "needs_review");
+    assert.equal(次数(api).has(bindingId), false);
+    assert.ok(api.关系有效(读(api)));
+    const 新 = 创建身份入口(config);
+    恢复(新);
+    const 原页 = 读(新);
+    assert.equal(原页.callCount, 0, "不改动授权快照");
+    assert.equal(次数(新).has(bindingId), false);
+    assert.equal(次数(新).get(另一单.bindingId), 0);
+    assert.equal(db.prepare("SELECT sum(calls) n FROM public_invites").get().n, 0);
+    assert.equal(请求("原文", { service: 新 }).state, "needs_review");
+    assert.equal(投递.length, 1);
+    assert.ok(新.关系有效(原页));
+    assert.equal(新.决定(owner, { ...原页, callCount: 1 }, "revoke", () => true), null);
+    assert.deepEqual(新.改期(owner, 原页, { bindingUntil: null, timeoutMinutes: 5 }),
+      { status: "updated", bindingUntil: null, timeoutMinutes: 5 });
+    assert.equal(新.决定(owner, 原页, "revoke", () => true), null);
+    assert.deepEqual(新.决定(owner, 读(新), "revoke", () => true), { status: "revoked" });
+  });
+}
+
+for (const state of ["not_sent", "expired_unclaimed", "running"]) {
+  test("派单01 重开仍能核对明确的领取次数：" + state, async t => {
+    const { api, owner, bindingId, 请求, 投递, stop, config, 恢复 } = 派单场景(t);
+    assert.equal(请求("原文").state, "accepted");
+    const 已领取 = state === "running";
+    if (已领取) 投递[0].记领取();
+    else stop.resolve(state);
+    await new Promise(setImmediate);
+    const 次数 = service => service.核实次数(service.列出(owner)).get(bindingId);
+    assert.equal(次数(api), 已领取 ? 1 : 0);
+    const 新 = 创建身份入口(config);
+    恢复(新);
+    assert.equal(请求(undefined, { service: 新 }).state, 已领取 ? "needs_review" : state);
+    assert.equal(次数(新), 已领取 ? 1 : 0);
+    stop.resolve("completed");
+    await new Promise(setImmediate);
+  });
+}
+
+test("派单01 字节变化、非法正文、无授权和写盘失败均不调用执行器", t => {
+  const { 请求, 投递, taskId, db } = 派单场景(t);
+  assert.equal(请求("内容", { 修改: Buffer.from(taskId + "改写") }), null);
+  for (const text of ["", " ", "abc\0", Buffer.from([255]), "中".repeat(5462)]) assert.equal(请求(text), null);
+  assert.equal(请求("内容", { ref: randomUUID() }).state, "unavailable");
+  db.exec("CREATE TRIGGER diskfail BEFORE INSERT ON public_tasks BEGIN SELECT RAISE(ABORT,'full'); END");
+  assert.throws(() => 请求("原文"), /full/);
+  assert.equal(投递.length, 0);
+  assert.equal(请求().state, "unknown");
+});
+
+test("派单01 收尾写盘失败不假报成功或永久运行，不再投递", async t => {
+  const { 请求, 投递, db, stop } = 派单场景(t);
+  assert.equal(请求("原文").state, "accepted");
+  投递[0].记领取();
+  db.exec("CREATE TRIGGER lost BEFORE UPDATE ON public_tasks BEGIN SELECT RAISE(ABORT,'full'); END");
+  stop.resolve({ state: "completed", 答复: { text: "未落盘", truncated: false } });
+  await new Promise(setImmediate);
+  assert.equal(请求(undefined, { offset: 0 }).state, "needs_review");
+  assert.equal(请求().state, "needs_review");
+  assert.equal(请求("原文").state, "needs_review");
+  assert.equal(投递.length, 1);
+});
+
+test("派单01 在途重载后只能核查，不重复调度，旧收尾不能改写待核查", async t => {
+  const { 请求, 投递, config, 恢复, stop } = 派单场景(t);
+  assert.equal(请求("原文").state, "accepted");
+  const service = 创建身份入口(config);
+  恢复(service);
+  stop.resolve("completed");
+  await new Promise(setImmediate);
+  assert.equal(请求(undefined, { service }).state, "needs_review");
+  assert.equal(请求("原文", { service }).state, "needs_review");
+  assert.equal(投递.length, 1);
+});
+
+test("身份02 本人列表按绑定号续页，同名可区分，未批准、占用、撤销和其他来源不返回", t => {
+  const { api, owner, 时间, db, 新增, 列表 } = 任务场景(t);
+  const empty = { status: "ok", items: [], next: null };
+  assert.deepEqual(列表(), empty);
+  新增(10, false);
+  assert.deepEqual(列表(), empty);
+  const ids = Array.from({ length: 6 }, (_, i) => {
+    时间.now += 20000; // 保留每分钟五次的申请上限。
+    return 新增(i + 1).bindingId;
+  }).sort();
+  const a = 列表(), b = 列表(a.next);
+  assert.equal(a.next, ids[3]);
+  assert.equal(b.next, null);
+  assert.deepEqual([...a.items, ...b.items], ids.map(bindingId => ({
+    bindingId, title: Array.from("同名示例🧵".repeat(8)).slice(0, 24).join(""),
+    bindingUntil: null, timeoutMinutes: null, actions: ["dispatch", "status", "reply"]
+  })));
+  assert.equal(列表(randomUUID()).status, "unavailable");
+  assert.ok(api.列出(owner).filter(x => x.status === "approved").every(x => x.callCount === 0));
+  时间.占用 = true;
+  assert.deepEqual(列表(), empty);
+  时间.占用 = false;
+  const foreign = randomUUID();
+  db.prepare("UPDATE public_invites SET client=? WHERE binding_id=?").run(foreign, a.next);
+  assert.equal(列表(a.next).status, "unavailable");
+  assert.ok(!列表().items.some(x => x.bindingId === a.next));
+  db.exec("UPDATE verified_profiles SET active=0");
+  assert.equal(列表().status, "unavailable");
+});
+
+test("身份02 同程序下另一已批准对话持有原绑定号也不能取得任务许可", t => {
+  const { api, owner, 任务, 新增, 证明, program, header, 列表 } = 任务场景(t);
+  const a = 新增();
+  const threadId = randomUUID(), profile = 密钥();
+  const source = createHash("sha256").update(JSON.stringify(["waybill-id-v2", "source", header[0], "codex", threadId])).digest("hex");
+  const base = [header[0], header[1], source, randomUUID(), 导出(profile)];
+  function begin(op, ref, id) {
+    const header = [...base, op, ref, id, randomBytes(16).toString("hex")];
+    return { action: "begin", header, signature: 签名(program, "begin", ...header) };
+  }
+  const inv = api.生成(owner, { sessionId: "other", createdAt: 5, revision: 1 });
+  const apply = begin("apply", inv.inviteId, randomUUID());
+  assert.equal(JSON.parse(api.交换({ ...证明(api.交换(apply), apply.header, profile), threadId }).payload).status, "pending");
+  const other = () => api.列出(owner).find(x => x.inviteId === inv.inviteId);
+  assert.ok(api.决定(owner, other(), "approve", () => true));
+  const b = other();
+  assert.deepEqual(列表().items.map(x => x.bindingId), [a.bindingId]);
+  assert.equal(列表(b.bindingId).status, "unavailable");
+  for (const row of [a, b]) {
+    const body = Buffer.from("test");
+    const msg = begin("reply", row.bindingId, createHash("sha256").update(body).digest("hex"));
+    const proof = 证明(api.开始任务(msg), msg.header, profile);
+    const grant = api.核对任务(proof, { bindingId: row.bindingId, action: "reply", body });
+    assert.equal(!!grant?.复核(), row === b);
+    assert.equal(!!任务(row.bindingId).check()?.复核(), row === a);
+  }
+});
+
+test("身份02 任务核对限定服务、原始请求、动作和绑定，身份路由不可消费或返回任务许可", t => {
+  const { api, config, 新增, 任务, db, header, 恢复 } = 任务场景(t);
+  assert.equal(任务(randomUUID()).check(), null);
+  assert.equal(任务(header[6]).proof, null);
+  const { bindingId } = 新增();
+  assert.equal(任务(bindingId, "approve").proof, null);
+  for (const changes of [{ body: Buffer.from("不同内容") }, { action: "status" }, { bindingId: randomUUID() }]) {
+    const { check } = 任务(bindingId);
+    assert.equal(check(changes), null);
+    assert.equal(check(), null);
+  }
+  const { msg, proof, check } = 任务(bindingId);
+  assert.equal(api.交换(msg), null);
+  const 新 = 创建身份入口(config);
+  恢复(新);
+  assert.equal(新.核对任务(proof, {}), null);
+  assert.equal(api.交换(proof), null);
+  assert.equal(check(), null);
+  for (const action of ["dispatch", "status", "reply"]) {
+    const x = 任务(bindingId, action);
+    const grant = x.check();
+    assert.equal(x.check(), null);
+    assert.equal(grant.action, action);
+    assert.equal(grant.bindingId, bindingId);
+    assert.equal(grant.clientId, header[3]);
+    assert.ok(Object.isFrozen(grant) && Object.isFrozen(grant.target) && grant.复核());
+    assert.equal(grant.target.sessionId, "fixture-1");
+  }
+  const active = 任务(bindingId).check();
+  db.exec("UPDATE verified_profiles SET active=0");
+  assert.equal(active.复核(), false);
+  assert.equal(任务(bindingId).check(), null);
+});
+
+test("身份02 任务访问按修订和占位复核，短期访问到期可重新核准，撤权或绑定到期不能续", t => {
+  const { api, owner, 新增, 任务, 时间 } = 任务场景(t);
+  const row = 新增(), id = row.bindingId;
+  const original = 任务(id).check();
+  assert.equal(original.deadline, 时间.now + 30000);
+  时间.now += 30000;
+  assert.equal(original.复核(), false);
+  const reopened = 任务(id).check();
+  assert.ok(reopened.复核());
+  时间.占用 = true;
+  assert.equal(reopened.复核(), false);
+  assert.equal(任务(id).check(), null);
+  时间.占用 = false;
+  assert.equal(reopened.复核(), false);
+  const previous = 任务(id).check();
+  const 正在申请 = 任务(id);
+  const bindingUntil = 时间.now + 5900;
+  assert.ok(api.改期(owner, row, { bindingUntil, timeoutMinutes: 17 }));
+  assert.equal(正在申请.check(), null, "旧请求不能套用新的授权修订");
+  assert.equal(previous.复核(), false);
+  const latest = 任务(id).check();
+  assert.equal(latest.timeoutMinutes, 17);
+  assert.equal(latest.deadline, bindingUntil);
+  assert.ok(latest.复核());
+  时间.now = bindingUntil;
+  assert.equal(latest.复核(), false);
+  assert.equal(任务(id).check(), null);
+  const next = 新增();
+  const reissued = 任务(next.bindingId).check();
+  assert.equal(任务(id).check(), null);
+  assert.ok(reissued.复核());
+  assert.ok(api.决定(owner, next, "revoke", () => true));
+  assert.equal(reissued.复核(), false);
+  assert.equal(任务(next.bindingId).check(), null);
+});
+
+test("期限01 已批准关系改期不换号，旧页、到期、时钟回拨均不能恢复旧权限", t => {
+  const { api, config, owner, row, 时间, 恢复, 查, 保护 } = 待审批(t);
+  恢复(api);
+  const end = 时间.now + 86400000;
+  assert.ok(api.决定(owner, row, "approve", () => true));
+  时间.now = row.deadline + 1;
+  const [grant] = api.列出(owner);
+  const 设置 = { bindingUntil: end, timeoutMinutes: 1 };
+  assert.equal(api.改期(owner, grant, 设置).status, "updated");
+  const [after] = api.列出(owner);
+  assert.equal(after.bindingId, grant.bindingId);
+  assert.equal(after.callCount, 0);
+  assert.equal(api.决定(owner, grant, "revoke", () => true), null);
+  assert.equal(api.改期(owner, grant, 设置), null);
+  时间.now = end;
+  assert.equal(api.关系有效(after), false);
+  assert.equal(api.改期(owner, after, { bindingUntil: null, timeoutMinutes: null }), null);
+  assert.equal(保护.size, 0);
+  时间.now -= 3600000;
+  const 新 = 创建身份入口(config);
+  恢复(新);
+  assert.deepEqual(查(新), { status: "expired" });
+  assert.deepEqual(新.列出(owner), []);
+  assert.ok(新.生成(owner, row));
+});
+
+test("身份02 批准或撤销写盘失败时，回执、占用和提问保护同时保留原状态", t => {
+  const { api, db, owner, row, 恢复, 查, 保护 } = 待审批(t);
+  恢复(api);
+  const 故障 = () => db.exec("CREATE TRIGGER fault BEFORE UPDATE OF binding_id,state ON public_invites BEGIN SELECT RAISE(ABORT,'fault'); END");
+  const 决定 = (r, d) => api.决定(owner, r, d, () => true);
+  故障();
+  assert.throws(() => 决定(row, "approve"), /fault/);
+  assert.equal(查(api).status, "pending");
+  assert.equal(保护.size, 0);
+  db.exec("DROP TRIGGER fault");
+  assert.ok(决定(row, "approve"));
+  const [grant] = api.列出(owner);
+  故障();
+  assert.throws(() => 决定(grant, "revoke"), /fault/);
+  assert.equal(查(api).status, "approved");
+  assert.ok(保护.has(row.sessionId));
+  assert.ok(api.占用().has(row.sessionId));
+});
+
+test("身份02 解绑与释放旧任务分别撤销各自的提问保护，热接管时不漏保", t => {
+  const { api, owner, row } = 待审批(t);
+  let guard;
+  const tools = {
+    guard(fn) { guard = fn; return () => { guard = undefined; }; },
+    checkGuards(exec) { return guard?.(exec); }
+  };
+  const ctx = { fiber: { state: 1 }, get: () => tools, on: () => () => {}, effect: fn => fn() };
+  const 库 = { 目录: "fixture", 库号: randomUUID() };
+  const ask = () => tools.checkGuards({ name: "ask_user_question",
+    agent: { session: { header: { id: row.sessionId, createdAt: row.createdAt } } } });
+  const first = 创建提问保护(ctx, 库);
+  first.恢复([]);
+  api.恢复保护(first.同步绑定);
+  assert.equal(ask(), undefined);
+  assert.ok(api.决定(owner, row, "approve", () => true));
+  assert.ok(ask());
+  first.关闭();
+  const second = 创建提问保护(ctx, 库);
+  second.恢复([]);
+  assert.ok(ask());
+  api.恢复保护(second.同步绑定);
+  second.占用(row.sessionId);
+  second.释放(row.sessionId);
+  assert.ok(ask());
+  second.占用(row.sessionId);
+  assert.ok(api.决定(owner, api.列出(owner)[0], "revoke", () => true));
+  assert.ok(ask());
+  second.释放(row.sessionId);
+  assert.equal(ask(), undefined);
+  second.关闭();
+  assert.equal(guard, undefined);
+});
+
+test("身份02 审批提交瞬间过期拒绝，不能重用同一页面", t => {
+  const { api, owner, row, 时间, 恢复, 查, 保护 } = 待审批(t);
+  恢复(api);
+  assert.equal(api.决定(owner, row, "approve", () => { 时间.now = row.deadline; return true; }), null);
+  assert.deepEqual(查(api), { status: "expired" });
+  assert.equal(保护.size, 0);
+});
+
+test("对话短号按不同来源延长，同一对话不因重复申请加长", () => {
+  const a = "12340123-0000-7000-8000-123456789abc";
+  const b = a.replace("12345678", "ffff5678");
+  const c = a.replace("1234", "0000");
+  assert.equal(外部对话短号([a, a]).get(a), "56789abc");
+  const ids = 外部对话短号([a, b, c]);
+  assert.equal(new Set(ids.values()).size, 3);
+  assert.equal(ids.get(b), "ffff56789abc");
+  assert.ok(ids.get(a).includes("…"));
+  const 同两端 = 外部对话短号([a, c, a.replace("0123-", "ffff-"), c.replace("0123-", "ffff-")]);
+  assert.equal(同两端.size, 4);
+  assert.ok([...同两端.values()].every(s => s.endsWith("（重号）")));
+});
+
+test("旧公开邀请库缺少期限字段时保留原库，不自动扩大为永久", t => {
+  const { config, db } = 场景(t);
+  db.exec("ALTER TABLE public_invites RENAME COLUMN binding_until TO old_until");
+  assert.throws(() => 创建身份入口(config), /公开邀请库版本不符/);
+  assert.ok(db.prepare("PRAGMA table_info(public_invites)").all().some(x => x.name === "old_until"));
+});
+
+test("旧开发库不自动合并程序登记", t => {
+  const { api, owner, record, config, db } = 场景(t);
+  assert.ok(api.配对(owner, record));
+  db.exec("ALTER TABLE paired_programs ADD COLUMN scope TEXT");
+  assert.throws(() => 创建身份入口(config), /程序配对库版本不符/);
+  assert.equal(db.prepare("SELECT id FROM paired_programs").get().id, record.installation);
+});
+
+test("服务核对一次性且有时限，确认前复核原程序和对话", t => {
+  const { api, owner, record, 开始, 证明, 时间, view, db } = 场景(t);
+  api.配对(owner, record);
+  const late = 开始();
+  时间.now = late.deadline;
+  assert.equal(api.交换(证明(late)), null);
+  const step = 开始();
+  assert.equal(api.交换(证明(step, undefined, 密钥())), null);
+  assert.equal(api.交换(证明(step)), null);
+  const stop = 开始();
+  db.exec("UPDATE paired_programs SET active=0");
+  assert.equal(JSON.parse(api.交换(证明(stop)).payload).status, "unavailable");
+  assert.equal(view().status, "open");
+  assert.equal(api.配对(owner, record), false);
+  assert.equal(开始(), null);
+});
+
+test("服务重开保留原档案，只允许原钥核对，不复用旧挑战", t => {
+  const { api, config, owner, record, header, 开始, 证明, db } = 场景(t);
+  api.配对(owner, record);
+  const req = 证明(开始());
+  const pending = JSON.parse(api.交换(req).payload);
+  assert.equal(pending.status, "pending");
+  assert.equal(api.交换(req), null);
+  const 未完 = 证明(开始());
+  const 新 = 创建身份入口(config);
+  assert.equal(新.交换(未完), null);
+  const 再查 = [...header];
+  再查[5] = "check";
+  const 查询 = () => JSON.parse(新.交换(证明(开始(再查, undefined, 新), 再查)).payload);
+  assert.deepEqual(查询(), pending);
+  const other = 密钥(), 改 = [...header];
+  改[4] = 导出(other);
+  assert.equal(JSON.parse(新.交换(证明(开始(改, undefined, 新), 改, other)).payload).status, "unavailable");
+  assert.deepEqual(查询(), pending);
+  db.exec("UPDATE verified_profiles SET active=0");
+  assert.equal(查询().status, "unavailable");
+  assert.equal(db.prepare("SELECT count(*) n FROM verified_profiles").get().n, 1);
+});
