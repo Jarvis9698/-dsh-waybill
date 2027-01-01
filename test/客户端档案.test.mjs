@@ -446,6 +446,212 @@ test("派单01 收尾写盘失败不假报成功或永久运行，不再投递",
   assert.equal(投递.length, 1);
 });
 
+function 多绑定派单场景(t) {
+  const env = 任务场景(t);
+  const { api, 新增, 证明, 请求头 } = env;
+  const 绑定1 = 新增(1), 绑定2 = 新增(2);
+  const 投递 = [];
+  const 发送 = (许可, text, 记领取) => {
+    const 项 = { 许可, text, 记领取, stop: Promise.withResolvers() };
+    投递.push(项);
+    return 项.stop.promise;
+  };
+  function 发({ service = api, ref = 绑定1.bindingId, id = randomUUID(), text, offset, limit = 2048, ms, signal } = {}) {
+    const read = offset !== undefined;
+    const tail = read ? Buffer.alloc(8) : Buffer.from(text ?? "");
+    if (read) {
+      tail.writeUInt32BE(offset, 0);
+      tail.writeUInt32BE(limit, 4);
+    }
+    const body = Buffer.concat([Buffer.from(id), tail, ...(ms === undefined ? [] : [Buffer.alloc(4)])]);
+    if (ms !== undefined) body.writeUInt32BE(ms, body.length - 4);
+    const action = read ? "reply" : text === undefined ? "status" : "dispatch";
+    const begin = 请求头(action, ref, createHash("sha256").update(body).digest("hex"));
+    const call = msg => service.处理任务(msg, 发送, () => true, signal);
+    assert.equal(service.交换(begin), null);
+    const challenge = call(begin);
+    const proof = 证明(challenge, begin.header);
+    const finish = { ...proof, body: body.toString("base64url") };
+    const result = call(finish);
+    assert.equal(call(finish), null);
+    if (result instanceof Promise) return result.then(read => JSON.parse(read().payload));
+    return result && JSON.parse(result.payload);
+  }
+  return { ...env, 绑定1, 绑定2, 投递, 发 };
+}
+
+test("派单04.1 同绑定忙时首次新单直接 not_sent，幂等冲突计数与重开不补投", async t => {
+  const { api, owner, db, config, 恢复, 绑定1, 绑定2, 投递, 发 } = 多绑定派单场景(t);
+  const 绑定1号 = 绑定1.bindingId, 绑定2号 = 绑定2.bindingId, clientId = 绑定1.clientId;
+  const 次数 = service => service.核实次数(service.列出(owner));
+  const 摘要 = (id, text) => createHash("sha256").update(Buffer.concat([Buffer.from(id), Buffer.from(text)])).digest("hex");
+  function 禁先接收(id) {
+    db.exec(`CREATE TRIGGER "no_accept_${id}" BEFORE INSERT ON public_tasks
+      WHEN NEW.task='${id}' AND NEW.state<>'not_sent' BEGIN SELECT RAISE(ABORT,'必须直接写 not_sent'); END`);
+  }
+  function 查任务(id, 绑定号 = 绑定1号, 服务 = api) {
+    return db.prepare("SELECT state,digest FROM public_tasks WHERE client=? AND binding=? AND task=?").get(clientId, 绑定号, id);
+  }
+  const A = randomUUID(), B = randomUUID(), C = randomUUID(), D = randomUUID(), E = randomUUID(), R = randomUUID();
+  for (const id of [B, C, D, E, R]) 禁先接收(id);
+  assert.equal(次数(api).get(绑定1号), 0);
+
+  // A 未领取时 B、C 的首次返回、幂等和原单摘要。
+  assert.equal((await 发({ ref: 绑定1号, id: A, text: "A任务" })).state, "accepted");
+  assert.equal(投递.length, 1);
+  assert.equal(投递[0].text, "A任务");
+  const B1 = await 发({ ref: 绑定1号, id: B, text: "B任务" });
+  assert.deepEqual(B1, { taskId: B, state: "not_sent" });
+  assert.equal((await 发({ ref: 绑定1号, id: B, text: "B任务" })).state, "not_sent");
+  assert.equal((await 发({ ref: 绑定1号, id: B })).state, "not_sent");
+  assert.equal((await 发({ ref: 绑定1号, id: B, text: "B改文" })).state, "conflict");
+  assert.equal(投递.length, 1);
+  assert.equal(查任务(B).state, "not_sent");
+  assert.equal(查任务(B).digest, 摘要(B, "B任务"));
+  const C1 = await 发({ ref: 绑定1号, id: C, text: "C任务" });
+  assert.deepEqual(C1, { taskId: C, state: "not_sent" });
+  assert.equal((await 发({ ref: 绑定1号, id: C, text: "C任务" })).state, "not_sent");
+  assert.equal((await 发({ ref: 绑定1号, id: C })).state, "not_sent");
+  assert.equal((await 发({ ref: 绑定1号, id: C, text: "C改文" })).state, "conflict");
+  assert.equal(查任务(C).digest, 摘要(C, "C任务"));
+  assert.equal((await 发({ ref: 绑定1号, id: A, text: "A改文" })).state, "conflict");
+  assert.equal((await 发({ ref: 绑定1号, id: A })).state, "accepted");
+  assert.equal(次数(api).get(绑定1号), 0);
+  assert.equal(db.prepare("SELECT sum(calls) n FROM public_invites").get().n, 0);
+
+  // A 已领取后，B、C 的幂等仍为 not_sent；新单 D、E 同样立即拒绝。
+  投递[0].记领取();
+  assert.equal((await 发({ ref: 绑定1号, id: A })).state, "running");
+  assert.equal(次数(api).get(绑定1号), 1);
+  for (const [id, text] of [[B, "B任务"], [C, "C任务"]]) {
+    assert.equal((await 发({ ref: 绑定1号, id })).state, "not_sent");
+    assert.equal((await 发({ ref: 绑定1号, id, text })).state, "not_sent");
+    assert.equal((await 发({ ref: 绑定1号, id, text: text + "改" })).state, "conflict");
+  }
+  for (const id of [D, E]) {
+    assert.deepEqual(await 发({ ref: 绑定1号, id, text: "后发任务" }), { taskId: id, state: "not_sent" });
+    assert.equal((await 发({ ref: 绑定1号, id })).state, "not_sent");
+    assert.equal(查任务(id).digest, 摘要(id, "后发任务"));
+  }
+  assert.equal(投递.length, 1);
+  assert.equal(次数(api).get(绑定1号), 1);
+
+  // 拒单写入失败不能伪造 not_sent；未落盘时原号仍是 unknown，重试成功后才为 not_sent。
+  db.exec(`CREATE TRIGGER "reject_fail_${R}" BEFORE INSERT ON public_tasks
+    WHEN NEW.task='${R}' BEGIN SELECT RAISE(ABORT,'reject disk full'); END`);
+  assert.throws(() => 发({ ref: 绑定1号, id: R, text: "拒单失败" }), /reject disk full/);
+  assert.equal(查任务(R), undefined);
+  assert.equal((await 发({ ref: 绑定1号, id: R })).state, "unknown");
+  assert.equal(投递.length, 1);
+  assert.equal(次数(api).get(绑定1号), 1);
+  db.exec(`DROP TRIGGER "reject_fail_${R}"`);
+  assert.deepEqual(await 发({ ref: 绑定1号, id: R, text: "拒单失败" }), { taskId: R, state: "not_sent" });
+  assert.equal(查任务(R).digest, 摘要(R, "拒单失败"));
+  assert.equal(查任务(R).state, "not_sent");
+  assert.equal(投递.length, 1);
+
+  // 异绑定独立，不受同 client 的其他绑定在途阻塞。
+  const G = randomUUID(), G文本 = "异绑定任务";
+  assert.equal((await 发({ ref: 绑定2号, id: G, text: G文本 })).state, "accepted");
+  assert.equal(投递.length, 2);
+  const G投递 = 投递.find(x => x.text === G文本);
+  assert.ok(G投递);
+  G投递.记领取();
+  assert.equal(次数(api).get(绑定2号), 1);
+  assert.equal((await 发({ ref: 绑定1号, id: B })).state, "not_sent");
+  assert.equal((await 发({ ref: 绑定2号, id: G })).state, "running");
+  G投递.stop.resolve("completed");
+  await new Promise(setImmediate);
+  assert.equal((await 发({ ref: 绑定2号, id: G })).state, "completed");
+
+  // A 结束后旧拒单不补投；新单可正常进入 accepted。
+  投递[0].stop.resolve("completed");
+  await new Promise(setImmediate);
+  assert.equal((await 发({ ref: 绑定1号, id: A })).state, "completed");
+  for (const id of [B, C, D, E, R]) {
+    assert.equal((await 发({ ref: 绑定1号, id })).state, "not_sent");
+    assert.equal((await 发({ ref: 绑定1号, id, text: "重试" })).state, "conflict");
+  }
+  const F = randomUUID();
+  assert.equal(投递.length, 2);
+  assert.equal((await 发({ ref: 绑定1号, id: F, text: "A后新单" })).state, "accepted");
+  assert.equal(投递.length, 3);
+  const F投递 = 投递.find(x => x.text === "A后新单");
+  F投递.stop.resolve("not_sent");
+  await new Promise(setImmediate);
+  assert.equal((await 发({ ref: 绑定1号, id: F })).state, "not_sent");
+  assert.equal(次数(api).get(绑定1号), 1);
+  assert.equal(次数(api).get(绑定2号), 1);
+
+  // 重开后旧拒单仍是原终态，不补投、不改计数。
+  const 新 = 创建身份入口(config);
+  恢复(新);
+  for (const id of [B, C, D, E, R]) {
+    assert.equal((await 发({ service: 新, ref: 绑定1号, id })).state, "not_sent");
+    assert.equal((await 发({ service: 新, ref: 绑定1号, id, text: "重试" })).state, "conflict");
+  }
+  assert.equal((await 发({ service: 新, ref: 绑定1号, id: B, text: "B任务" })).state, "not_sent");
+  assert.equal((await 发({ service: 新, ref: 绑定1号, id: A })).state, "completed");
+  assert.equal(次数(新).get(绑定1号), 1);
+  assert.equal(次数(新).get(绑定2号), 1);
+  assert.equal(投递.length, 3);
+  assert.equal(db.prepare("SELECT sum(calls) n FROM public_invites").get().n, 2);
+});
+
+test("派单04.1 拒单与建单零写入不得宣告成功或调用执行器", t => {
+  const { 请求, 投递, taskId, db } = 派单场景(t);
+  const 次数 = () => db.prepare("SELECT sum(calls) n FROM public_invites").get().n;
+  const 新号 = randomUUID(), 拒号 = randomUUID();
+  db.exec(`CREATE TRIGGER "ignore_create" BEFORE INSERT ON public_tasks
+    WHEN NEW.task='${新号}' BEGIN SELECT RAISE(IGNORE); END`);
+  assert.throws(() => 请求("新单", { id: 新号 }), /无法登记任务/);
+  assert.equal(db.prepare("SELECT count(*) n FROM public_tasks WHERE task=?").get(新号).n, 0);
+  assert.equal(投递.length, 0);
+  assert.equal(次数(), 0);
+  assert.equal(请求(undefined, { id: 新号 }).state, "unknown");
+  db.exec('DROP TRIGGER "ignore_create"');
+  assert.equal(请求("新单", { id: 新号 }).state, "accepted");
+  assert.equal(投递.length, 1);
+  assert.equal(投递[0].text, "新单");
+
+  db.exec(`CREATE TRIGGER "ignore_reject" BEFORE INSERT ON public_tasks
+    WHEN NEW.task='${拒号}' BEGIN SELECT RAISE(IGNORE); END`);
+  assert.throws(() => 请求("拒单", { id: 拒号 }), /无法登记拒单/);
+  assert.equal(db.prepare("SELECT count(*) n FROM public_tasks WHERE task=?").get(拒号).n, 0);
+  assert.equal(投递.length, 1);
+  assert.equal(请求(undefined, { id: 拒号 }).state, "unknown");
+  assert.equal(次数(), 0);
+  db.exec('DROP TRIGGER "ignore_reject"');
+  assert.equal(请求("拒单", { id: 拒号 }).state, "not_sent");
+  assert.equal(请求(undefined, { id: 拒号 }).state, "not_sent");
+  assert.equal(投递.length, 1);
+  assert.equal(投递[0].text, "新单");
+  assert.equal(次数(), 0);
+});
+
+test("派单04.1 结单写盘失败后新单可进执行器且原单不重投", async t => {
+  const { 请求, 投递, stop, taskId, db } = 派单场景(t);
+  const 原 = "原单";
+  assert.equal(请求(原).state, "accepted");
+  投递[0].记领取();
+  db.exec("CREATE TRIGGER lost BEFORE UPDATE ON public_tasks BEGIN SELECT RAISE(ABORT,'full'); END");
+  stop.resolve({ state: "completed", 答复: { text: "未落盘", truncated: false } });
+  await new Promise(setImmediate);
+  assert.equal(db.prepare("SELECT state FROM public_tasks WHERE task=?").get(taskId).state, "running");
+  assert.equal(请求(undefined).state, "needs_review");
+  assert.equal(请求(原).state, "needs_review");
+  assert.equal(投递.length, 1);
+  db.exec("DROP TRIGGER lost");
+  const 新号 = randomUUID();
+  assert.equal(请求("新单", { id: 新号 }).state, "accepted");
+  assert.equal(投递.length, 2);
+  assert.equal(投递[1].text, "新单");
+  assert.equal(请求(原).state, "needs_review");
+  assert.equal(请求(undefined).state, "needs_review");
+  assert.equal(投递.length, 2);
+  await new Promise(setImmediate);
+});
+
 test("派单01 在途重载后只能核查，不重复调度，旧收尾不能改写待核查", async t => {
   const { 请求, 投递, config, 恢复, stop } = 派单场景(t);
   assert.equal(请求("原文").state, "accepted");
