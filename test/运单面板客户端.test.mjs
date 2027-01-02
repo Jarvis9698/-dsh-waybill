@@ -6683,3 +6683,65 @@ test("UI2 精简主页面：停用旧配置、空态、正常动态与混合态�
     await 发("Emulation.clearDeviceMetricsOverride", {}, sid);
   }
 });
+
+test("派单09.2 旧任务预览区分正常与用户中断并严格拒绝畸形", async () => {
+  const d = 直选样本(), choiceId = crypto.randomUUID(), reviewId = crypto.randomUUID();
+  const 摘要 = { title: "中断旧单", sessionShort: "aaaaaaaa" };
+  let 模式 = "正常", 确认次数 = 0;
+  d.待核查 = true;
+  d.cleanup = op => {
+    if (op === "list") return [200, { ok: true, items: [{ choiceId, ...摘要 }] }];
+    if (op === "preview") {
+      if (模式 === "正常") return [200, { ok: true, reviewId, ...摘要, turn: 12 }];
+      if (模式 === "中断") return [200, { ok: true, reviewId, ...摘要, turn: 12, userAborted: true }];
+      if (模式 === "false") return [200, { ok: true, reviewId, ...摘要, turn: 12, userAborted: false }];
+      if (模式 === "未知字段") return [200, { ok: true, reviewId, ...摘要, turn: 12, extra: 1 }];
+      if (模式 === "附加字段") return [200, { ok: true, reviewId, ...摘要, turn: 12, userAborted: true, extra: 1 }];
+      if (模式 === "错行") return [200, { ok: true, reviewId, ...摘要, sessionShort: "bbbbbbbb", turn: 12 }];
+      if (模式 === "非布尔") return [200, { ok: true, reviewId, ...摘要, turn: 12, userAborted: 1 }];
+    }
+    if (op === "confirm") {
+      确认次数++;
+      d.待核查 = false;
+      return [200, { ok: true, released: true }];
+    }
+  };
+  await 打开页({ 动态: d, 条目们: [] });
+  const 等字 = s => 等待条件("document.querySelector('.wb-root')?.innerText.includes(" + JSON.stringify(s) + ")");
+  await 等字("核查旧任务");
+  async function 预览() {
+    await 点按钮("核查旧任务");
+    await 等字("中断旧单 · aaaaaaaa");
+    await 点按钮("中断旧单 · aaaaaaaa");
+  }
+  await 预览();
+  await 等字("第 12 轮已结束");
+  assert.match(await 页面文本(), /仍有效的绑定可继续使用/);
+  assert.doesNotMatch(await 页面文本(), /已由用户中断/);
+  await 点按钮("取消核查");
+  await 等字("仍有对话待核查");
+  for (const 坏 of ["false", "未知字段", "附加字段", "错行", "非布尔"]) {
+    模式 = 坏;
+    await 预览();
+    await 等字("暂时无法核实");
+    assert.doesNotMatch(await 页面文本(), /确认释放占位/);
+    await 点按钮("取消核查");
+    await 等字("仍有对话待核查");
+  }
+  assert.equal(确认次数, 0);
+  模式 = "中断";
+  await 预览();
+  await 等字("第 12 轮已由用户中断");
+  const 文本 = await 页面文本();
+  assert.match(文本, /结果未确认/);
+  assert.match(文本, /只释放旧占位/);
+  assert.match(文本, /不会恢复已撤销的授权/);
+  assert.match(文本, /不会重发任务/);
+  assert.match(文本, /确认释放占位/);
+  await 点按钮("确认释放占位");
+  await 等字("旧占位已释放");
+  assert.equal(确认次数, 1);
+  assert.deepEqual(d.请求().filter(([op]) => op === "cleanup/confirm"),
+    [["cleanup/confirm", { reviewId, confirmed: true }]]);
+  assert.deepEqual(异常们, []);
+});

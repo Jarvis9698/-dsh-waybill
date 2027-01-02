@@ -664,3 +664,76 @@ test("派单08.1 非本单 user/message 不触发记领取失败", async t => {
   assert.equal(失败, 0);
   assert.deepEqual(e.领取, []);
 });
+
+test("派单09.1 人工核查接受明确用户中断并保持只读", async t => {
+  const e = await 遗留(t);
+  e.events.at(-1).data.reason = { kind: "aborted", reason: { kind: "user" } };
+  const 文件 = () => readdirSync(e.路径).sort().map(f => [f, readFileSync(join(e.路径, f), "utf8")]);
+  const 原 = 文件();
+  const p = await e.核();
+  assert.equal(p.userAborted, true);
+  assert.equal(p.turn, 1);
+  assert.equal(p.收妥(), true);
+  const q = await e.核(p);
+  assert.equal(q.userAborted, true);
+  assert.equal(q.收妥(), true);
+  assert.deepEqual(文件(), 原);
+  assert.equal(e.内核.复核(e.范围), null);
+  const 正常 = await 遗留(t);
+  const 正常页 = await 正常.核();
+  assert.equal("userAborted" in 正常页, false);
+});
+
+test("派单09.1 人工核查拒绝来源未知或非用户的中断", async t => {
+  for (const reason of [
+    { kind: "aborted" },
+    { kind: "aborted", reason: {} },
+    { kind: "aborted", reason: { kind: "hook" } },
+    { kind: "aborted", reason: { kind: "unknown" } },
+    { kind: "aborted", reason: "user" },
+    { kind: "aborted", reason: null },
+    { kind: "error" },
+    { kind: "max-tokens" },
+  ]) {
+    const e = await 遗留(t);
+    e.events.at(-1).data.reason = reason;
+    await assert.rejects(e.核(), { reason: "review_turn" });
+  }
+});
+
+test("派单09.1 预览与确认间结束类型双向变化必拒绝", async t => {
+  const e1 = await 遗留(t);
+  const p1 = await e1.核();
+  assert.equal("userAborted" in p1, false);
+  e1.events.at(-1).data.reason = { kind: "aborted", reason: { kind: "user" } };
+  await assert.rejects(e1.核(p1), { reason: "review_changed" });
+
+  const e2 = await 遗留(t);
+  e2.events.at(-1).data.reason = { kind: "aborted", reason: { kind: "user" } };
+  const p2 = await e2.核();
+  assert.equal(p2.userAborted, true);
+  e2.events.at(-1).data.reason = { kind: "completed" };
+  await assert.rejects(e2.核(p2), { reason: "review_changed" });
+});
+
+test("派单09.1 用户中断仍核对作业工具闭合与后续消息", async t => {
+  for (const 名 of ["作业进行", "工具缺结果", "子工具缺结果", "后续消息"]) {
+    const e = await 遗留(t);
+    e.events.at(-1).data.reason = { kind: "aborted", reason: { kind: "user" } };
+    if (名 === "作业进行") e.jobs.push({ owner: e.live.id, status: "running" });
+    else if (名 === "工具缺结果") e.events[10].type = "request/header";
+    else if (名 === "子工具缺结果") e.events[9].type = "request/header";
+    else e.events.push({ seq: e.live.seq++, type: "user/message",
+      data: { role: "user", id: "后续", source: { kind: "user" } }, surfaceOp: "append" });
+    await assert.rejects(e.核());
+  }
+});
+
+test("派单09.1 用户中断确认刷盘失败拒绝", async t => {
+  const e = await 遗留(t);
+  e.events.at(-1).data.reason = { kind: "aborted", reason: { kind: "user" } };
+  const p = await e.核();
+  assert.equal(p.userAborted, true);
+  e.服务.sessions.flush = async () => false;
+  await assert.rejects(e.核(p), { reason: "review_flush" });
+});
