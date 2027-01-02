@@ -21,6 +21,12 @@ _任务号 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[45][0-9a-f]{3}-[89ab][0-9a-f]
 _短号 = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 
 
+class _身份交换错误(ValueError):
+    def __init__(self, status, action, 任务=False):
+        super().__init__("服务不可用")
+        self.status, self.action, self.任务 = status, action, 任务
+
+
 def _来源(meta):
     # 同一 MCP 进程可能服务多条对话。只取本次宿主元数据，禁止从参数或进程继承身份。
     if not isinstance(meta, dict):
@@ -84,7 +90,7 @@ class 原申请:
             if self.db.in_transaction:
                 self.db.execute("ROLLBACK")
 
-    def 核对原任务短号(self, 来源, client, binding, task, 当前短号):
+    def 核对原任务短号(self, 来源, client, binding, task, 当前短号=None):
         try:
             rows = self.db.execute(
                 "SELECT short,digest FROM tasks WHERE program=? AND thread=? AND client=? AND binding=? AND task=?",
@@ -172,13 +178,26 @@ def _绑定号(x):
     return isinstance(x, str) and _对话.fullmatch(x) and uuid.UUID(x).version == 4
 
 
-def _列表结果(r, after):
+def _列表扩展预算足(起点):
+    # 沿用 15 秒保护与 9 秒余量；列表没有等待秒数。
+    return time.monotonic() - 起点 <= 15 - 9
+
+
+def _列表可回退(exc):
+    return (isinstance(exc, _身份交换错误) and exc.status == 400
+            and exc.action == "begin" and exc.任务 is False)
+
+
+def _列表结果(r, after, 扩展=False, 请求库=None, 来源=None, client=None):
     if (not isinstance(r, dict) or set(r) != {"status", "items", "next"} or r["status"] != "ok"
             or not isinstance(r["items"], list) or len(r["items"]) > 4):
         raise ValueError()
     last = after
+    out_items = []
     for row in r["items"]:
-        if not isinstance(row, dict) or set(row) != {"bindingId", "title", "actions", "bindingUntil", "timeoutMinutes"}:
+        if not isinstance(row, dict) or not (
+                set(row) == {"bindingId", "title", "actions", "bindingUntil", "timeoutMinutes"}
+                or 扩展 and set(row) == {"bindingId", "title", "actions", "bindingUntil", "timeoutMinutes", "activeTask"}):
             raise ValueError()
         ref, name, end, minutes = row["bindingId"], row["title"], row["bindingUntil"], row["timeoutMinutes"]
         if (not _绑定号(ref) or ref <= last or row["actions"] != ["dispatch", "status", "reply"]
@@ -187,11 +206,31 @@ def _列表结果(r, after):
                 or end is not None and (type(end) is not int or not 0 < end <= 253402300799999)
                 or minutes is not None and (type(minutes) is not int or not 1 <= minutes <= 35791)):
             raise ValueError()
+        out = {k: row[k] for k in ("bindingId", "title", "actions", "bindingUntil", "timeoutMinutes")}
+        if "activeTask" in row:
+            active = row["activeTask"]
+            if not isinstance(active, dict) or set(active) != {"taskId", "state"}:
+                raise ValueError()
+            task_id, state = active["taskId"], active["state"]
+            if (not isinstance(task_id, str) or not _任务号.fullmatch(task_id)
+                    or state not in ("accepted", "running")):
+                raise ValueError()
+            key = None
+            try:
+                lookup = getattr(请求库, "核对原任务短号", None)
+                if callable(lookup):
+                    key = lookup(来源, client, ref, task_id, None)
+            except Exception:
+                key = None
+            if not isinstance(key, str) or not _短号.fullmatch(key):
+                key = None
+            out["activeTask"] = {"state": state, **({"taskKey": key} if key else {})}
+        out_items.append(out)
         last = ref
     cursor = r["next"]
     if cursor is not None and (len(r["items"]) != 4 or cursor != last):
         raise ValueError()
-    return _答复("ok", items=r["items"], next=cursor)
+    return _答复("ok", items=out_items, next=cursor)
 
 
 _状态集 = {"accepted", "running", "completed", "failed", "interrupted", "timeout", "expired_unclaimed",
@@ -362,8 +401,15 @@ def 调用(params, 请求库, 取通道, 起点=None):
         通道 = 取通道(来源, 允许新建=False)
         if 通道 is None:
             return _答复("unavailable") if after else _答复("ok", items=[], next=None)
-        _, 发送 = 通道
-        return _列表结果(发送(dict(op="list", after=after, requestId=str(uuid.uuid4()))), after)
+        client, 发送 = 通道
+        if _列表扩展预算足(起点):
+            try:
+                r = 发送(dict(op="list", after=after, requestId="WB4:list:" + str(uuid.uuid4())))
+                return _列表结果(r, after, True, 请求库, 来源, client)
+            except Exception as exc:
+                if not _列表可回退(exc) or not _列表扩展预算足(起点):
+                    raise
+        return _列表结果(发送(dict(op="list", after=after, requestId=str(uuid.uuid4()))), after, False, 请求库, 来源, client)
     except Exception:
         return _答复("unavailable")
 
@@ -389,7 +435,7 @@ def _本机交换(端口, 断开):
                 conn.sock.settimeout(3 + 等待毫秒 / 1000)
             r = conn.getresponse()
             if r.status != 200:
-                raise ValueError("服务不可用")
+                raise _身份交换错误(r.status, msg.get("action") if isinstance(msg, dict) else None, bool(任务))
             cap = 16384 if 读取 else 4096
             data = r.read(cap + 1)
             if len(data) > cap:

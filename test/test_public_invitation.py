@@ -355,6 +355,196 @@ class 公开申请(unittest.TestCase):
             self.assertEqual([m["op"] for m in calls], ["dispatch"])
             self.assertEqual(clock[0], 7.0)
 
+    def _调列表原始(self, 发送, after="", clock=None, 取时=None):
+        clock = [0.0] if clock is None else clock
+        def 通道(source, *, 允许新建):
+            self.assertFalse(允许新建)
+            if 取时 is not None:
+                取时()
+            return 档案, 发送
+        args = dict(after=after) if after else {}
+        with patch.object(mcp.time, "monotonic", side_effect=lambda: clock[0]):
+            return mcp.调用(dict(请求(), name="waybill_list", arguments=args), self.store, 通道)
+
+    def _调列表时(self, 发送, after="", clock=None, 取时=None):
+        return 收到(self._调列表原始(发送, after, clock, 取时))
+
+    def _列表行(self, binding, title="同名", active=None):
+        row = dict(bindingId=binding, title=title, actions=["dispatch", "status", "reply"],
+                   bindingUntil=None, timeoutMinutes=None)
+        if active is not None:
+            row["activeTask"] = active
+        return row
+
+    def test_06_2_同名分页映射短号且不泄露内部号并满足外层上限(self):
+        bindings = sorted(str(uuid.uuid4()) for _ in range(5))
+        shorts = ["t" * 31 + str(i) for i in range(5)]
+        tasks = [self._登记原任务(("codex", 甲), b, s, b"T") for b, s in zip(bindings, shorts)]
+        states = ["accepted", "running", "accepted", "running", "accepted"]
+        title = "同" * 24
+        def 发送(req):
+            self.assertTrue(req["requestId"].startswith("WB4:list:"))
+            self.assertTrue(mcp._绑定号(req["requestId"][len("WB4:list:"):]))
+            if req["after"] == "":
+                return dict(status="ok", items=[self._列表行(bindings[i], title,
+                    dict(taskId=tasks[i], state=states[i])) for i in range(4)], next=bindings[3])
+            self.assertEqual(req["after"], bindings[3])
+            return dict(status="ok", items=[self._列表行(bindings[4], title,
+                dict(taskId=tasks[4], state=states[4]))], next=None)
+        calls = []
+        def 记发送(req):
+            calls.append(req)
+            return 发送(req)
+        原始 = self._调列表原始(记发送)
+        p1 = 收到(原始)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(p1["items"]), 4)
+        self.assertEqual(p1["next"], bindings[3])
+        for i, row in enumerate(p1["items"]):
+            self.assertEqual(row["title"], title)
+            self.assertEqual(row["activeTask"], dict(state=states[i], taskKey=shorts[i]))
+            self.assertNotIn("taskId", json.dumps(row, ensure_ascii=False))
+        blob = json.dumps(dict(build="a" * 64, protocol=2, result=原始), separators=(",", ":")).encode("ascii") + b"\r\n"
+        self.assertLessEqual(len(blob), 4096)
+        p2 = self._调列表时(记发送, p1["next"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(p2["next"], None)
+        self.assertEqual(p2["items"][0]["activeTask"], dict(state=states[4], taskKey=shorts[4]))
+        for internal in tasks:
+            self.assertNotIn(internal, json.dumps([p1, p2], ensure_ascii=False))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM tasks").fetchone()[0], 5)
+
+    def test_06_2_映射缺失错位只留状态且可选缺失不附字段(self):
+        bindings = sorted(str(uuid.uuid4()) for _ in range(4))
+        other = bindings[3]
+        task_ok = self._登记原任务(("codex", 甲), bindings[0], "ok_key", b"O")
+        task_wrong = self._登记原任务(("codex", 甲), other, "wrong_key", b"W")
+        task_missing = str(uuid.uuid5(uuid.UUID(档案), bindings[2] + "/missing"))
+        rows = [
+            self._列表行(bindings[0], "同名", dict(taskId=task_ok, state="accepted")),
+            self._列表行(bindings[1], "同名", dict(taskId=task_wrong, state="running")),
+            self._列表行(bindings[2], "同名", dict(taskId=task_missing, state="accepted")),
+            self._列表行(bindings[3], "同名"),
+        ]
+        def 发送(req):
+            return dict(status="ok", items=rows, next=None)
+        r = self._调列表时(发送)
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(r["items"][0]["activeTask"], dict(state="accepted", taskKey="ok_key"))
+        self.assertEqual(r["items"][1]["activeTask"], dict(state="running"))
+        self.assertEqual(r["items"][2]["activeTask"], dict(state="accepted"))
+        self.assertNotIn("activeTask", r["items"][3])
+        text = json.dumps(r, ensure_ascii=False)
+        for internal in (task_ok, task_wrong, task_missing):
+            self.assertNotIn(internal, text)
+        self.assertNotIn(other + "/wrong_key", text)
+
+    def test_06_2_扩展畸形拒绝与旧请求严格校验(self):
+        binding = str(uuid.uuid4())
+        base = self._列表行(binding)
+        ills = [
+            dict(taskId=str(uuid.uuid4()), state="completed"),
+            dict(taskId="bad", state="accepted"),
+            dict(taskId=str(uuid.uuid4()), state="accepted", extra=1),
+            dict(taskId=str(uuid.uuid4())),
+            dict(taskId=str(uuid.uuid4()), state="unknown"),
+            None,
+        ]
+        for active in ills:
+            def 发送(req, active=active):
+                return dict(status="ok", items=[dict(base, **({"activeTask": active} if active is not None else {}))], next=None)
+            r = self._调列表时(发送)
+            if active is None:
+                self.assertEqual(r["status"], "ok")
+                self.assertNotIn("activeTask", r["items"][0])
+            else:
+                self.assertEqual(r["status"], "unavailable", active)
+        # 旧列表路径（预算不足直接普通 UUID）对 activeTask 仍严格校验。
+        def 旧发送(req):
+            self.assertFalse(req["requestId"].startswith("WB4:list:"))
+            return dict(status="ok", items=[dict(base, activeTask=dict(taskId=str(uuid.uuid4()), state="accepted"))], next=None)
+        clock = [0.0]
+        def 耗() -> None:
+            clock[0] = 7.0
+        self.assertEqual(self._调列表时(旧发送, clock=clock, 取时=耗)["status"], "unavailable")
+        def 旧正常(req):
+            self.assertFalse(req["requestId"].startswith("WB4:list:"))
+            return dict(status="ok", items=[base], next=None)
+        clock2 = [0.0]
+        def 耗二() -> None:
+            clock2[0] = 7.0
+        ok = self._调列表时(旧正常, clock=clock2, 取时=耗二)
+        self.assertEqual(ok["status"], "ok")
+        self.assertEqual(ok["items"], [base])
+        # 真实本机交换保留 HTTP 状态与 begin/finish 阶段。
+        class 响应:
+            status = 400
+        class 连接:
+            def __init__(self, *a, **k): pass
+            def request(self, *a, **k): pass
+            def getresponse(self): return 响应()
+            def close(self): pass
+        with patch("http.client.HTTPConnection", 连接):
+            换 = mcp._本机交换(12345, None)
+            with self.assertRaises(mcp._身份交换错误) as cm:
+                换(dict(action="begin"))
+            self.assertEqual((cm.exception.status, cm.exception.action, cm.exception.任务), (400, "begin", False))
+            with self.assertRaises(mcp._身份交换错误) as cm:
+                换(dict(action="finish"), 任务=True)
+            self.assertEqual((cm.exception.status, cm.exception.action, cm.exception.任务), (400, "finish", True))
+
+    def test_06_2_begin四百一次普通回退且其他失败不重试(self):
+        cursor, row_binding = sorted([str(uuid.uuid4()), str(uuid.uuid4())])
+        base = self._列表行(row_binding)
+        calls = []
+        def 兼容发送(req):
+            calls.append(req)
+            if len(calls) == 1:
+                raise mcp._身份交换错误(400, "begin", False)
+            return dict(status="ok", items=[base], next=None)
+        r = self._调列表时(兼容发送, cursor)
+        self.assertEqual(r, dict(status="ok", items=[base], next=None))
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0]["requestId"].startswith("WB4:list:"))
+        self.assertTrue(mcp._绑定号(calls[1]["requestId"]))
+        self.assertEqual((calls[0]["after"], calls[1]["after"]), (cursor, cursor))
+        伪装 = RuntimeError("伪装")
+        伪装.status_code, 伪装.phase = 400, "begin"
+        for 错 in [
+            TimeoutError(), ValueError("失权"), RuntimeError("other"), 伪装,
+            mcp._身份交换错误(400, "finish", False),
+            mcp._身份交换错误(400, "begin", True),
+            mcp._身份交换错误(403, "begin", False),
+        ]:
+            got = []
+            def 坏(req, 错=错):
+                got.append(req)
+                raise 错
+            out = self._调列表时(坏)
+            self.assertEqual(out, dict(status="unavailable"))
+            self.assertEqual(len(got), 1, type(错).__name__)
+        # begin 400 后预算不足也不再重试。
+        clock = [0.0]
+        got = []
+        def 四百耗(req):
+            got.append(req)
+            clock[0] = 7.0
+            raise mcp._身份交换错误(400, "begin", False)
+        self.assertEqual(self._调列表时(四百耗, clock=clock), dict(status="unavailable"))
+        self.assertEqual(len(got), 1)
+        # 初始预算不足时直接走普通 UUID 基础列表，不尝试扩展。
+        clock = [0.0]
+        reqs = []
+        def 基础(req):
+            reqs.append(req)
+            return dict(status="ok", items=[base], next=None)
+        def 耗时():
+            clock[0] = 7.0
+        out = self._调列表时(基础, clock=clock, 取时=耗时)
+        self.assertEqual(out, dict(status="ok", items=[base], next=None))
+        self.assertEqual(len(reqs), 1)
+        self.assertTrue(mcp._绑定号(reqs[0]["requestId"]))
+
     def test_任务参数错误不取档不联网(self):
         base = dict(bindingId=乙, taskKey="t1", instruction="a")
         for invalid in (dict(instruction=" "), dict(instruction="a\0"), dict(instruction="中"*5462),
