@@ -1736,6 +1736,9 @@ test("派单03 直选默认不限时，预览设限，详情与审批改期独�
   await 等待条件("document.body.innerText.includes('请重新打开申请核对绑定')");
   assert.equal(d.状态.decideCalls, 0);
   assert.equal(d.申请.timeoutMinutes, 88);
+  await 等待条件("(() => { const rows = document.querySelectorAll('tr[data-binding-status=pending]'); const b = rows.length === 1 && rows[0].querySelector('button.wb-title-btn'); return !document.querySelector('dialog') && !!b && !b.disabled; })()");
+  assert.equal(await 求值("window.时限提交"), 2);
+  assert.equal(d.状态.decideCalls, 0);
   await 打开审批(d);
   await 点按钮("确认绑定", "window.__h.找弹窗('核对绑定申请')");
   await 等待条件("document.querySelector('tr[data-binding-status=bound]')");
