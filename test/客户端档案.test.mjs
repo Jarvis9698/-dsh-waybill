@@ -169,8 +169,8 @@ function 派单场景(t) {
   const { api, 证明, 请求头, 新增 } = env;
   const { bindingId } = 新增(), taskId = randomUUID();
   const 投递 = [], stop = Promise.withResolvers();
-  const 发送 = (许可, text, 记领取) => {
-    投递.push({ 许可, text, 记领取 });
+  const 发送 = (许可, text, 记领取, 报事件, 记领取失败) => {
+    投递.push({ 许可, text, 记领取, 报事件, 记领取失败 });
     return stop.promise;
   };
   function 请求(text, { service = api, ref = bindingId, id = taskId, 修改, ms, signal, offset, limit = 2048 } = {}) {
@@ -446,13 +446,25 @@ test("派单01 收尾写盘失败不假报成功或永久运行，不再投递",
   assert.equal(投递.length, 1);
 });
 
+function 事件查询(env, id, { service = env.api, ref = env.bindingId } = {}) {
+  const body = Buffer.concat([Buffer.from(id), Buffer.from("WB4:events")]);
+  const begin = env.请求头("status", ref, createHash("sha256").update(body).digest("hex"));
+  const 不调用 = () => { throw new Error("事件查询不应调用执行器"); };
+  const call = msg => service.处理任务(msg, 不调用, () => true);
+  const challenge = call(begin);
+  assert.ok(challenge);
+  const proof = env.证明(challenge, begin.header);
+  const result = call({ ...proof, body: body.toString("base64url") });
+  return result && JSON.parse(result.payload);
+}
+
 function 多绑定派单场景(t) {
   const env = 任务场景(t);
   const { api, 新增, 证明, 请求头 } = env;
   const 绑定1 = 新增(1), 绑定2 = 新增(2);
   const 投递 = [];
-  const 发送 = (许可, text, 记领取) => {
-    const 项 = { 许可, text, 记领取, stop: Promise.withResolvers() };
+  const 发送 = (许可, text, 记领取, 报事件, 记领取失败) => {
+    const 项 = { 许可, text, 记领取, 报事件, 记领取失败, stop: Promise.withResolvers() };
     投递.push(项);
     return 项.stop.promise;
   };
@@ -1348,4 +1360,274 @@ test("服务重开保留原档案，只允许原钥核对，不复用旧挑战",
   db.exec("UPDATE verified_profiles SET active=0");
   assert.equal(查询().status, "unavailable");
   assert.equal(db.prepare("SELECT count(*) n FROM verified_profiles").get().n, 1);
+});
+
+test("派单08.1 事件记录只返回事件码时间并在真实成功点记录", async t => {
+  const env = 派单场景(t);
+  const { 请求, 投递, stop, taskId, 时间, api, owner, bindingId, db } = env;
+  const 基准 = 时间.now;
+  assert.equal(请求("事件正文不要外泄").state, "accepted");
+  assert.equal(typeof 投递[0].报事件, "function");
+  时间.now = 基准 + 10;
+  投递[0].报事件("attempted");
+  投递[0].报事件("attempted");
+  投递[0].报事件("claimed");
+  投递[0].报事件("completed");
+  时间.now = 基准 + 20;
+  投递[0].记领取();
+  时间.now = 基准 + 30;
+  投递[0].报事件("delivered");
+  投递[0].报事件("delivered");
+  投递[0].报事件("settle_failed");
+  时间.now = 基准 + 40;
+  stop.resolve({ state: "completed", 答复: { text: "答复正文不要外泄", truncated: false } });
+  await new Promise(setImmediate);
+  assert.deepEqual(请求(undefined), { taskId, state: "completed" });
+  const 事 = 事件查询(env, taskId);
+  assert.deepEqual(事, { taskId, state: "completed", events: [
+    ["registered", 基准], ["attempted", 基准 + 10], ["claimed", 基准 + 20],
+    ["delivered", 基准 + 30], ["completed", 基准 + 40],
+  ] });
+  const 文 = JSON.stringify(事);
+  assert.ok(!文.includes("事件正文不要外泄") && !文.includes("答复正文不要外泄"));
+  assert.ok(!文.includes("client") && !文.includes("digest") && !文.includes("binding"));
+  assert.deepEqual(事件查询(env, taskId), 事);
+  assert.equal(投递.length, 1);
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x => x.name);
+  assert.ok(!tables.some(x => /event/i.test(x)));
+  const 库文 = JSON.stringify(db.prepare("SELECT * FROM public_tasks").all());
+  assert.ok(!库文.includes("事件正文不要外泄") && !库文.includes("答复正文不要外泄"));
+  assert.ok(!库文.includes("attempted") && !库文.includes("delivered"));
+});
+
+test("派单08.1 事件关联隔离与摘要不符不提供", async t => {
+  const env = 派单场景(t);
+  const { 请求, 投递, stop, taskId, api, owner, db, 新增 } = env;
+  assert.equal(请求("隔离正文").state, "accepted");
+  投递[0].报事件("attempted");
+  投递[0].记领取();
+  投递[0].报事件("delivered");
+  stop.resolve("completed");
+  await new Promise(setImmediate);
+  assert.equal(事件查询(env, taskId).events.length, 5);
+  const 另绑 = 新增(2);
+  assert.deepEqual(事件查询(env, taskId, { ref: 另绑.bindingId }), { taskId, state: "unknown" });
+  const 错号 = randomUUID();
+  assert.deepEqual(事件查询(env, 错号), { taskId: 错号, state: "unknown" });
+  db.prepare("UPDATE public_tasks SET digest=? WHERE task=?").run("0".repeat(64), taskId);
+  const 错摘要 = 事件查询(env, taskId);
+  assert.equal(错摘要.state, "completed");
+  assert.equal("events" in 错摘要, false);
+});
+
+test("派单08.1 按事件码只记首次且伪造领取收尾不记", async t => {
+  const env = 派单场景(t);
+  const { 请求, 投递, stop, taskId, 时间 } = env;
+  const 基准 = 时间.now;
+  assert.equal(请求("模拟").state, "accepted");
+  投递[0].报事件("attempted");
+  投递[0].报事件("attempted");
+  投递[0].报事件("claimed");
+  投递[0].报事件("completed");
+  for (let i = 1; i <= 8; i++) {
+    时间.now = 基准 + i;
+    投递[0].报事件("attempted");
+  }
+  const 事 = 事件查询(env, taskId);
+  assert.deepEqual(事.events.map(([c]) => c), ["registered", "attempted"]);
+  assert.deepEqual(事.events[0], ["registered", 基准]);
+  assert.deepEqual(事.events[1], ["attempted", 基准]);
+  stop.resolve("not_sent");
+  await new Promise(setImmediate);
+  const 后 = 事件查询(env, taskId);
+  assert.ok(后.events.some(([c]) => c === "not_sent"));
+  assert.ok(!后.events.some(([c]) => c === "claimed"));
+});
+
+test("派单08.1 成功领取后重复拒绝不记 claim_failed", async t => {
+  const env = 派单场景(t);
+  const { 请求, 投递, stop, taskId, 时间 } = env;
+  assert.equal(请求("重复领取").state, "accepted");
+  投递[0].报事件("attempted");
+  投递[0].记领取();
+  时间.now += 10;
+  assert.throws(投递[0].记领取);
+  const 事 = 事件查询(env, taskId);
+  assert.deepEqual(事.events.map(([c]) => c), ["registered", "attempted", "claimed"]);
+  stop.resolve("completed");
+  await new Promise(setImmediate);
+});
+
+test("派单08.1 收尾后迟到投递回调不追加", async t => {
+  const env = 派单场景(t);
+  const { 请求, 投递, stop, taskId, 时间 } = env;
+  const 基准 = 时间.now;
+  assert.equal(请求("迟到").state, "accepted");
+  stop.resolve("not_sent");
+  await new Promise(setImmediate);
+  时间.now = 基准 + 100;
+  投递[0].报事件("attempted");
+  投递[0].报事件("delivered");
+  const 事 = 事件查询(env, taskId);
+  assert.deepEqual(事.events.map(([c]) => c), ["registered", "not_sent"]);
+});
+
+test("派单08.1 事件时间非法或时钟异常不中断业务", async t => {
+  const env = 派单场景(t);
+  const { 请求, 投递, stop, taskId, 时间 } = env;
+  const 基准 = 时间.now;
+  assert.equal(请求("时钟").state, "accepted");
+  for (const 坏 of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, NaN, Infinity]) {
+    时间.now = 坏;
+    投递[0].报事件("attempted");
+  }
+  时间.now = 基准;
+  assert.equal(事件查询(env, taskId).events.length, 1);
+  const 描述 = Object.getOwnPropertyDescriptor(时间, "now");
+  Object.defineProperty(时间, "now", { configurable: true, get() { throw new Error("clock"); } });
+  投递[0].记领取();
+  投递[0].报事件("delivered");
+  Object.defineProperty(时间, "now", 描述);
+  时间.now = 基准 + 20;
+  投递[0].报事件("delivered");
+  stop.resolve("completed");
+  await new Promise(setImmediate);
+  const 事 = 事件查询(env, taskId);
+  assert.deepEqual(事.events.map(([c]) => c), ["registered", "delivered", "completed"]);
+});
+
+test("派单08.1 失权不提供事件且收尾写失败只记 settle_failed", async t => {
+  const env = 派单场景(t);
+  const { 请求, 投递, stop, taskId, 时间, api, owner, db, bindingId } = env;
+  const 基准 = 时间.now;
+  assert.equal(请求("写失败").state, "accepted");
+  投递[0].报事件("attempted");
+  投递[0].记领取();
+  db.exec("CREATE TRIGGER lost BEFORE UPDATE ON public_tasks BEGIN SELECT RAISE(ABORT,'full'); END");
+  时间.now = 基准 + 10;
+  stop.resolve({ state: "completed", 答复: { text: "未落盘答复", truncated: false } });
+  await new Promise(setImmediate);
+  const 事 = 事件查询(env, taskId);
+  assert.equal(事.state, "needs_review");
+  assert.ok(事.events.some(([c]) => c === "settle_failed"));
+  assert.ok(!事.events.some(([c]) => c === "completed"));
+  assert.ok(!JSON.stringify(事).includes("未落盘答复"));
+  db.exec("DROP TRIGGER lost");
+  const row = api.列出(owner).find(x => x.bindingId === bindingId);
+  assert.equal(api.决定(owner, row, "revoke", () => true).status, "revoked");
+  const 失权 = 事件查询(env, taskId);
+  assert.deepEqual(失权, { taskId, state: "unavailable" });
+});
+
+test("派单08.1 事件二十四小时过期不靠迟到事件重建，重开不恢复", async t => {
+  const env = 派单场景(t);
+  const { 请求, 投递, stop, taskId, 时间, config, 恢复 } = env;
+  assert.equal(请求("过期前").state, "accepted");
+  投递[0].报事件("attempted");
+  assert.equal(事件查询(env, taskId).events.length, 2);
+  const 旧 = 投递[0];
+  时间.now += 24 * 60 * 60 * 1000;
+  旧.报事件("delivered");
+  const 过期 = 事件查询(env, taskId);
+  assert.equal(过期.state, "accepted");
+  assert.equal("events" in 过期, false);
+  stop.resolve("not_sent");
+  await new Promise(setImmediate);
+  assert.equal("events" in 事件查询(env, taskId), false);
+
+  const env2 = 派单场景(t);
+  const { 请求: 请求2, 投递: 投递2, stop: stop2, taskId: 号2, config: 配置2, 恢复: 恢复2, 时间: 时间2 } = env2;
+  assert.equal(请求2("重开前").state, "accepted");
+  投递2[0].报事件("attempted");
+  assert.equal(事件查询(env2, 号2).events.length, 2);
+  const 新 = 创建身份入口(配置2);
+  恢复2(新);
+  const 重开 = 事件查询(env2, 号2, { service: 新 });
+  assert.equal(重开.state, "needs_review");
+  assert.equal("events" in 重开, false);
+  stop2.resolve("not_sent");
+  await new Promise(setImmediate);
+});
+
+test("派单08.1 事件最多一百二十八单挤出后不重建", async t => {
+  const env = 派单场景(t);
+  const { 请求, 投递, stop, taskId, 时间 } = env;
+  assert.equal(请求("首单").state, "accepted");
+  let 最后;
+  for (let i = 0; i < 128; i++) {
+    最后 = randomUUID();
+    assert.equal(请求("忙", { id: 最后 }).state, "not_sent");
+  }
+  const 首 = 事件查询(env, taskId);
+  assert.equal(首.state, "accepted");
+  assert.equal("events" in 首, false);
+  const 末 = 事件查询(env, 最后);
+  assert.equal(末.state, "not_sent");
+  assert.ok(末.events.some(([c]) => c === "binding_busy"));
+  stop.resolve("not_sent");
+  await new Promise(setImmediate);
+});
+
+test("派单08.1 事件不增加保护路径逐单查询且失权不能读", async t => {
+  const env = 派单场景(t);
+  const { 请求, 投递, stop, api, db, taskId } = env;
+  assert.equal(请求("保护路径").state, "accepted");
+  投递[0].报事件("attempted");
+  for (let i = 0; i < 3; i++) assert.equal(请求("忙", { id: randomUUID() }).state, "not_sent");
+  stop.resolve("not_sent");
+  await new Promise(setImmediate);
+  let 收到保护 = null;
+  assert.doesNotThrow(() => api.恢复保护(rows => {
+    收到保护 = rows;
+    db.exec("DROP TABLE public_invites");
+  }));
+  assert.ok(收到保护);
+
+  const env2 = 派单场景(t);
+  const { 请求: 请求2, 投递: 投递2, stop: stop2, api: api2, owner: owner2,
+    taskId: 号2, bindingId: 绑定2 } = env2;
+  assert.equal(请求2("失权事件").state, "accepted");
+  投递2[0].报事件("attempted");
+  const row = api2.列出(owner2).find(x => x.bindingId === 绑定2);
+  assert.equal(api2.决定(owner2, row, "revoke", () => true).status, "revoked");
+  const 失权 = 事件查询(env2, 号2);
+  assert.deepEqual(失权, { taskId: 号2, state: "unavailable" });
+  assert.equal("events" in 失权, false);
+  stop2.resolve("not_sent");
+  await new Promise(setImmediate);
+});
+
+test("派单08.1 领取失败回调只追加 claim_failed 且不改状态计数", async t => {
+  const env = 派单场景(t);
+  const { 请求, 投递, stop, taskId, db } = env;
+  assert.equal(请求("写领取失败").state, "accepted");
+  assert.equal(typeof 投递[0].记领取失败, "function");
+  投递[0].记领取失败();
+  const 事 = 事件查询(env, taskId);
+  assert.deepEqual(事.events.map(([c]) => c), ["registered", "claim_failed"]);
+  assert.equal(db.prepare("SELECT state FROM public_tasks WHERE task=?").get(taskId).state, "accepted");
+  assert.equal(db.prepare("SELECT sum(calls) n FROM public_invites").get().n, 0);
+  assert.equal(投递.length, 1);
+  投递[0].记领取失败();
+  assert.deepEqual(事件查询(env, taskId).events.map(([c]) => c), ["registered", "claim_failed"]);
+  stop.resolve("not_sent");
+  await new Promise(setImmediate);
+  const 后 = 事件查询(env, taskId);
+  assert.ok(后.events.some(([c]) => c === "not_sent"));
+  投递[0].记领取失败();
+  assert.deepEqual(事件查询(env, taskId), 后);
+});
+
+test("派单08.1 已领取或非本单的领取失败回调不记 claim_failed", async t => {
+  const env = 派单场景(t);
+  const { 请求, 投递, stop, taskId } = env;
+  assert.equal(请求("已领取").state, "accepted");
+  投递[0].记领取();
+  投递[0].记领取失败();
+  assert.deepEqual(事件查询(env, taskId).events.map(([c]) => c), ["registered", "claimed"]);
+  stop.resolve("completed");
+  await new Promise(setImmediate);
+  const 完成 = 事件查询(env, taskId);
+  投递[0].记领取失败();
+  assert.deepEqual(事件查询(env, taskId), 完成);
 });

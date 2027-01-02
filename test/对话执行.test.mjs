@@ -593,3 +593,74 @@ test("RC6-A 空闲对话已有人工待办或代理仍在忙时，投递标记�
     assert.equal(e.内核.复核(e.范围), null);
   }
 });
+
+test("派单08.1 对话执行只在标记后报告尝试并在刷新成功后报告已投递", async t => {
+  const e = 模拟(t);
+  e.进度.记尝试 = () => e.操作.push("尝试");
+  e.进度.记已投递 = () => e.操作.push("已投递");
+  const proof = await e.运行();
+  assert.match(proof, /^[a-f0-9]{64}$/);
+  assert.deepEqual(e.操作, ["标记", "尝试", "刷新", "已投递", "空闲", "刷新"]);
+});
+
+test("派单08.1 投递前失败不报告尝试且刷新失败不报告已投递", async t => {
+  const e = 模拟(t);
+  e.条件.标记 = false;
+  let 尝试 = 0, 已投递 = 0;
+  e.进度.记尝试 = () => 尝试++;
+  e.进度.记已投递 = () => 已投递++;
+  await assert.rejects(e.运行());
+  assert.equal(尝试, 0);
+  assert.equal(已投递, 0);
+  const f = 模拟(t);
+  let 尝试2 = 0, 已投递2 = 0;
+  f.进度.记尝试 = () => 尝试2++;
+  f.进度.记已投递 = () => 已投递2++;
+  f.服务.sessions.flush = async () => false;
+  await assert.rejects(f.运行());
+  assert.equal(尝试2, 1);
+  assert.equal(已投递2, 0);
+});
+
+test("派单08.1 事件报告回调异常完全隔离", async t => {
+  const e = 模拟(t);
+  e.进度.记尝试 = () => { throw new Error("诊断失败"); };
+  e.进度.记已投递 = () => { throw new Error("诊断失败"); };
+  assert.match(await e.运行(), /^[a-f0-9]{64}$/);
+});
+
+test("派单08.1 claim.json 冲突时隔离调用记领取失败并仍记录领取(false)", async t => {
+  const e = 模拟(t);
+  let 失败 = 0;
+  const 调用 = [];
+  e.进度.记领取 = () => 调用.push("领取");
+  e.进度.记领取失败 = () => {
+    失败++;
+    调用.push("失败回调");
+    throw new Error("回调失败");
+  };
+  e.代理.followup = m => {
+    writeFileSync(join(e.路径, "claim.json"), "{}");
+    e.开始(m);
+  };
+  await assert.rejects(e.运行());
+  assert.equal(失败, 1);
+  assert.deepEqual(调用, ["失败回调"]);
+  assert.deepEqual(e.领取, [false]);
+});
+
+test("派单08.1 非本单 user/message 不触发记领取失败", async t => {
+  const e = 模拟(t);
+  let 失败 = 0;
+  e.进度.记领取失败 = () => 失败++;
+  e.代理.followup = () => {
+    writeFileSync(join(e.路径, "claim.json"), "{}");
+    e.发("turn/start", { turn: 1 });
+    e.发("step/start", { turn: 1, step: 1 });
+    e.发("user/message", { role: "user", id: "context", source: { kind: "runtime-context", form: "snapshot" } });
+    throw new Error("停止后续");
+  };
+  await assert.rejects(e.运行());
+  assert.equal(失败, 0);
+  assert.deepEqual(e.领取, []);
+});
