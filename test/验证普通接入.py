@@ -362,7 +362,10 @@ def 验证(codex, node, tmp, 前版=None, 同代=None):
                     保留 = 现场()
                     要求(提交({"update": True}) == {"updated": True}, "管理页面更新失败")
                     要求(现场() == 保留, "升级改写原档案、入口或配置")
-                    要求(实际版本() == 新版握手 and 列表() == [row] and 核对() == approved, "原对话未切版或授权变化")
+                    要求(实际版本() == 新版握手, "原对话未切到新版握手")
+                    要求(列表() == [dict(row, activeTask=dict(taskKey="demo-2", state="running"))],
+                         "升级后列表未保留 demo-2 在途短号")
+                    要求(核对() == approved, "升级后原授权核对结果不符")
                     rejected = call("mcpServer/tool/call", dict(threadId=tid, server="waybill", tool="waybill_apply",
                                     arguments=dict(inviteId=已拒邀请)))
                     要求(json.loads(rejected["content"][0]["text"]) == original, "已拒绝的申请在升级后复活")
