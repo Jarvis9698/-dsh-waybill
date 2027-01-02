@@ -1631,3 +1631,111 @@ test("派单08.1 已领取或非本单的领取失败回调不记 claim_failed",
   投递[0].记领取失败();
   assert.deepEqual(事件查询(env, taskId), 完成);
 });
+
+test("测试04.1 连续故障复现保留原号与收尾证据", async t => {
+  const env = 多绑定派单场景(t);
+  const { api, owner, db, config, 恢复, 绑定1, 绑定2, 投递, 发, 时间 } = env;
+  const ref = 绑定1.bindingId;
+  const 次数 = () => db.prepare("SELECT sum(calls) n FROM public_invites").get().n;
+  const A = randomUUID(), B = randomUUID(), C = randomUUID(), D = randomUUID();
+  const A文 = "合成A任务", B文 = "合成B任务", C文 = "合成C任务", D文 = "合成D任务";
+  assert.equal(次数(), 0);
+  assert.equal(投递.length, 0);
+
+  // A 已登记但调用方丢弃首答，同号同文重查仍只投一次。
+  const 首答 = await 发({ ref, id: A, text: A文 });
+  assert.deepEqual(首答, { taskId: A, state: "accepted" });
+  assert.equal((await 发({ ref, id: A, text: A文 })).state, "accepted");
+  assert.equal(投递.length, 1);
+  assert.equal(投递[0].text, A文);
+  assert.equal(次数(), 0);
+  const A项 = 投递[0];
+
+  // 已领取后断开一次等待：任务保持原号，不重投。
+  A项.记领取();
+  assert.equal(次数(), 1);
+  const 断 = new AbortController();
+  const 断开等待 = 发({ ref, id: A, ms: 5000, signal: 断.signal });
+  断.abort();
+  assert.deepEqual(await 断开等待, { taskId: A, state: "unavailable" });
+  assert.equal((await 发({ ref, id: A })).state, "running");
+  assert.equal(投递.length, 1);
+
+  // B、C 同绑定忙拒，B 的忙因固定指向 A；C 保留原摘要。
+  assert.deepEqual(await 发({ ref, id: B, text: B文 }), { taskId: B, state: "not_sent" });
+  assert.deepEqual(await 发({ ref, id: C, text: C文 }), { taskId: C, state: "not_sent" });
+  assert.equal(投递.length, 1);
+  assert.equal(次数(), 1);
+  assert.equal(db.prepare("SELECT state FROM public_tasks WHERE task=?").get(B).state, "not_sent");
+  assert.equal(db.prepare("SELECT state FROM public_tasks WHERE task=?").get(C).state, "not_sent");
+
+  // 从本人列表找回 A，并用原号续等终态，再按需读 A 的合成答复。
+  const 列表 = 列表请求(env, "", "WB4:list:" + randomUUID());
+  assert.equal(列表.status, "ok");
+  const 一项 = 列表.items.find(x => x.bindingId === ref);
+  assert.deepEqual(一项.activeTask, { taskId: A, state: "running" });
+  assert.equal("activeTask" in 列表.items.find(x => x.bindingId === 绑定2.bindingId), false);
+  const A续等 = 发({ ref, id: A, ms: 5000 });
+  const A事件前 = 事件查询(env, A, { ref });
+  assert.deepEqual(A事件前.events.map(([码]) => 码), ["registered", "claimed"]);
+  A项.stop.resolve({ state: "completed", 答复: { text: "合成A答复", truncated: false } });
+  assert.deepEqual(await A续等, { taskId: A, state: "completed" });
+  await new Promise(setImmediate);
+  const A答复 = await 发({ ref, id: A, offset: 0, limit: 2048 });
+  assert.equal(A答复.state, "completed");
+  assert.equal(Buffer.from(A答复.body, "base64url").toString("utf8"), "合成A答复");
+  assert.equal(投递.length, 1);
+  assert.equal(次数(), 1);
+  assert.deepEqual(列表请求(env, "", "WB4:list:" + randomUUID()).items
+    .find(x => x.bindingId === ref).activeTask === undefined, true);
+
+  // D 开始后，B 仍指向 A；C 改文冲突且不重投。
+  assert.deepEqual(await 发({ ref, id: D, text: D文 }), { taskId: D, state: "accepted" });
+  assert.equal(投递.length, 2);
+  const D项 = 投递.find(x => x.text === D文);
+  assert.ok(D项);
+  D项.记领取();
+  assert.equal(次数(), 2);
+  assert.deepEqual(发任务体(env, ref, "status", 明细体(B)),
+    { taskId: B, state: "not_sent", reason: "binding_busy", blockedBy: A });
+  assert.deepEqual(await 发({ ref, id: C, text: "合成C改文" }), { taskId: C, state: "conflict" });
+  assert.equal(db.prepare("SELECT state FROM public_tasks WHERE task=?").get(C).state, "not_sent");
+  assert.equal(db.prepare("SELECT digest FROM public_tasks WHERE task=?").get(C).digest,
+    createHash("sha256").update(Buffer.concat([Buffer.from(C), Buffer.from(C文)])).digest("hex"));
+  assert.equal(投递.length, 2);
+  assert.equal(次数(), 2);
+  assert.deepEqual(列表请求(env, "", "WB4:list:" + randomUUID()).items
+    .find(x => x.bindingId === ref).activeTask, { taskId: D, state: "running" });
+  const D事件前 = 事件查询(env, D, { ref });
+  assert.deepEqual(D事件前.events.map(([码]) => 码), ["registered", "claimed"]);
+
+  // D 未结束时用同库重开：原号待核查，旧收尾不能覆盖，旧正文和事件不恢复。
+  const 新 = 创建身份入口(config);
+  恢复(新);
+  assert.deepEqual(await 发({ service: 新, ref, id: D }), { taskId: D, state: "needs_review" });
+  assert.deepEqual(await 发({ service: 新, ref, id: A }), { taskId: A, state: "completed" });
+  assert.deepEqual(await 发({ service: 新, ref, id: A, offset: 0 }), { taskId: A, state: "reply_missing" });
+  assert.deepEqual(事件查询(env, A, { service: 新, ref }), { taskId: A, state: "completed" });
+  assert.deepEqual(事件查询(env, D, { service: 新, ref }), { taskId: D, state: "needs_review" });
+  D项.stop.resolve({ state: "completed", 答复: { text: "旧D正文", truncated: false } });
+  await new Promise(setImmediate);
+  assert.equal(db.prepare("SELECT state FROM public_tasks WHERE task=?").get(D).state, "needs_review");
+  assert.deepEqual(await 发({ service: 新, ref, id: D }), { taskId: D, state: "needs_review" });
+  assert.deepEqual(await 发({ service: 新, ref, id: D, offset: 0 }), { taskId: D, state: "needs_review" });
+  assert.deepEqual(事件查询(env, D, { service: 新, ref }), { taskId: D, state: "needs_review" });
+  assert.equal(投递.length, 2);
+  assert.equal(次数(), 2);
+
+  // 撤权后旧单不可读，不返回旧正文或事件。
+  const 行 = 新.列出(owner).find(x => x.bindingId === ref);
+  assert.equal(新.决定(owner, 行, "revoke", () => true).status, "revoked");
+  for (const id of [A, D]) {
+    assert.deepEqual(await 发({ service: 新, ref, id }), { taskId: id, state: "unavailable" });
+    assert.deepEqual(await 发({ service: 新, ref, id, offset: 0 }), { taskId: id, state: "unavailable" });
+    assert.deepEqual(事件查询(env, id, { service: 新, ref }), { taskId: id, state: "unavailable" });
+  }
+  assert.deepEqual(await 发({ service: 新, ref, id: B }), { taskId: B, state: "unavailable" });
+  assert.equal(投递.length, 2);
+  assert.equal(次数(), 2);
+  assert.ok(!JSON.stringify(await 发({ service: 新, ref, id: A, offset: 0 })).includes("合成A答复"));
+});
