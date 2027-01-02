@@ -906,6 +906,154 @@ test("派单05.1 仅精确 WB4:detail 的已签名 status 可查，旧请求与�
   await new Promise(setImmediate);
 });
 
+function 列表请求({ api, 请求头, 证明 }, after, requestId) {
+  const msg = 请求头("list", after, requestId);
+  const challenge = api.交换(msg);
+  assert.ok(challenge);
+  const r = api.交换(证明(challenge, msg.header));
+  assert.ok(r);
+  return JSON.parse(r.payload);
+}
+
+test("派单06.1 扩展列表仅附本实例已核对台账的在途任务", async t => {
+  const { api, owner, 请求头, 证明, 新增, db } = 任务场景(t);
+  const 绑定1 = 新增(1), 绑定2 = 新增(2);
+  const 投递 = [];
+  const 发送 = (许可, text, 记领取) => {
+    const p = Promise.withResolvers();
+    投递.push({ text, 记领取, p });
+    return p.promise;
+  };
+  const 共享号 = randomUUID();
+  assert.equal(发原始任务({ api, 请求头, 证明 }, 绑定1.bindingId, "dispatch", 共享号, "A", 发送).state, "accepted");
+  const 新号 = () => "WB4:list:" + randomUUID();
+  const 旧 = 列表请求({ api, 请求头, 证明 }, "", randomUUID());
+  assert.equal(旧.status, "ok");
+  assert.ok(旧.items.length === 2 && 旧.items.every(x => !("activeTask" in x)));
+  let 页 = 列表请求({ api, 请求头, 证明 }, "", 新号());
+  assert.deepEqual(页.items.find(x => x.bindingId === 绑定1.bindingId).activeTask,
+    { taskId: 共享号, state: "accepted" });
+  assert.equal("activeTask" in 页.items.find(x => x.bindingId === 绑定2.bindingId), false);
+  const A项 = 投递.find(x => x.text === "A");
+  A项.记领取();
+  const 次数 = db.prepare("SELECT sum(calls) n FROM public_invites").get().n;
+  assert.equal(次数, 1);
+  页 = 列表请求({ api, 请求头, 证明 }, "", 新号());
+  assert.deepEqual(页.items.find(x => x.bindingId === 绑定1.bindingId).activeTask,
+    { taskId: 共享号, state: "running" });
+  assert.equal("activeTask" in 页.items.find(x => x.bindingId === 绑定2.bindingId), false);
+  assert.equal(db.prepare("SELECT sum(calls) n FROM public_invites").get().n, 次数);
+  assert.equal(投递.length, 1);
+  const u = randomUUID();
+  const 五版 = u.slice(0, 14) + "5" + u.slice(15);
+  for (const 坏 of [
+    "WB4:list:" + u.toUpperCase(), "wb4:list:" + u, "WB4:list:" + 五版,
+    "WB4:list:" + u + "0", "WB4:list:" + u.slice(1), "WB4:list", "WB4:list:",
+  ]) assert.equal(api.交换(请求头("list", "", 坏)), null, 坏);
+  assert.equal(api.交换(请求头("apply", "WB-" + "a".repeat(32), 新号())), null);
+  assert.equal(列表请求({ api, 请求头, 证明 }, "", randomUUID()).status, "ok");
+  A项.p.resolve("completed");
+  await new Promise(setImmediate);
+  页 = 列表请求({ api, 请求头, 证明 }, "", 新号());
+  assert.equal("activeTask" in 页.items.find(x => x.bindingId === 绑定1.bindingId), false);
+});
+
+test("派单06.1 分页保留顺序和续页，每页仅为本页行附 activeTask", async t => {
+  const { api, 请求头, 证明, 新增, db, 时间 } = 任务场景(t);
+  const 绑定们 = [];
+  for (let i = 1; i <= 5; i++) { 时间.now += 61_000; 绑定们.push(新增(i)); }
+  const 投递 = [], 期望 = new Map();
+  const 发送 = (许可, text, 记领取) => {
+    const p = Promise.withResolvers();
+    投递.push({ text, 记领取, p });
+    return p.promise;
+  };
+  for (const row of 绑定们) {
+    const id = randomUUID();
+    期望.set(row.bindingId, id);
+    assert.equal(发原始任务({ api, 请求头, 证明 }, row.bindingId, "dispatch", id, "A", 发送).state, "accepted");
+  }
+  const 新号 = () => "WB4:list:" + randomUUID();
+  const 页一 = 列表请求({ api, 请求头, 证明 }, "", 新号());
+  assert.equal(页一.status, "ok");
+  assert.equal(页一.items.length, 4);
+  assert.ok(页一.next && 页一.next === 页一.items.at(-1).bindingId);
+  for (const item of 页一.items) {
+    assert.deepEqual(item.activeTask, { taskId: 期望.get(item.bindingId), state: "accepted" });
+    assert.ok(item.bindingId <= 页一.next);
+  }
+  const 页二 = 列表请求({ api, 请求头, 证明 }, 页一.next, 新号());
+  assert.equal(页二.status, "ok");
+  assert.equal(页二.items.length, 1);
+  assert.equal(页二.next, null);
+  assert.deepEqual(页二.items[0].activeTask, { taskId: 期望.get(页二.items[0].bindingId), state: "accepted" });
+  assert.ok(页二.items[0].bindingId > 页一.next);
+  for (const 页 of [
+    列表请求({ api, 请求头, 证明 }, "", randomUUID()),
+    列表请求({ api, 请求头, 证明 }, 页一.next, randomUUID()),
+  ]) {
+    assert.equal(页.status, "ok");
+    assert.ok(页.items.every(x => !("activeTask" in x)));
+  }
+  assert.equal(投递.length, 5);
+  assert.equal(db.prepare("SELECT sum(calls) n FROM public_invites").get().n, 0);
+  for (const x of 投递) x.p.resolve("not_sent");
+  await new Promise(setImmediate);
+});
+
+test("派单06.1 领取回滚不附在途，改期保留而被撤权移除", async t => {
+  const { api, owner, 请求, 投递, stop, db, 请求头, 证明, bindingId, taskId, 时间 } = 派单场景(t);
+  const 新号 = () => "WB4:list:" + randomUUID();
+  assert.equal(请求("A").state, "accepted");
+  assert.deepEqual(列表请求({ api, 请求头, 证明 }, "", 新号()).items.find(x => x.bindingId === bindingId).activeTask,
+    { taskId, state: "accepted" });
+  db.exec("CREATE TRIGGER lost BEFORE UPDATE OF calls ON public_invites BEGIN SELECT RAISE(ABORT,'full'); END");
+  assert.throws(() => 投递[0].记领取(), /full/);
+  assert.equal("activeTask" in 列表请求({ api, 请求头, 证明 }, "", 新号()).items.find(x => x.bindingId === bindingId), false);
+  stop.resolve("needs_review");
+  await new Promise(setImmediate);
+  列表请求({ api, 请求头, 证明 }, "", 新号());
+
+  const { api: api2, owner: owner2, 请求: 请求2, 投递: 投递2, stop: stop2, 请求头: 请求头2, 证明: 证明2, bindingId: 绑定2, taskId: 任务2, 时间: 时间2 } = 派单场景(t);
+  assert.equal(请求2("A").state, "accepted");
+  const 行 = () => api2.列出(owner2).find(x => x.bindingId === 绑定2);
+  assert.equal(api2.改期(owner2, 行(), { bindingUntil: 时间2.now + 120000, timeoutMinutes: 1 }).status, "updated");
+  assert.deepEqual(列表请求({ api: api2, 请求头: 请求头2, 证明: 证明2 }, "", 新号()).items.find(x => x.bindingId === 绑定2).activeTask,
+    { taskId: 任务2, state: "accepted" });
+  assert.equal(api2.决定(owner2, 行(), "revoke", () => true).status, "revoked");
+  const 撤后 = 列表请求({ api: api2, 请求头: 请求头2, 证明: 证明2 }, "", 新号());
+  assert.equal(撤后.status, "ok");
+  assert.equal(撤后.items.some(x => x.bindingId === 绑定2), false);
+  stop2.resolve("needs_review");
+  await new Promise(setImmediate);
+});
+
+test("派单06.1 完成换单只列新单，重开后不恢复旧在途", async t => {
+  const { api, config, 恢复, 请求头, 证明, 绑定1, 投递, 发 } = 多绑定派单场景(t);
+  const ref = 绑定1.bindingId;
+  const 新号 = () => "WB4:list:" + randomUUID();
+  const A = randomUUID();
+  assert.equal((await 发({ ref, id: A, text: "A任务" })).state, "accepted");
+  assert.deepEqual(列表请求({ api, 请求头, 证明 }, "", 新号()).items.find(x => x.bindingId === ref).activeTask,
+    { taskId: A, state: "accepted" });
+  const A项 = 投递.find(x => x.text === "A任务");
+  A项.记领取();
+  A项.stop.resolve("completed");
+  await new Promise(setImmediate);
+  assert.equal("activeTask" in 列表请求({ api, 请求头, 证明 }, "", 新号()).items.find(x => x.bindingId === ref), false);
+  const D = randomUUID();
+  assert.equal((await 发({ ref, id: D, text: "D任务" })).state, "accepted");
+  const 换后 = 列表请求({ api, 请求头, 证明 }, "", 新号()).items.find(x => x.bindingId === ref);
+  assert.deepEqual(换后.activeTask, { taskId: D, state: "accepted" });
+  const 新 = 创建身份入口(config);
+  恢复(新);
+  const 重开页 = 列表请求({ api: 新, 请求头, 证明 }, "", 新号());
+  assert.equal(重开页.status, "ok");
+  assert.equal("activeTask" in 重开页.items.find(x => x.bindingId === ref), false);
+  投递.find(x => x.text === "D任务").stop.resolve("needs_review");
+  await new Promise(setImmediate);
+});
+
 test("派单01 在途重载后只能核查，不重复调度，旧收尾不能改写待核查", async t => {
   const { 请求, 投递, config, 恢复, stop } = 派单场景(t);
   assert.equal(请求("原文").state, "accepted");
