@@ -12,7 +12,8 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_der_public_key
 
-from waybill_mcp import _响应无效, _服务不匹配
+from waybill_entry import _唯一
+from waybill_mcp import _身份交换错误, _响应无效, _服务不匹配, _任务通道错误, _状态集
 
 
 def _保护绑定数据(data, 解开=False):
@@ -143,6 +144,23 @@ def 核对服务证明(sid, 验证服务, 交换):
         raise _服务不匹配() from None
 
 
+def _任务故障(exc):
+    from http.client import HTTPException
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, ConnectionError):
+        return "connection"
+    if isinstance(exc, _身份交换错误):
+        return "http"
+    if isinstance(exc, (_响应无效, HTTPException)):
+        return "invalid_response"
+    if isinstance(exc, (_服务不匹配, InvalidSignature)):
+        return "service_mismatch"
+    if isinstance(exc, OSError):
+        return "unavailable"
+    return None
+
+
 class 本机档案:
     def __init__(self, db, 服务, 程序, 交换):
         self.db, self.交换 = db, 交换
@@ -201,12 +219,45 @@ class 本机档案:
             交换 = (lambda msg: self.交换(msg, 任务=True)) if task else self.交换
             header = [self.sid, iid, source, client, key, req["op"], ref, req["requestId"], secrets.token_hex(16)]
             签名 = 安装钥.sign(_编码("begin", *header)).hex()
-            r = 交换(dict(action="begin", header=header, signature=签名))
-            nonce, deadline = r["nonce"], r["deadline"]
-            self.验证服务.verify(bytes.fromhex(r["signature"]), _编码("challenge", *header, nonce, deadline))
-            now = time.time_ns() // 1_000_000
-            if type(deadline) != int or not now < deadline <= now + 30000 or not re.fullmatch("[0-9a-f]{64}", nonce):
-                raise ValueError("核对已失效")
+            if task:
+                起始阶段 = ("begin" if req["op"] == "dispatch" else "reply" if req["op"] == "reply"
+                            else "wait" if len(req["body"]) == 40 else "status")
+                提交阶段 = "submit" if req["op"] == "dispatch" else 起始阶段
+            else:
+                起始阶段 = 提交阶段 = None
+            try:
+                r = 交换(dict(action="begin", header=header, signature=签名))
+                if task:
+                    if not isinstance(r, dict):
+                        raise _响应无效()
+                    try:
+                        nonce, deadline, signature = r["nonce"], r["deadline"], r["signature"]
+                    except (KeyError, TypeError):
+                        raise _响应无效() from None
+                    if not isinstance(nonce, str) or not isinstance(signature, str):
+                        raise _响应无效()
+                    try:
+                        sig_bytes = bytes.fromhex(signature)
+                    except ValueError:
+                        raise _响应无效() from None
+                    if len(sig_bytes) != 64:
+                        raise _响应无效()
+                    self.验证服务.verify(sig_bytes, _编码("challenge", *header, nonce, deadline))
+                    now = time.time_ns() // 1_000_000
+                    if type(deadline) != int or not now < deadline <= now + 30000 or not re.fullmatch("[0-9a-f]{64}", nonce):
+                        raise _响应无效()
+                else:
+                    nonce, deadline = r["nonce"], r["deadline"]
+                    self.验证服务.verify(bytes.fromhex(r["signature"]), _编码("challenge", *header, nonce, deadline))
+                    now = time.time_ns() // 1_000_000
+                    if type(deadline) != int or not now < deadline <= now + 30000 or not re.fullmatch("[0-9a-f]{64}", nonce):
+                        raise ValueError("核对已失效")
+            except Exception as exc:
+                if task:
+                    fault = _任务故障(exc)
+                    if fault is not None:
+                        raise _任务通道错误(起始阶段, fault) from None
+                raise
             复核档案()
             proof = 档案钥.sign(_编码("prove", *header, nonce, deadline)).hex()
             # 只在核对原服务后，随申请提供可供本人核对的原生号。查询原回执无需重送。
@@ -215,18 +266,59 @@ class 本机档案:
                 finish["threadId"] = thread
             if task:
                 finish["body"] = base64.urlsafe_b64encode(req["body"]).rstrip(b"=").decode("ascii")
-            if req["op"] == "reply":
-                out = self.交换(finish, 任务=True, 读取=True)
-            elif req["op"] == "status" and len(req["body"]) == 40:
-                ms = int.from_bytes(req["body"][36:], "big")
-                if not 1 <= ms <= 20000:
-                    raise ValueError()
-                out = self.交换(finish, 任务=True, 等待毫秒=ms)
-            else:
-                out = 交换(finish)
-            payload = out["payload"]
-            self.验证服务.verify(bytes.fromhex(out["signature"]), _编码("receipt", *header, nonce, payload))
-            复核档案()
-            return json.loads(payload)
+            try:
+                if req["op"] == "reply":
+                    out = self.交换(finish, 任务=True, 读取=True)
+                elif req["op"] == "status" and len(req["body"]) == 40:
+                    ms = int.from_bytes(req["body"][36:], "big")
+                    if not 1 <= ms <= 20000:
+                        raise ValueError()
+                    out = self.交换(finish, 任务=True, 等待毫秒=ms)
+                else:
+                    out = 交换(finish)
+                if task:
+                    if not isinstance(out, dict):
+                        raise _响应无效()
+                    try:
+                        payload, signature = out["payload"], out["signature"]
+                    except (KeyError, TypeError):
+                        raise _响应无效() from None
+                    if not isinstance(signature, str):
+                        raise _响应无效()
+                    try:
+                        sig_bytes = bytes.fromhex(signature)
+                    except ValueError:
+                        raise _响应无效() from None
+                    if len(sig_bytes) != 64:
+                        raise _响应无效()
+                    self.验证服务.verify(sig_bytes, _编码("receipt", *header, nonce, payload))
+                    复核档案()
+                    try:
+                        value = json.loads(payload, object_pairs_hook=_唯一)
+                    except (TypeError, ValueError, UnicodeDecodeError):
+                        raise _响应无效() from None
+                    if not isinstance(value, dict):
+                        raise _响应无效()
+                    try:
+                        期望任务号 = req["body"][:36].decode("ascii")
+                    except (AttributeError, UnicodeDecodeError):
+                        raise _响应无效() from None
+                    if value.get("taskId") != 期望任务号:
+                        raise _响应无效()
+                    if req["op"] == "dispatch" or (req["op"] == "status" and len(req["body"]) in (36, 40)):
+                        if (set(value) != {"taskId", "state"} or not isinstance(value["state"], str)
+                                or value["state"] not in _状态集):
+                            raise _响应无效()
+                    return value
+                payload = out["payload"]
+                self.验证服务.verify(bytes.fromhex(out["signature"]), _编码("receipt", *header, nonce, payload))
+                复核档案()
+                return json.loads(payload)
+            except Exception as exc:
+                if task:
+                    fault = _任务故障(exc)
+                    if fault is not None:
+                        raise _任务通道错误(提交阶段, fault) from None
+                raise
 
         return client, 发送

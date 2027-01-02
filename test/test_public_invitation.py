@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import uuid
 from unittest.mock import patch
@@ -1038,3 +1039,223 @@ class 公开申请(unittest.TestCase):
                          ["waybill_apply", "waybill_list", "waybill_send", "waybill_status", "waybill_wait", "waybill_reply", "waybill_check"])
         self.assertTrue(tools[1]["annotations"]["readOnlyHint"])
         self.assertEqual(收到(responses[-1]["result"])["reason"], "not_paired")
+
+
+@unittest.skipUnless(sys.platform == "win32", "需要 Windows 用户级 DPAPI")
+class 任务通道07_2(unittest.TestCase):
+    def setUp(self):
+        import waybill_identity as 身份
+        self.身份 = 身份
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "identity.sqlite"
+        self.db = sqlite3.connect(self.path)
+        self.addCleanup(self.db.close)
+        self.私钥 = 身份.Ed25519PrivateKey.generate()
+        self.错钥 = 身份.Ed25519PrivateKey.generate()
+        self.服务 = dict(service=str(uuid.uuid4()), serverKey=身份._公钥(self.私钥))
+        身份.准备程序(self.db, self.服务, "codex")
+        self.来源 = ("codex", str(uuid.uuid4()))
+        self.故障 = {}
+        self.往返 = []
+        self.档案 = 身份.本机档案(self.db, self.服务, "codex", self._交换)
+        self.client, _ = self.档案.取通道(self.来源)
+        self.取通道 = self.档案.取通道
+        self.请求库 = mcp.原申请(self.db)
+
+    def _交换(self, msg, *, 任务=False, 等待毫秒=0, 读取=False):
+        self.往返.append(msg)
+        if msg.get("action") == "begin":
+            header = msg["header"]
+            self.当前头 = header
+            nonce = uuid.uuid4().hex + uuid.uuid4().hex
+            deadline = int(time.time() * 1000) + 30000
+            if "begin" in self.故障:
+                raise self.故障["begin"]
+            key = self.故障.get("begin_key", self.私钥)
+            signature = key.sign(self.身份._编码("challenge", *header, nonce, deadline)).hex()
+            result = dict(nonce=nonce, deadline=deadline, signature=signature)
+            if "begin_drop" in self.故障:
+                result.pop(self.故障["begin_drop"], None)
+            return result
+        header = self.当前头
+        nonce = msg["nonce"]
+        if "finish" in self.故障:
+            raise self.故障["finish"]
+        body = base64.urlsafe_b64decode(msg["body"] + "===") if "body" in msg else b""
+        task_id = body[:36].decode("ascii")
+        if header[5] == "reply":
+            offset = int.from_bytes(body[36:40], "big")
+            size = int.from_bytes(body[40:44], "big")
+            if self.故障.get("reply_fail_offset") == offset and "reply_fail" in self.故障:
+                raise self.故障["reply_fail"]
+            data = b"x" * size
+            payload_obj = dict(taskId=task_id, state="completed", offset=offset, nextOffset=offset + len(data),
+                               more=True, truncated=False,
+                               body=base64.urlsafe_b64encode(data).rstrip(b"=").decode(), policyRevision=2)
+        elif (header[5] == "status" and body.endswith(b"WB4:detail")
+              and "detail_payload" in self.故障):
+            payload_obj = self.故障["detail_payload"](task_id)
+        else:
+            payload_obj = dict(taskId=task_id, state=self.故障.get("state", "not_sent"))
+        if "payload_text" in self.故障:
+            text = self.故障["payload_text"]
+            payload = text(task_id) if callable(text) else text
+        else:
+            payload = json.dumps(payload_obj, separators=(",", ":"), ensure_ascii=False)
+        key = self.故障.get("finish_key", self.私钥)
+        signature = key.sign(self.身份._编码("receipt", *header, nonce, payload)).hex()
+        result = dict(payload=payload, signature=signature)
+        if "finish_drop" in self.故障:
+            result.pop(self.故障["finish_drop"], None)
+        return result
+
+    def _调(self, name, short, **extra):
+        args = dict(bindingId=乙, taskKey=short)
+        args.update(extra)
+        return 收到(mcp.调用(dict(请求(self.来源[1]), name=name, arguments=args), self.请求库, self.取通道))
+
+    def _登记(self, short):
+        op, task = self.请求库.原任务(self.来源, self.client, 乙, short, b"text")
+        self.assertEqual(op, "dispatch")
+        return task
+
+    def test_07_2_首次派单挑战失败未提交且原号只查不重发(self):
+        self.故障["begin"] = ConnectionError("SECRET-CONNECTION")
+        r = self._调("waybill_send", "a", instruction="正文", waitSeconds=0)
+        self.assertEqual(r, dict(status="not_submitted", taskKey="a", stage="begin",
+                                 fault="connection", next="check_original"))
+        self.assertNotIn("SECRET", json.dumps(r, ensure_ascii=False))
+        self.assertEqual([m.get("action") for m in self.往返], ["begin"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM tasks").fetchone()[0], 1)
+        self.故障.clear()
+        self.故障["state"] = "completed"
+        self.往返.clear()
+        self.assertEqual(self._调("waybill_status", "a"), dict(status="completed", taskKey="a"))
+        self.assertEqual({m["header"][5] for m in self.往返 if m.get("action") == "begin"}, {"status"})
+        self.assertEqual(self.db.execute("SELECT count(*) FROM tasks").fetchone()[0], 1)
+
+    def test_07_2_挑战故障白名单与未提交判断(self):
+        for short, setup, fault in [
+            ("t", dict(故障={"begin": TimeoutError("SECRET")}), "timeout"),
+            ("h", dict(故障={"begin": mcp._身份交换错误(503, "begin", True)}), "http"),
+            ("m", dict(故障={"begin_drop": "nonce"}), "invalid_response"),
+            ("s", dict(故障={"begin_key": self.错钥}), "service_mismatch"),
+        ]:
+            self.故障 = setup["故障"]
+            self.往返.clear()
+            r = self._调("waybill_send", short, instruction="正文", waitSeconds=0)
+            self.assertEqual(r, dict(status="not_submitted", taskKey=short, stage="begin",
+                                     fault=fault, next="check_original"), short)
+            self.assertNotIn("SECRET", json.dumps(r, ensure_ascii=False))
+
+    def test_07_2_首次派单提交失败未知且不重投(self):
+        for short, 配置, fault in [
+            ("c", {"finish": ConnectionError("SECRET-C")}, "connection"),
+            ("t", {"finish": TimeoutError("SECRET-T")}, "timeout"),
+            ("h", {"finish": mcp._身份交换错误(503, "finish", True)}, "http"),
+            ("m", {"finish_drop": "signature"}, "invalid_response"),
+            ("s", {"finish_key": self.错钥}, "service_mismatch"),
+        ]:
+            self.故障 = dict(配置)
+            self.往返.clear()
+            r = self._调("waybill_send", short, instruction="正文", waitSeconds=0)
+            self.assertEqual(r, dict(status="unknown", taskKey=short, stage="submit",
+                                     fault=fault, next="check_original"), short)
+            self.assertNotIn("SECRET", json.dumps(r, ensure_ascii=False))
+            self.assertEqual([m.get("action") for m in self.往返], ["begin", "finish"], short)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM tasks WHERE short=?", (short,)).fetchone()[0], 1)
+        self.故障 = {}
+        self.往返.clear()
+        self.assertEqual(self._调("waybill_status", "c"), dict(status="not_sent", taskKey="c"))
+        self.assertEqual({m["header"][5] for m in self.往返 if m.get("action") == "begin"}, {"status"})
+
+    def test_07_2_旧单状态等待读取失败均未知并保留原号(self):
+        for short, tool, fault, extra in [
+            ("s", "waybill_status", "timeout", {}),
+            ("w", "waybill_wait", "connection", {"waitSeconds": 1}),
+            ("r", "waybill_reply", "http", {}),
+        ]:
+            self._登记(short)
+            self.故障 = {"begin": {"timeout": TimeoutError, "connection": ConnectionError,
+                                   "http": lambda: mcp._身份交换错误(503, "begin", True)}[fault]()}
+            self.往返.clear()
+            r = self._调(tool, short, **extra)
+            self.assertEqual(r, dict(status="unknown", taskKey=short, stage={"waybill_status": "status",
+                                 "waybill_wait": "wait", "waybill_reply": "reply"}[tool],
+                                     fault=fault, next="check_original"), tool)
+            self.assertNotIn("SECRET", json.dumps(r, ensure_ascii=False))
+            self.assertEqual([m.get("action") for m in self.往返], ["begin"], tool)
+        self.故障 = {}
+        self.assertEqual(self.db.execute("SELECT count(*) FROM tasks").fetchone()[0], 3)
+
+    def test_07_2_读取后续页失败不返半截(self):
+        self._登记("p")
+        self.故障 = {"reply_fail_offset": 8192, "reply_fail": ConnectionError("SECRET")}
+        r = self._调("waybill_reply", "p", limit=65536)
+        self.assertEqual(r, dict(status="unknown", taskKey="p", stage="reply",
+                                 fault="connection", next="check_original"))
+        self.assertNotIn("text", r)
+        self.assertNotIn("SECRET", json.dumps(r, ensure_ascii=False))
+        self.assertEqual([m.get("action") for m in self.往返], ["begin", "finish", "begin", "finish"])
+
+    def test_07_2_普通未分类异常保留旧行为(self):
+        self.故障 = {"begin": RuntimeError("SECRET-UNCLASSIFIED")}
+        r = self._调("waybill_send", "u", instruction="正文", waitSeconds=0)
+        self.assertEqual(r, dict(status="unknown", taskKey="u", next="check_original"))
+        self.assertNotIn("stage", r)
+        self.assertNotIn("fault", r)
+        self.assertNotIn("SECRET", json.dumps(r, ensure_ascii=False))
+        self.assertEqual([m.get("action") for m in self.往返], ["begin"])
+
+    def test_07_2_重复键错任务号和普通状态额外字段按阶段拒绝且不补投(self):
+        cases = [
+            ("d1", "waybill_send", {"instruction": "正文", "waitSeconds": 0}, "submit",
+             {"payload_text": lambda tid: '{"taskId":"' + tid + '","state":"accepted","state":"completed"}'}),
+            ("s1", "waybill_status", {}, "status",
+             {"payload_text": lambda tid: '{"taskId":"' + tid + '","state":"running","state":"completed"}'}),
+            ("w1", "waybill_wait", {"waitSeconds": 1}, "wait",
+             {"payload_text": lambda tid: '{"taskId":"' + tid + '","state":"accepted","state":"running"}'}),
+            ("d2", "waybill_send", {"instruction": "正文", "waitSeconds": 0}, "submit",
+             {"payload_text": lambda tid: json.dumps({"taskId": 甲, "state": "accepted"})}),
+            ("s2", "waybill_status", {}, "status",
+             {"payload_text": lambda tid: json.dumps({"taskId": 甲, "state": "completed"})}),
+            ("w2", "waybill_wait", {"waitSeconds": 1}, "wait",
+             {"payload_text": lambda tid: json.dumps({"taskId": 甲, "state": "running"})}),
+            ("d3", "waybill_send", {"instruction": "正文", "waitSeconds": 0}, "submit",
+             {"payload_text": lambda tid: json.dumps({"taskId": tid, "state": "accepted", "other": 1})}),
+            ("s3", "waybill_status", {}, "status",
+             {"payload_text": lambda tid: json.dumps({"taskId": tid, "state": "not_sent", "reason": "binding_busy"})}),
+            ("w3", "waybill_wait", {"waitSeconds": 1}, "wait",
+             {"payload_text": lambda tid: json.dumps({"taskId": tid, "state": "running", "other": 1})}),
+        ]
+        for short, tool, extra, stage, 配置 in cases:
+            if tool != "waybill_send":
+                self._登记(short)
+            self.故障 = dict(配置)
+            self.往返.clear()
+            r = self._调(tool, short, **extra)
+            self.assertEqual(r, dict(status="unknown", taskKey=short, stage=stage,
+                                     fault="invalid_response", next="check_original"), short)
+            self.assertNotIn("SECRET", json.dumps(r, ensure_ascii=False))
+            self.assertEqual([m.get("action") for m in self.往返], ["begin", "finish"], short)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM tasks WHERE short=?", (short,)).fetchone()[0], 1)
+
+    def test_07_2_明细与答复独立校验仍保留(self):
+        self._登记("det")
+        blocked = str(uuid.uuid4())
+        self.故障 = {"detail_payload": lambda tid: dict(taskId=tid, state="not_sent",
+                    reason="binding_busy", blockedBy=blocked)}
+        r = self._调("waybill_status", "det")
+        self.assertEqual(r, dict(status="not_sent", taskKey="det", reason="binding_busy"))
+        self.assertNotIn(blocked, json.dumps(r, ensure_ascii=False))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM tasks").fetchone()[0], 1)
+
+    def test_07_2_答复重复键也拒绝且不返半截(self):
+        self._登记("rep")
+        self.故障 = {"payload_text": lambda tid: '{"taskId":"' + tid + '","state":"completed","state":"completed"}'}
+        r = self._调("waybill_reply", "rep")
+        self.assertEqual(r, dict(status="unknown", taskKey="rep", stage="reply",
+                                 fault="invalid_response", next="check_original"))
+        self.assertNotIn("text", r)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM tasks").fetchone()[0], 1)

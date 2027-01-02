@@ -35,6 +35,15 @@ class _服务不匹配(ValueError):
     pass
 
 
+class _任务通道错误(ValueError):
+    def __init__(self, stage, fault):
+        if (stage not in {"begin", "submit", "status", "wait", "reply"}
+                or fault not in {"connection", "timeout", "http", "invalid_response", "service_mismatch", "unavailable"}):
+            raise ValueError()
+        super().__init__("任务通道异常")
+        self.stage, self.fault = stage, fault
+
+
 def _来源(meta):
     # 同一 MCP 进程可能服务多条对话。只取本次宿主元数据，禁止从参数或进程继承身份。
     if not isinstance(meta, dict):
@@ -383,6 +392,11 @@ def 任务(params, 请求库, 取通道, 起点=None):
                 # 不支持阻塞的服务不可降级为高频短查询。
                 raise ValueError()
             op = "status"
+    except _任务通道错误 as exc:
+        if op == "dispatch" and exc.stage == "begin":
+            return _答复("not_submitted", taskKey=short, stage=exc.stage, fault=exc.fault,
+                       next="check_original")
+        return _答复("unknown", taskKey=short, stage=exc.stage, fault=exc.fault, next="check_original")
     except Exception:
         pass
     return _答复("unknown", taskKey=short, next="check_original")
