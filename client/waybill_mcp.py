@@ -252,6 +252,12 @@ def _列表结果(r, after, 扩展=False, 请求库=None, 来源=None, client=No
 
 _状态集 = {"accepted", "running", "completed", "failed", "interrupted", "timeout", "expired_unclaimed",
         "needs_review", "not_sent", "unknown", "conflict", "unavailable"}
+_诊断状态 = {"needs_review", "failed", "interrupted", "timeout", "expired_unclaimed"}
+_事件码 = {"registered", "binding_busy", "attempted", "delivered", "claimed", "claim_failed",
+        "completed", "failed", "interrupted", "timeout", "expired_unclaimed", "not_sent",
+        "needs_review", "settle_failed"}
+_终态事件码 = {"completed", "failed", "interrupted", "timeout", "expired_unclaimed", "not_sent", "needs_review"}
+_最大安全整数 = 9007199254740991
 
 
 def 读答复(发送, binding, task, short, offset, limit):
@@ -299,6 +305,53 @@ def _明细预算足(起点, until, 秒数):
         return False
     # 15 秒保护预算扣除已消耗，并预留两次本机交换(各3秒)及启动、查库、输出余量共9秒。
     return now - 起点 <= 15 + 秒数 - 9
+
+
+def _事件列表(r, task, 基础状态):
+    if not isinstance(r, dict) or set(r) != {"taskId", "state", "events"}:
+        return None
+    if r["taskId"] != task or r["state"] != 基础状态:
+        return None
+    事件 = r["events"]
+    if not isinstance(事件, list) or not 1 <= len(事件) <= 8:
+        return None
+    见过, 结果 = set(), []
+    for 项 in 事件:
+        if not isinstance(项, list) or len(项) != 2:
+            return None
+        码, 时 = 项
+        if (not isinstance(码, str) or 码 not in _事件码 or 码 in 见过
+                or type(时) is not int or not 0 <= 时 <= _最大安全整数):
+            return None
+        见过.add(码)
+        结果.append([码, 时])
+    终态位置 = [i for i, (码, _) in enumerate(结果) if 码 in _终态事件码]
+    if len(终态位置) > 1 or any(结果[i][0] != 基础状态 for i in 终态位置):
+        return None
+    if 终态位置 and 终态位置[0] != len(结果) - 1:
+        return None
+    if 基础状态 in _诊断状态 and "binding_busy" in 见过:
+        return None
+    if "claimed" in 见过 and "claim_failed" in 见过:
+        return None
+    if 基础状态 == "expired_unclaimed" and ("claimed" in 见过 or "claim_failed" in 见过):
+        return None
+    if "claim_failed" in 见过 and 基础状态 != "needs_review":
+        return None
+    if "settle_failed" in 见过:
+        if 基础状态 != "needs_review" or 终态位置 or 结果[-1][0] != "settle_failed":
+            return None
+    return 结果
+
+
+def _补查事件(发送, binding, task, 基础状态):
+    try:
+        body = task.encode("ascii") + b"WB4:events"
+        r = 发送(dict(op="status", bindingId=binding, body=body,
+                     requestId=hashlib.sha256(body).hexdigest()))
+        return _事件列表(r, task, 基础状态)
+    except Exception:
+        return None
 
 
 def _补查忙因(发送, 请求库, 来源, client, binding, task, short):
@@ -384,6 +437,14 @@ def 任务(params, 请求库, 取通道, 起点=None):
                     忙因 = _补查忙因(发送, 请求库, 来源, client, binding, task, short)
                     if 忙因 is not None:
                         return 忙因
+                if params["name"] == "waybill_status" and r["state"] in _诊断状态:
+                    try:
+                        if _明细预算足(起点, until, 秒数):
+                            事件 = _补查事件(发送, binding, task, r["state"])
+                            if 事件 is not None:
+                                return _答复(r["state"], taskKey=short, events=事件)
+                    except Exception:
+                        pass
                 return _答复(r["state"], taskKey=short)
             now = time.monotonic()
             if now >= until or (ms and until - now < 0.002):

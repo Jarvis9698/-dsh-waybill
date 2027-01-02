@@ -66,6 +66,8 @@
 
 故障码包括本地读取 `local`、连接 `connection`、通信超时 `timeout`、HTTP 错误 `http`、无效应答 `invalid_response`、服务核对不符 `service_mismatch` 及原因未定 `unavailable`。未取得确证时不推测原因。服务恢复后用同一绑定和短号核对，结果不明时停止，不能重派。
 
+显式调用 `waybill_status` 核对异常任务时可能看到 `events`。每项给出事件码和 UTC 毫秒时间。`attempted` 表示尝试交出正文，`delivered` 表示投递调用和会话刷新成功，`claimed` 表示已确认领取。`claim_failed`、`settle_failed` 表示相应步骤未能确认写入。事件只辅助核查，不替代最终状态。服务在内存中最多保留最近 128 单，每单 8 项，自建单起有效 24 小时。重开、过期、失权或时间不足时可能没有事件，不能据此判断未执行。
+
 ## 0.8 开发中的 Codex 离线检查
 
 仅供开发验收。已安装的 RC.8 不含这一入口。无需用户配置或测试，切勿把实验钩子装到日用 Codex。

@@ -723,6 +723,143 @@ class 公开申请(unittest.TestCase):
         with self.assertRaises(mcp._响应无效):
             换一次(读错=IncompleteRead(b"", 5))(dict(action="hello"))
 
+    def test_08_2_异常状态按需补查事件并严格校验脱敏(self):
+        task = self._登记原任务(("codex", 甲), 乙, "evt_key")
+        good = [
+            ("failed", [["registered", 1000], ["attempted", 1001], ["claimed", 1002],
+                        ["delivered", 1003], ["failed", 1004]]),
+            ("needs_review", [["registered", 0], ["attempted", 1], ["claim_failed", 2],
+                              ["settle_failed", 3]]),
+            ("needs_review", [["registered", 5], ["needs_review", 6]]),
+            ("expired_unclaimed", [["registered", 7], ["expired_unclaimed", 8]]),
+            ("interrupted", [["registered", 9], ["interrupted", 10]]),
+            ("timeout", [["registered", 11], ["timeout", 12]]),
+            ("failed", [["registered", 20]]),
+            ("failed", [["registered", 21], ["delivered", 22], ["claimed", 23], ["failed", 24]]),
+            ("failed", [["registered", 25], ["claimed", 26], ["delivered", 27], ["failed", 28]]),
+            ("needs_review", [["registered", 30], ["claim_failed", 31], ["settle_failed", 32]]),
+        ]
+        for state, events in good:
+            calls = []
+            def 网络(msg):
+                calls.append(msg)
+                if msg.get("body") == task.encode() + b"WB4:events":
+                    return dict(taskId=task, state=state, events=events)
+                return dict(taskId=task, state=state)
+            r = self._调任务("waybill_status", dict(bindingId=乙, taskKey="evt_key"), 网络)
+            self.assertEqual(r, dict(status=state, taskKey="evt_key", events=events), state)
+            self.assertEqual(len(calls), 2, state)
+            self.assertEqual([m["op"] for m in calls], ["status", "status"], state)
+            self.assertEqual(calls[0]["body"], task.encode())
+            body = task.encode() + b"WB4:events"
+            self.assertEqual(calls[1], dict(op="status", bindingId=乙, body=body,
+                                             requestId=hashlib.sha256(body).hexdigest()))
+            self.assertNotIn(task, json.dumps(r, ensure_ascii=False))
+
+        def 返值(**x):
+            return lambda: dict(taskId=task, state="failed", **x)
+        bad = [
+            ("缺事件", "failed", 返值()),
+            ("多字段", "failed", lambda: dict(taskId=task, state="failed", events=[["registered", 1]], extra=1)),
+            ("错任务", "failed", lambda: dict(taskId=甲, state="failed", events=[["registered", 1]])),
+            ("错状态", "needs_review", lambda: dict(taskId=task, state="failed", events=[["registered", 1]])),
+            ("空事件", "failed", 返值(events=[])),
+            ("超八组", "failed", 返值(events=[["registered", 1], ["attempted", 2], ["delivered", 3],
+                                             ["claimed", 4], ["claim_failed", 5], ["binding_busy", 6],
+                                             ["settle_failed", 7], ["failed", 8], ["completed", 9]])),
+            ("重复码", "failed", 返值(events=[["registered", 1], ["registered", 2]])),
+            ("未知码", "failed", 返值(events=[["SECRET", 1]])),
+            ("布尔时间", "failed", 返值(events=[["registered", True]])),
+            ("负时间", "failed", 返值(events=[["registered", -1]])),
+            ("浮点时间", "failed", 返值(events=[["registered", 1.0]])),
+            ("超安全整数", "failed", 返值(events=[["registered", 9007199254740992]])),
+            ("字符串时间", "failed", 返值(events=[["registered", "1"]])),
+            ("错组类型", "failed", 返值(events=[{"code": "registered", "ms": 1}])),
+            ("三元组", "failed", 返值(events=[["registered", 1, 2]])),
+            ("矛盾终态", "needs_review", 返值(events=[["completed", 1]])),
+            ("多终态", "needs_review", 返值(events=[["failed", 1], ["timeout", 2]])),
+            ("异常含忙拒", "failed", 返值(events=[["registered", 1], ["binding_busy", 2]])),
+            ("领取双记", "needs_review", 返值(events=[["registered", 1], ["claimed", 2], ["claim_failed", 3], ["needs_review", 4]])),
+            ("逾期含领取", "expired_unclaimed", 返值(events=[["registered", 1], ["claimed", 2], ["expired_unclaimed", 3]])),
+            ("逾期含领取失败", "expired_unclaimed", 返值(events=[["registered", 1], ["claim_failed", 2], ["expired_unclaimed", 3]])),
+            ("失败含领取失败", "failed", 返值(events=[["registered", 1], ["claim_failed", 2], ["failed", 3]])),
+            ("超时含领取失败", "timeout", 返值(events=[["registered", 1], ["claim_failed", 2], ["timeout", 3]])),
+            ("失败含收尾失败", "failed", 返值(events=[["registered", 1], ["settle_failed", 2]])),
+            ("收尾失败伴终态", "needs_review", 返值(events=[["registered", 1], ["settle_failed", 2], ["needs_review", 3]])),
+            ("收尾失败未在末", "needs_review", 返值(events=[["registered", 1], ["settle_failed", 2], ["attempted", 3]])),
+            ("终态未在末", "failed", 返值(events=[["failed", 1], ["registered", 2]])),
+            ("旧端无事件", "failed", lambda: dict(taskId=task, state="failed")),
+            ("附加断线", "failed", lambda: (_ for _ in ()).throw(ConnectionError("SECRET"))),
+            ("附加通道错", "failed", lambda: (_ for _ in ()).throw(mcp._任务通道错误("status", "http"))),
+        ]
+        for name, state, 细节 in bad:
+            calls = []
+            def 网络(msg):
+                calls.append(msg)
+                if msg.get("body") == task.encode() + b"WB4:events":
+                    return 细节()
+                return dict(taskId=task, state=state)
+            r = self._调任务("waybill_status", dict(bindingId=乙, taskKey="evt_key"), 网络)
+            self.assertEqual(r, dict(status=state, taskKey="evt_key"), name)
+            self.assertEqual([m["op"] for m in calls], ["status", "status"], name)
+            self.assertEqual(len(calls), 2, name)
+            self.assertNotIn("events", r, name)
+            self.assertNotIn("SECRET", json.dumps(r, ensure_ascii=False), name)
+            self.assertNotIn(task, json.dumps(r, ensure_ascii=False), name)
+
+    def test_08_2_预算不足和非异常状态其他工具不补查(self):
+        task = self._登记原任务(("codex", 甲), 乙, "evt_key")
+        for state in ("needs_review", "failed", "interrupted", "timeout", "expired_unclaimed"):
+            calls, clock = [], [0.0]
+            def 网络(msg):
+                calls.append(msg)
+                clock[0] = 7.0
+                return dict(taskId=task, state=state)
+            with patch.object(mcp.time, "monotonic", side_effect=lambda: clock[0]):
+                r = self._调任务("waybill_status", dict(bindingId=乙, taskKey="evt_key"), 网络)
+            self.assertEqual(r, dict(status=state, taskKey="evt_key"), state)
+            self.assertEqual([m["op"] for m in calls], ["status"], state)
+        for state in ("accepted", "running", "completed", "unknown", "conflict", "unavailable"):
+            calls = []
+            def 网络(msg):
+                calls.append(msg)
+                return dict(taskId=task, state=state)
+            r = self._调任务("waybill_status", dict(bindingId=乙, taskKey="evt_key"), 网络)
+            self.assertEqual(r, dict(status=state, taskKey="evt_key"), state)
+            self.assertEqual(len(calls), 1, state)
+            self.assertNotIn(b"WB4:events", calls[0]["body"], state)
+        for tool, args, 短号, 期望, body_check in [
+            ("waybill_send", dict(bindingId=乙, taskKey="send_evt", instruction="B", waitSeconds=0),
+             "send_evt", "failed", lambda m: m["op"] == "dispatch"),
+            ("waybill_wait", dict(bindingId=乙, taskKey="evt_key", waitSeconds=1),
+             "evt_key", "needs_review", lambda m: m["op"] == "status"),
+            ("waybill_reply", dict(bindingId=乙, taskKey="evt_key"),
+             "evt_key", "failed", lambda m: m["op"] == "reply"),
+        ]:
+            calls = []
+            def 网络(msg):
+                calls.append(msg)
+                if msg["op"] == "reply":
+                    return dict(taskId=msg["body"][:36].decode(), state="failed")
+                if msg["op"] == "dispatch":
+                    return dict(taskId=msg["body"][:36].decode(), state="failed")
+                return dict(taskId=msg["body"][:36].decode(), state="needs_review")
+            r = self._调任务(tool, args, 网络)
+            self.assertEqual(r, dict(status=期望, taskKey=短号), tool)
+            self.assertEqual(len(calls), 1, tool)
+            self.assertTrue(body_check(calls[0]), tool)
+            self.assertNotIn(b"WB4:events", calls[0]["body"], tool)
+        # not_sent 仍只走 05 明细，不叠加 events。
+        calls = []
+        def 明细网络(msg):
+            calls.append(msg)
+            return dict(taskId=task, state="not_sent")
+        self.assertEqual(self._调任务("waybill_status", dict(bindingId=乙, taskKey="evt_key"), 明细网络),
+                         dict(status="not_sent", taskKey="evt_key"))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["body"], task.encode() + b"WB4:detail")
+        self.assertNotIn(b"WB4:events", calls[1]["body"])
+
     def test_任务参数错误不取档不联网(self):
         base = dict(bindingId=乙, taskKey="t1", instruction="a")
         for invalid in (dict(instruction=" "), dict(instruction="a\0"), dict(instruction="中"*5462),
