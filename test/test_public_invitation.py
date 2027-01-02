@@ -545,6 +545,183 @@ class 公开申请(unittest.TestCase):
         self.assertEqual(len(reqs), 1)
         self.assertTrue(mcp._绑定号(reqs[0]["requestId"]))
 
+    def test_07_1_入口和档案失败附本地阶段且不登记(self):
+        import waybill_worker as worker
+        params = dict(请求(), name="waybill_send",
+                      arguments=dict(bindingId=乙, taskKey="p_key", instruction="B", waitSeconds=0))
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            r = 收到(worker.执行(root, params))
+            self.assertEqual(r, dict(status="not_submitted", reason="profile_unavailable",
+                                     stage="endpoint", fault="local"))
+            self.assertEqual(list(root.iterdir()), [])
+            (root / "endpoint.json").write_text("{", encoding="utf-8")
+            r = 收到(worker.执行(root, params))
+            self.assertEqual(r, dict(status="not_submitted", reason="profile_unavailable",
+                                     stage="endpoint", fault="local"))
+            self.assertEqual([p.name for p in root.iterdir()], ["endpoint.json"])
+            (root / "endpoint.json").write_text(json.dumps(dict(
+                service=dict(service=档案, serverKey="fixture"), port=12345)), encoding="utf-8")
+            r = 收到(worker.执行(root, params))
+            self.assertEqual(r, dict(status="not_submitted", reason="profile_unavailable",
+                                     stage="profile", fault="local"))
+            self.assertEqual([p.name for p in root.iterdir()], ["endpoint.json"])
+            列表参数 = dict(name="waybill_list", arguments={}, _meta=dict(threadId=甲, sessionId=甲))
+            self.assertEqual(收到(worker.执行(root, 列表参数)), dict(status="not_submitted", reason="profile_unavailable"))
+        def 坏通道(source, *, 允许新建):
+            raise ConnectionError("SECRET-ADDRESS")
+        r = 收到(mcp.调用(dict(请求(), name="waybill_status",
+                              arguments=dict(bindingId=乙, taskKey="p_key")), self.store, 坏通道))
+        self.assertEqual(r, dict(status="not_submitted", reason="profile_unavailable",
+                                 stage="profile", fault="local"))
+        self.assertNotIn("SECRET-ADDRESS", json.dumps(r, ensure_ascii=False))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM tasks").fetchone()[0], 0)
+
+    def test_07_1_预检故障固定分类且无任务登记和重试(self):
+        import waybill_worker as worker
+        from http.client import RemoteDisconnected, BadStatusLine, IncompleteRead
+        def 跑(异常, params):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                (root / "endpoint.json").write_text(json.dumps(dict(
+                    service=dict(service=档案, serverKey="fixture"), port=12345)), encoding="utf-8")
+                with closing(sqlite3.connect(root / "requests.sqlite")) as db:
+                    db.execute("CREATE TABLE requests (program TEXT NOT NULL, thread TEXT NOT NULL, invite TEXT NOT NULL, client TEXT NOT NULL, request TEXT NOT NULL UNIQUE, PRIMARY KEY(program,thread,invite)) STRICT")
+                    db.execute("CREATE TABLE tasks (program TEXT NOT NULL, thread TEXT NOT NULL, short TEXT NOT NULL, client TEXT NOT NULL, binding TEXT NOT NULL, task TEXT NOT NULL UNIQUE, digest TEXT NOT NULL, PRIMARY KEY(program,thread,short)) STRICT")
+                    db.execute("CREATE TABLE profiles (program TEXT NOT NULL, thread TEXT NOT NULL, client TEXT NOT NULL, public TEXT NOT NULL, sealed TEXT NOT NULL, PRIMARY KEY(program,thread)) STRICT")
+                    db.commit()
+                次数 = {"核对": 0, "取通道": 0}
+                class 假档:
+                    def 核对服务(self):
+                        次数["核对"] += 1
+                        raise 异常
+                    def 取通道(self, 来源, *, 允许新建):
+                        次数["取通道"] += 1
+                        raise AssertionError("预检失败不应取通道")
+                with patch.object(worker, "配对入口", return_value=假档()):
+                    result = 收到(worker.执行(root, params))
+                with closing(sqlite3.connect(root / "requests.sqlite")) as db:
+                    counts = (db.execute("SELECT count(*) FROM requests").fetchone()[0],
+                              db.execute("SELECT count(*) FROM tasks").fetchone()[0])
+                return result, 次数, counts
+        params = dict(请求(), name="waybill_send",
+                      arguments=dict(bindingId=乙, taskKey="p_key", instruction="B", waitSeconds=0))
+        for 异常, 故障 in [
+            (ConnectionError("SECRET-CONN"), "connection"),
+            (TimeoutError("SECRET-TIME"), "timeout"),
+            (mcp._身份交换错误(503, "hello", False), "http"),
+            (mcp._响应无效("SECRET-INV"), "invalid_response"),
+            (mcp._服务不匹配("SECRET-MIS"), "service_mismatch"),
+            (ValueError("身份环境变化 SECRET-PROFILE"), "unavailable"),
+            (OSError("SECRET-OS"), "unavailable"),
+            (RuntimeError("SECRET-OTHER"), "unavailable"),
+            (RemoteDisconnected("SECRET-RD"), "connection"),
+            (BadStatusLine("SECRET-BS"), "invalid_response"),
+            (IncompleteRead(b"", 5), "invalid_response"),
+        ]:
+            result, 次数, counts = 跑(异常, params)
+            self.assertEqual(result, dict(status="not_submitted", reason="service_unavailable",
+                                          stage="preflight", fault=故障), 故障)
+            self.assertEqual(次数, {"核对": 1, "取通道": 0}, 故障)
+            self.assertEqual(counts, (0, 0), 故障)
+            self.assertNotIn("SECRET", json.dumps(result, ensure_ascii=False), 故障)
+        list_params = dict(name="waybill_list", arguments={}, _meta=dict(threadId=甲, sessionId=甲))
+        result, 次数, counts = 跑(ConnectionError("SECRET"), list_params)
+        self.assertEqual(result, dict(status="not_submitted", reason="service_unavailable"))
+        self.assertEqual(次数, {"核对": 1, "取通道": 0})
+        self.assertEqual(counts, (0, 0))
+
+    def test_07_1_预检证据区分响应无效与服务不符(self):
+        import waybill_identity as 身份
+        from cryptography.exceptions import InvalidSignature
+        class 响应:
+            def __init__(self, status, data): self.status, self.data = status, data
+            def read(self, n): return self.data
+        def 换一次(status, data, 抛出=None):
+            class 连接:
+                def __init__(self, *a, **k): pass
+                def request(self, *a, **k):
+                    if 抛出 is not None:
+                        raise 抛出
+                def getresponse(self): return 响应(status, data)
+                def close(self): pass
+            with patch("http.client.HTTPConnection", 连接):
+                return mcp._本机交换(12345, None)
+        with self.assertRaises(mcp._身份交换错误) as cm:
+            换一次(503, b"") (dict(action="hello"))
+        self.assertEqual((cm.exception.status, cm.exception.action, cm.exception.任务), (503, "hello", False))
+        for data in (b"{", b"[]", b"x" * 4097, b"\xff"):
+            with self.assertRaises(mcp._响应无效) as cm:
+                换一次(200, data) (dict(action="hello"))
+            self.assertIsInstance(cm.exception, ValueError)
+        with self.assertRaises(TimeoutError):
+            换一次(200, b"{}", 抛出=TimeoutError()) (dict(action="hello"))
+        with self.assertRaises(ConnectionError):
+            换一次(200, b"{}", 抛出=ConnectionError()) (dict(action="hello"))
+        class 验证:
+            def __init__(self, 错=None): self.错 = 错; self.calls = 0
+            def verify(self, raw, data):
+                self.calls += 1
+                if self.错: raise self.错
+        def 证明(reply):
+            return lambda msg: reply
+        valid = dict(protocol=2, service=档案, signature="00" * 64)
+        身份.核对服务证明(档案, 验证(), 证明(valid))
+        for reply in (None, [], dict(protocol="2", service=档案, signature="00" * 64),
+                      dict(protocol=2, service=档案),
+                      dict(protocol=2, service=档案, signature="zz"),
+                      dict(protocol=2, service=档案, signature="00" * 63)):
+            with self.assertRaises(mcp._响应无效):
+                身份.核对服务证明(档案, 验证(), 证明(reply))
+        for reply in (dict(valid, service=另档), dict(valid, protocol=3)):
+            with self.assertRaises(mcp._服务不匹配):
+                身份.核对服务证明(档案, 验证(), 证明(reply))
+        with self.assertRaises(mcp._服务不匹配):
+            身份.核对服务证明(档案, 验证(InvalidSignature()), 证明(valid))
+
+    def test_07_1_旧端口入口失败且远端断开优先连接(self):
+        import waybill_worker as worker
+        from http.client import RemoteDisconnected, BadStatusLine, IncompleteRead
+        params = dict(请求(), name="waybill_send",
+                      arguments=dict(bindingId=乙, taskKey="p_key", instruction="B", waitSeconds=0))
+        for port in (0, True, False, -1, 65536, "12345", 1.5):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                (root / "endpoint.json").write_text(json.dumps(dict(
+                    service=dict(service=档案, serverKey="fixture"), port=port)), encoding="utf-8")
+                result = 收到(worker.执行(root, params))
+                self.assertEqual(result, dict(status="not_submitted", reason="profile_unavailable",
+                                              stage="endpoint", fault="local"), port)
+                self.assertEqual([p.name for p in root.iterdir()], ["endpoint.json"], port)
+        def 换一次(响应错=None, 读错=None):
+            class 响应:
+                status = 200
+                def read(self, n):
+                    if 读错 is not None:
+                        raise 读错
+                    return b"{}"
+            class 连接:
+                def __init__(self, *a, **k): pass
+                def request(self, *a, **k): pass
+                def getresponse(self):
+                    if 响应错 is not None:
+                        raise 响应错
+                    return 响应()
+                def close(self): pass
+            with patch("http.client.HTTPConnection", 连接):
+                return mcp._本机交换(12345, None)
+        with self.assertRaises(ConnectionError) as cm:
+            换一次(响应错=RemoteDisconnected("SECRET-REMOTE"))(dict(action="hello"))
+        self.assertNotIsInstance(cm.exception, mcp._响应无效)
+        self.assertEqual(worker._预检故障(cm.exception), "connection")
+        with self.assertRaises(ConnectionError) as cm:
+            换一次(读错=RemoteDisconnected("SECRET-REMOTE"))(dict(action="hello"))
+        self.assertNotIsInstance(cm.exception, mcp._响应无效)
+        with self.assertRaises(mcp._响应无效):
+            换一次(响应错=BadStatusLine("SECRET-BAD"))(dict(action="hello"))
+        with self.assertRaises(mcp._响应无效):
+            换一次(读错=IncompleteRead(b"", 5))(dict(action="hello"))
+
     def test_任务参数错误不取档不联网(self):
         base = dict(bindingId=乙, taskKey="t1", instruction="a")
         for invalid in (dict(instruction=" "), dict(instruction="a\0"), dict(instruction="中"*5462),

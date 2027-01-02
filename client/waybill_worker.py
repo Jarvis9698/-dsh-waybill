@@ -10,7 +10,7 @@ import time
 
 import cryptography
 from waybill_entry import _唯一, _答复, 根目录, 读取, 文件检查
-from waybill_mcp import 原申请, 配对入口, 调用, 握手
+from waybill_mcp import 原申请, 配对入口, 调用, 握手, _身份交换错误, _响应无效, _服务不匹配
 
 
 def 读取端口(cfg):
@@ -18,7 +18,10 @@ def 读取端口(cfg):
             or set(cfg["service"]) != {"service", "serverKey"}):
         raise ValueError()
     if set(cfg) == {"service", "port"}:
-        return cfg["port"]
+        port = cfg["port"]
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError()
+        return port
     if set(cfg) != {"service", "runtime"} or not isinstance(cfg["runtime"], str):
         raise ValueError()
     path = Path(cfg["runtime"])
@@ -34,6 +37,31 @@ def 读取端口(cfg):
     return current["port"]
 
 
+_任务工具 = {"waybill_send", "waybill_status", "waybill_wait", "waybill_reply"}
+
+
+def _未提交(params, reason, stage=None, fault=None):
+    fields = {"reason": reason}
+    if stage is not None and isinstance(params, dict) and params.get("name") in _任务工具:
+        fields.update(stage=stage, fault=fault)
+    return _答复("not_submitted", **fields)
+
+
+def _预检故障(exc):
+    from http.client import HTTPException
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, ConnectionError):
+        return "connection"
+    if isinstance(exc, _身份交换错误):
+        return "http"
+    if isinstance(exc, _响应无效) or isinstance(exc, HTTPException):
+        return "invalid_response"
+    if isinstance(exc, _服务不匹配):
+        return "service_mismatch"
+    return "unavailable"
+
+
 def 执行(root, params, 断开=None, *, 构建号=None):
     # 服务预检前开始计预算，包含预检耗时；该起点只由内部传递，不接受模型参数。
     起点 = time.monotonic()
@@ -43,8 +71,11 @@ def 执行(root, params, 断开=None, *, 构建号=None):
     try:
         cfg = json.loads(读取(root / "endpoint.json", 2048).decode("utf-8"), object_pairs_hook=_唯一)
         port = 读取端口(cfg)
-        if isinstance(params, dict) and params.get("name") == "waybill_check":
-            return 握手(params, cfg["service"], port, 断开, 构建号)
+    except Exception:
+        return _未提交(params, "profile_unavailable", "endpoint", "local")
+    if isinstance(params, dict) and params.get("name") == "waybill_check":
+        return 握手(params, cfg["service"], port, 断开, 构建号)
+    try:
         if 文件检查(path).st_size == 0:
             raise ValueError()
         db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=2)
@@ -57,12 +88,12 @@ def 执行(root, params, 断开=None, *, 构建号=None):
     except Exception:
         if db is not None:
             db.close()
-        return _答复("not_submitted", reason="profile_unavailable")
+        return _未提交(params, "profile_unavailable", "profile", "local")
     try:
         try:
             store.核对服务()
-        except Exception:
-            return _答复("not_submitted", reason="service_unavailable")
+        except Exception as exc:
+            return _未提交(params, "service_unavailable", "preflight", _预检故障(exc))
         if params is None:
             return {"ready": True}
         return 调用(params, requests, store.取通道, 起点)

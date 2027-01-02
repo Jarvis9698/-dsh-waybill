@@ -27,6 +27,14 @@ class _身份交换错误(ValueError):
         self.status, self.action, self.任务 = status, action, 任务
 
 
+class _响应无效(ValueError):
+    pass
+
+
+class _服务不匹配(ValueError):
+    pass
+
+
 def _来源(meta):
     # 同一 MCP 进程可能服务多条对话。只取本次宿主元数据，禁止从参数或进程继承身份。
     if not isinstance(meta, dict):
@@ -347,7 +355,7 @@ def 任务(params, 请求库, 取通道, 起点=None):
         if task is None:
             return _答复(op, taskKey=short)
     except Exception:
-        return _答复("not_submitted", reason="profile_unavailable")
+        return _答复("not_submitted", reason="profile_unavailable", stage="profile", fault="local")
     try:
         if params["name"] == "waybill_reply":
             return 读答复(发送, binding, task, short, offset, limit)
@@ -424,23 +432,41 @@ def _本机交换(端口, 断开):
     if type(端口) is not int or not 1 <= 端口 <= 65535:
         raise ValueError("配对服务不可用")
 
+    from http.client import HTTPException, RemoteDisconnected
+
     def 交换(msg, *, 任务=False, 等待毫秒=0, 读取=False):
         if 断开 is not None and 断开.is_set():
             raise ConnectionError()
         conn = HTTPConnection("127.0.0.1", 端口, timeout=3)
         try:
-            conn.request("POST", "/waybill/task" if 任务 else "/waybill/identity", json.dumps(msg, separators=(",", ":")),
-                         {"Content-Type": "application/json"})
-            if 等待毫秒:
-                conn.sock.settimeout(3 + 等待毫秒 / 1000)
-            r = conn.getresponse()
+            try:
+                conn.request("POST", "/waybill/task" if 任务 else "/waybill/identity", json.dumps(msg, separators=(",", ":")),
+                             {"Content-Type": "application/json"})
+                if 等待毫秒:
+                    conn.sock.settimeout(3 + 等待毫秒 / 1000)
+                r = conn.getresponse()
+            except RemoteDisconnected:
+                raise ConnectionError() from None
+            except HTTPException:
+                raise _响应无效() from None
             if r.status != 200:
                 raise _身份交换错误(r.status, msg.get("action") if isinstance(msg, dict) else None, bool(任务))
             cap = 16384 if 读取 else 4096
-            data = r.read(cap + 1)
+            try:
+                data = r.read(cap + 1)
+            except RemoteDisconnected:
+                raise ConnectionError() from None
+            except HTTPException:
+                raise _响应无效() from None
             if len(data) > cap:
-                raise ValueError("服务回执过长")
-            return json.loads(data.decode("utf-8"), object_pairs_hook=_唯一)
+                raise _响应无效()
+            try:
+                value = json.loads(data.decode("utf-8"), object_pairs_hook=_唯一)
+            except (ValueError, TypeError, RecursionError):
+                raise _响应无效() from None
+            if not isinstance(value, dict):
+                raise _响应无效()
+            return value
         finally:
             conn.close()
 

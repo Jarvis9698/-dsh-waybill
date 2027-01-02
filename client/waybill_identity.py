@@ -8,8 +8,11 @@ import time
 import uuid
 from contextlib import contextmanager
 
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_der_public_key
+
+from waybill_mcp import _响应无效, _服务不匹配
 
 
 def _保护绑定数据(data, 解开=False):
@@ -121,10 +124,23 @@ def 准备程序(db, 服务, 程序):
 def 核对服务证明(sid, 验证服务, 交换):
     nonce = secrets.token_hex(32)
     reply = 交换(dict(action="hello", nonce=nonce))
-    if (not isinstance(reply, dict) or type(reply.get("protocol")) is not int
-            or reply["protocol"] != 2 or reply.get("service") != sid):
-        raise ValueError("服务或协议不匹配")
-    验证服务.verify(bytes.fromhex(reply["signature"]), _编码("hello", sid, 2, nonce))
+    if not isinstance(reply, dict):
+        raise _响应无效()
+    protocol, service, signature = reply.get("protocol"), reply.get("service"), reply.get("signature")
+    if (type(protocol) is not int or not isinstance(service, str) or not isinstance(signature, str)):
+        raise _响应无效()
+    try:
+        raw = bytes.fromhex(signature)
+    except ValueError:
+        raise _响应无效() from None
+    if len(raw) != 64:
+        raise _响应无效()
+    if protocol != 2 or service != sid:
+        raise _服务不匹配()
+    try:
+        验证服务.verify(raw, _编码("hello", sid, 2, nonce))
+    except InvalidSignature:
+        raise _服务不匹配() from None
 
 
 class 本机档案:
